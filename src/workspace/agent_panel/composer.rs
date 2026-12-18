@@ -1845,7 +1845,8 @@ impl Workspace {
                                     .bordered(false)
                                     .xsmall()
                                     .disabled(is_read_only)
-                                    .text_size(body_size)
+                                    .text_size(px(self.config.current().agent.font_size as f32))
+                                    .line_height(relative(1.25))
                                     .aria_label(t!("agent.title")),
                             ),
                     ),

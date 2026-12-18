@@ -96,10 +96,11 @@ impl AgentProfile {
 
 /// `[agent]` configuration section in `config.toml`.
 #[allow(dead_code)]
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub(crate) struct AgentSettings {
     pub default: String,
+    pub font_size: f64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub profiles: BTreeMap<String, AgentProfile>,
 }
@@ -108,6 +109,7 @@ impl Default for AgentSettings {
     fn default() -> Self {
         Self {
             default: "pi".into(),
+            font_size: 13.,
             profiles: BTreeMap::new(),
         }
     }
@@ -115,6 +117,11 @@ impl Default for AgentSettings {
 
 #[allow(dead_code)]
 impl AgentSettings {
+    /// Returns whether profile definitions or the default profile selection changed.
+    pub(crate) fn profiles_changed(&self, other: &Self) -> bool {
+        self.default != other.default || self.profiles != other.profiles
+    }
+
     /// Returns the effective agent profiles, always including the built-in `pi` profile
     /// unless explicitly overridden under `profiles["pi"]`.
     pub(crate) fn effective_profiles(&self) -> Vec<AgentProfile> {

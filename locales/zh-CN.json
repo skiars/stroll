@@ -35,6 +35,8 @@
   "agent.default_badge": "默认",
   "agent.default_profile": "默认配置",
   "agent.default_profile_description": "打开智能体面板时默认启动的配置。",
+  "agent.font_size": "字号",
+  "agent.font_size_description": "设置智能体对话消息和输入框的文字大小，单位为像素。",
   "agent.delete_session": "删除会话",
   "agent.dismiss_error": "关闭错误提示",
   "agent.edit_message_tooltip": "编辑并从此处重发",

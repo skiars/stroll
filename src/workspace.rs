@@ -918,6 +918,7 @@ impl Workspace {
         };
         let ai = store.ai(&config);
         let vim_key_interceptor = Self::intercept_vim_keys(window, cx);
+        let agent_font_size = px(config.current().agent.font_size as f32);
         let mut workspace = Self {
             ai,
             locator: locator::Locator::new(),
@@ -986,7 +987,7 @@ impl Workspace {
             images: HashMap::new(),
             editor_previews: EditorPreviews::default(),
             lean_infoview: lean_infoview::LeanInfoViewState::default(),
-            agent_panel: agent_panel::AgentPanelState::new(window, cx),
+            agent_panel: agent_panel::AgentPanelState::new(agent_font_size, window, cx),
             document_translation: Default::default(),
             audio_preview: audio_preview::AudioPreview::default(),
             review_loads: HashMap::new(),

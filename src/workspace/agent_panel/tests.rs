@@ -3508,6 +3508,159 @@ fn agent_panel_markdown_floating_code_copy_and_ui_font_size() -> Result<()> {
 }
 
 #[test]
+fn agent_panel_independent_font_size_updates_transcript_and_composer() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(&root)?;
+    init_git_repo(&root)?;
+
+    let log_path = fixture.path().join("mock_pi_log.jsonl");
+    let mock_pi = write_mock_pi_script(fixture.path(), &log_path, &root)?;
+    let config_toml = format!(
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"pi\"\n[agent.profiles.pi]\nprotocol = \"pi_rpc\"\ncommand = {:?}\nargs = [\"--mode\", \"rpc\"]\n",
+        mock_pi.to_string_lossy()
+    );
+
+    let (app, workspace, handle) = setup_workspace(&root, &config_toml, None)?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    visual.update(|window, cx| window.dispatch_action(Box::new(ToggleAgentPanel), cx));
+    wait(visual, "agent panel idle", |visual| {
+        visual.update(|_, cx| {
+            workspace.read(cx).agent_panel.active_handle.is_some()
+                && matches!(
+                    workspace.read(cx).agent_panel.run_state,
+                    AgentRunState::Idle
+                )
+        })
+    })?;
+
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.composer_input.update(cx, |input, cx| {
+                input.set_value("code-block", window, cx);
+                input.focus(window, cx);
+            });
+        });
+    });
+    frame(visual);
+    visual.simulate_keystrokes("enter");
+
+    wait(visual, "transcript rendered at default size", |visual| {
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            !ws.agent_panel.is_streaming_or_active() && ws.agent_panel.transcript.len() >= 2
+        }) && visual.debug_bounds("agent-user-msg:0").is_some()
+            && visual.debug_bounds("agent-code-copy").is_some()
+    })?;
+
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.probed_project_key = Some(root.clone());
+            this.agent_panel.composer_input.update(cx, |input, cx| {
+                input.set_value("draft line 1\ndraft line 2", window, cx);
+            });
+        });
+    });
+    frame(visual);
+
+    let initial_user_height = visual.debug_bounds("agent-user-msg:0").unwrap().size.height;
+    let initial_composer_height = visual
+        .debug_bounds("agent-composer-textarea")
+        .unwrap()
+        .size
+        .height;
+    let initial_list_max_y = visual.update(|_, cx| {
+        let ws = workspace.read(cx);
+        assert_eq!(ws.agent_panel.transcript_view.read(cx).font_size(), px(13.));
+        assert_eq!(gpui_component::ActiveTheme::theme(cx).font_size, px(13.));
+        ws.agent_panel
+            .transcript_view
+            .read(cx)
+            .list_state()
+            .max_offset_for_scrollbar()
+            .y
+    });
+
+    // Increase agent.font_size to 22.0; UI font_size stays 13.0 and probes are preserved.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            let mut next = this.config.current().clone();
+            next.agent.font_size = 22.0;
+            this.commit_settings(next, window, cx).unwrap();
+        });
+    });
+    frame(visual);
+    frame(visual);
+
+    let large_user_height = visual.debug_bounds("agent-user-msg:0").unwrap().size.height;
+    let large_composer_height = visual
+        .debug_bounds("agent-composer-textarea")
+        .unwrap()
+        .size
+        .height;
+    visual.update(|_, cx| {
+        let ws = workspace.read(cx);
+        assert_eq!(ws.agent_panel.transcript_view.read(cx).font_size(), px(22.));
+        assert_eq!(gpui_component::ActiveTheme::theme(cx).font_size, px(13.));
+        assert_eq!(ws.agent_panel.probed_project_key.as_ref(), Some(&root));
+        let large_list_max_y = ws
+            .agent_panel
+            .transcript_view
+            .read(cx)
+            .list_state()
+            .max_offset_for_scrollbar()
+            .y;
+        assert!(
+            large_list_max_y >= initial_list_max_y,
+            "expected transcript scroll height not to shrink: {large_list_max_y:?} vs {initial_list_max_y:?}"
+        );
+    });
+    assert!(
+        large_user_height > initial_user_height,
+        "expected user message row to grow taller: {large_user_height:?} vs {initial_user_height:?}"
+    );
+    assert!(
+        large_composer_height > initial_composer_height,
+        "expected composer textarea to grow taller: {large_composer_height:?} vs {initial_composer_height:?}"
+    );
+
+    // Lower bound (< 12px) renders cleanly and stays independent from ui_font_size changes.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            let mut next = this.config.current().clone();
+            next.agent.font_size = 10.0;
+            this.commit_settings(next, window, cx).unwrap();
+        });
+    });
+    frame(visual);
+    frame(visual);
+
+    let small_user_height = visual.debug_bounds("agent-user-msg:0").unwrap().size.height;
+    assert!(
+        small_user_height < large_user_height,
+        "expected user message row to shrink: {small_user_height:?} vs {large_user_height:?}"
+    );
+
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            let mut next = this.config.current().clone();
+            next.appearance.ui_font_size = 14.0;
+            this.commit_settings(next, window, cx).unwrap();
+        });
+    });
+    frame(visual);
+    visual.update(|_, cx| {
+        let ws = workspace.read(cx);
+        assert_eq!(gpui_component::ActiveTheme::theme(cx).font_size, px(14.));
+        assert_eq!(ws.agent_panel.transcript_view.read(cx).font_size(), px(10.));
+    });
+
+    Ok(())
+}
+
+#[test]
 fn agent_panel_persists_state_across_reopen() -> Result<()> {
     let fixture = tempfile::tempdir()?;
     let root = fixture.path().join("repo");

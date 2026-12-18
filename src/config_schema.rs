@@ -458,6 +458,13 @@ pub fn config_toml_schema() -> Value {
                         "default": "pi",
                         "description": "Default agent profile identifier."
                     },
+                    "font_size": {
+                        "type": "number",
+                        "minimum": FONT_SIZE_MIN,
+                        "maximum": FONT_SIZE_MAX,
+                        "default": 13.0,
+                        "description": "Font size in pixels for Agent messages and composer input."
+                    },
                     "profiles": {
                         "type": "object",
                         "additionalProperties": { "$ref": "#/$defs/agentProfile" },
@@ -795,6 +802,18 @@ mod tests {
         assert_eq!(
             schema["properties"]["agent"]["properties"]["default"]["default"],
             "pi"
+        );
+        assert_eq!(
+            schema["properties"]["agent"]["properties"]["font_size"]["default"],
+            13.0
+        );
+        assert_eq!(
+            schema["properties"]["agent"]["properties"]["font_size"]["minimum"],
+            FONT_SIZE_MIN
+        );
+        assert_eq!(
+            schema["properties"]["agent"]["properties"]["font_size"]["maximum"],
+            FONT_SIZE_MAX
         );
         assert_eq!(
             schema["$defs"]["agentProfile"]["properties"]["protocol"]["enum"],

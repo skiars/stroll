@@ -872,7 +872,9 @@ impl Workspace {
         }
         let rainbow_brackets_changed =
             previous.editor.rainbow_brackets != config.editor.rainbow_brackets;
-        let agent_changed = previous.agent != config.agent;
+        let agent_font_size_changed = previous.agent.font_size != config.agent.font_size;
+        let agent_font_size = px(config.agent.font_size as f32);
+        let agent_profiles_changed = previous.agent.profiles_changed(&config.agent);
         if previous.editor.selection_highlight != config.editor.selection_highlight {
             self.refresh_active_selection_highlight(window, cx);
         }
@@ -882,7 +884,12 @@ impl Workspace {
             }
             cx.refresh_windows();
         }
-        if agent_changed {
+        if agent_font_size_changed {
+            self.agent_panel
+                .transcript_view
+                .update(cx, |view, cx| view.set_font_size(agent_font_size, cx));
+        }
+        if agent_profiles_changed {
             self.on_agent_config_changed(window, cx);
         }
         if wrap_or_indent_changed {
@@ -1175,7 +1182,7 @@ impl SettingsPage {
         cx: &mut Context<Self>,
     ) {
         let update_ai = self.base.ai != current.ai || discard_ai_draft;
-        let update_agent = self.base.agent != current.agent;
+        let update_agent = self.base.agent.profiles_changed(&current.agent);
         self.base = current.clone();
         self.shortcut_error = None;
         self.shortcut_recording = None;

@@ -1546,6 +1546,13 @@ impl SettingsPage {
                         setting_item(t!("agent.default_profile"), default_field)
                             .description(t!("agent.default_profile_description").into_owned()),
                     )
+                    .item(
+                        setting_item(
+                            t!("agent.font_size"),
+                            self.size(default.agent.font_size, |c| &mut c.agent.font_size),
+                        )
+                        .description(t!("agent.font_size_description").into_owned()),
+                    )
                     .item(profiles_item),
             )
             .group(

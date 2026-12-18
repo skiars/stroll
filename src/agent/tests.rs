@@ -13,6 +13,10 @@ use super::{AgentProfile, AgentProtocol, AgentSettings, discovery};
 fn effective_profiles_includes_builtin_pi_and_applies_overrides() {
     let defaults = AgentSettings::default();
     assert_eq!(defaults.default, "pi");
+    assert_eq!(defaults.font_size, 13.0);
+    let mut font_only = defaults.clone();
+    font_only.font_size = 18.0;
+    assert!(!defaults.profiles_changed(&font_only));
     let profiles = defaults.effective_profiles();
     assert_eq!(profiles.len(), 1);
     assert_eq!(profiles[0], AgentProfile::builtin_pi());

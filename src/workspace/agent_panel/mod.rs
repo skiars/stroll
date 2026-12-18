@@ -698,7 +698,11 @@ pub(in crate::workspace) struct AgentPanelState {
 }
 
 impl AgentPanelState {
-    pub(in crate::workspace) fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
+    pub(in crate::workspace) fn new(
+        font_size: Pixels,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> Self {
         let session_filter =
             cx.new(|cx| InputState::new(window, cx).placeholder(t!("agent.search_sessions")));
         let file_picker_filter =
@@ -794,7 +798,7 @@ impl AgentPanelState {
         let workspace_weak = cx.weak_entity();
         let header_view = cx.new(|_| thread::AgentHeaderView(workspace_weak.clone()));
         let transcript_view =
-            cx.new(|cx| AgentTranscriptView::new(workspace_weak, transcript_list, cx));
+            cx.new(|cx| AgentTranscriptView::new(workspace_weak, transcript_list, font_size, cx));
 
         Self {
             hub: AgentRuntime::hub(cx),

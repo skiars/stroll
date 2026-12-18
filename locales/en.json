@@ -35,6 +35,8 @@
   "agent.default_badge": "Default",
   "agent.default_profile": "Default profile",
   "agent.default_profile_description": "Profile launched when opening the Agent panel.",
+  "agent.font_size": "Font size",
+  "agent.font_size_description": "Sets the text size in pixels for Agent messages and the composer input.",
   "agent.delete_session": "Delete session",
   "agent.dismiss_error": "Dismiss error",
   "agent.edit_message_tooltip": "Edit and resend from this message",

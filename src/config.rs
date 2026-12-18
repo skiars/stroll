@@ -636,6 +636,12 @@ impl Config {
                 FONT_SIZE_MIN,
                 FONT_SIZE_MAX,
             ),
+            (
+                "agent.font_size",
+                self.agent.font_size,
+                FONT_SIZE_MIN,
+                FONT_SIZE_MAX,
+            ),
         ] {
             ensure!(
                 (min..=max).contains(&size),
@@ -1194,11 +1200,13 @@ mod tests {
         assert!(!config.terminal.ligatures);
         assert!(config.terminal.font_family.is_empty());
         assert_eq!(config.terminal.font_size, 13.);
+        assert_eq!(config.agent.font_size, 13.);
         assert!(!config.editor.ligatures);
         config.editor.ligatures = true;
         config.terminal.ligatures = true;
         config.terminal.font_family = "JetBrains Mono".into();
         config.terminal.font_size = 16.5;
+        config.agent.font_size = 17.5;
         config.lsp.rust.command = "custom-rust-analyzer".into();
         config.lsp.python.command = "custom-pylsp --check-parent-process".into();
         config.lsp.typescript.command = "tsc --lsp --stdio".into();
@@ -1225,6 +1233,7 @@ mod tests {
             "ligatures = true",
             "font_family = \"JetBrains Mono\"",
             "font_size = 16.5",
+            "font_size = 17.5",
             "extra = true",
             "tsc --lsp --stdio",
             "[unknown]",
@@ -1280,6 +1289,22 @@ mod tests {
             ("nan", false),
         ] {
             let config = format!("[appearance]\nui_font_size = {value}\n");
+            assert_eq!(decode(config.as_bytes()).is_ok(), valid, "{value}");
+        }
+    }
+
+    #[test]
+    fn agent_font_size_validates_against_global_bounds() {
+        for (value, valid) in [
+            ("10", true),
+            ("13", true),
+            ("32", true),
+            ("9.5", false),
+            ("32.5", false),
+            ("nan", false),
+            ("inf", false),
+        ] {
+            let config = format!("[agent]\nfont_size = {value}\n");
             assert_eq!(decode(config.as_bytes()).is_ok(), valid, "{value}");
         }
     }

@@ -236,10 +236,23 @@ struct CachedTextView {
     last_used: u64,
 }
 
+fn derived_code_size(body_size: Pixels) -> Pixels {
+    (body_size - px(1.)).clamp(px(9.), body_size)
+}
+
+fn derived_meta_size(body_size: Pixels) -> Pixels {
+    (body_size - px(1.)).clamp(px(9.), body_size)
+}
+
+fn derived_micro_size(body_size: Pixels) -> Pixels {
+    (body_size - px(1.5)).clamp(px(8.5), body_size)
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct StyleCacheKey {
     is_dark: bool,
     body_size_bits: u32,
+    rem_size_bits: u32,
     code_font: SharedString,
     bg: Hsla,
     soft_bg: Hsla,
@@ -513,6 +526,7 @@ pub(in crate::workspace) struct AgentTranscriptView {
     displayed_images: Entity<DisplayedImages>,
     image_thumbnails: Entity<ImageThumbnails>,
     link_preview_host: Entity<LinkPreviewHost>,
+    font_size: Pixels,
     cached_md_style: Option<(StyleCacheKey, DocumentMarkdownStyle)>,
     cached_handlers: Option<CachedTextViewHandlers>,
     last_viewport_width: Rc<Cell<Option<Pixels>>>,
@@ -530,6 +544,7 @@ impl AgentTranscriptView {
     pub(in crate::workspace) fn new(
         workspace: WeakEntity<Workspace>,
         list_state: ListState,
+        font_size: Pixels,
         cx: &mut Context<Self>,
     ) -> Self {
         list_state.set_follow_mode(FollowMode::Tail);
@@ -577,6 +592,7 @@ impl AgentTranscriptView {
             displayed_images,
             image_thumbnails,
             link_preview_host: cx.new(|_| LinkPreviewHost::new()),
+            font_size,
             cached_md_style: None,
             cached_handlers: None,
             last_viewport_width: Rc::new(Cell::new(None)),
@@ -589,6 +605,27 @@ impl AgentTranscriptView {
             #[cfg(test)]
             row_render_count: Rc::new(Cell::new(0)),
         }
+    }
+
+    #[cfg(test)]
+    pub(in crate::workspace) fn font_size(&self) -> Pixels {
+        self.font_size
+    }
+
+    pub(in crate::workspace) fn set_font_size(
+        &mut self,
+        font_size: Pixels,
+        cx: &mut Context<Self>,
+    ) {
+        if self.font_size == font_size {
+            return;
+        }
+        self.font_size = font_size;
+        self.cached_md_style = None;
+        self.style_epoch += 1;
+        self.invalidate_all_pooled_rows(cx);
+        self.list_state.remeasure();
+        cx.notify();
     }
 
     fn subscribe_displayed_images(
@@ -811,7 +848,7 @@ impl AgentTranscriptView {
         let hints: Vec<Pixels> = self
             .rows
             .iter()
-            .map(|row| estimate_row_height(row, false))
+            .map(|row| estimate_row_height(row, false, self.font_size))
             .collect();
         self.list_state.reset(0);
         self.list_state.splice_with_height_hints(0..0, hints);
@@ -1362,7 +1399,7 @@ impl AgentTranscriptView {
         if lines < 0.0 {
             self.list_state.pause_following_tail();
         }
-        let step = cx.theme().font_size.as_f32() * 1.6 * lines;
+        let step = self.font_size.as_f32() * 1.6 * lines;
         self.list_state.navigate_by(px(step));
         cx.notify();
     }
@@ -1493,7 +1530,7 @@ impl AgentTranscriptView {
             (false, true) => {
                 let idx = self.content_row_end();
                 let row = TranscriptRow::WaitingIndicator;
-                let hint = estimate_row_height(&row, false);
+                let hint = estimate_row_height(&row, false, self.font_size);
                 self.rows.splice(idx..idx, [row]);
                 self.has_waiting_indicator = true;
                 self.list_state.splice_with_height_hints(idx..idx, [hint]);
@@ -1527,7 +1564,7 @@ impl AgentTranscriptView {
             }
             _ => false,
         };
-        estimate_row_height(row, expanded)
+        estimate_row_height(row, expanded, self.font_size)
     }
 
     fn find_tool_row_index(&self, call_id: &str) -> Option<usize> {
@@ -1784,12 +1821,15 @@ impl AgentTranscriptView {
 
     fn markdown_style(&mut self, colors: Palette, cx: &App) -> (Pixels, DocumentMarkdownStyle) {
         let theme = cx.theme();
-        let body_size = theme.font_size;
-        let code_size = (body_size - px(1.)).max(px(11.));
+        let body_size = self.font_size;
+        let code_size = derived_code_size(body_size);
+        let rem_size = f32::from(theme.font_size).max(1.0);
+        let paragraph_gap = rems(0.65 * f32::from(body_size) / rem_size);
         let code_font = ui_code_font(cx);
         let key = StyleCacheKey {
             is_dark: theme.is_dark(),
             body_size_bits: f32::from(body_size).to_bits(),
+            rem_size_bits: rem_size.to_bits(),
             code_font,
             bg: colors.bg,
             soft_bg: colors.soft,
@@ -1802,7 +1842,7 @@ impl AgentTranscriptView {
             return (body_size, cached_style.clone());
         }
 
-        let style = document_markdown_style(body_size, code_size, rems(0.65), true, cx);
+        let style = document_markdown_style(body_size, code_size, paragraph_gap, true, cx);
         self.cached_md_style = Some((key, style.clone()));
         self.style_epoch += 1;
         (body_size, style)
@@ -2112,8 +2152,8 @@ impl AgentTranscriptView {
         };
 
         let colors = Palette::for_mode(cx.theme().mode);
-        let body_size = cx.theme().font_size;
-        let meta_size = (body_size - px(1.)).max(px(11.));
+        let body_size = self.font_size;
+        let meta_size = derived_meta_size(body_size);
         let bottom_pad = compute_row_bottom_pad(index, row_count, &row);
 
         let Some(key) = row_pool_key(&row) else {
@@ -2213,8 +2253,8 @@ impl AgentTranscriptView {
         let dim_for_edit = self.compute_dim_for_edit(index, &row);
         let success_color = cx.theme().success;
         let (body_size, md_style) = self.markdown_style(colors, cx);
-        let meta_size = (body_size - px(1.)).max(px(11.));
-        let micro_size = (body_size - px(1.5)).max(px(10.5));
+        let meta_size = derived_meta_size(body_size);
+        let micro_size = derived_micro_size(body_size);
         let code_font = ui_code_font(cx);
         let handlers = self.text_view_handlers(cx);
 
@@ -5459,21 +5499,27 @@ pub(super) fn build_rows_for_item(
     }
 }
 
-pub(super) fn estimate_row_height(row: &TranscriptRow, expanded: bool) -> Pixels {
+pub(super) fn estimate_row_height(
+    row: &TranscriptRow,
+    expanded: bool,
+    font_size: Pixels,
+) -> Pixels {
+    let scale = (f32::from(font_size) / 13.0).max(0.5);
+    let scaled = |base: f32| px(base * scale);
     match row {
         TranscriptRow::AssistantToolCall { .. } => {
             if expanded {
-                px(160.)
+                scaled(160.)
             } else {
-                px(36.)
+                scaled(36.)
             }
         }
         TranscriptRow::AssistantThinking { thinking, .. } => {
             if expanded {
                 let lines = thinking.lines().take(20).count().max(1) as f32;
-                px(44. + lines * 15.)
+                scaled(44. + lines * 15.)
             } else {
-                px(32.)
+                scaled(32.)
             }
         }
         TranscriptRow::User {
@@ -5490,9 +5536,9 @@ pub(super) fn estimate_row_height(row: &TranscriptRow, expanded: bool) -> Pixels
                 0.
             };
             let lines = estimate_wrapped_lines(body, 38).min(12) as f32;
-            px(24. + chip_height + action_pad + lines * 20.)
+            px(24. + chip_height + action_pad + lines * 20. * scale)
         }
-        TranscriptRow::TurnStepsSummary { .. } => px(34.),
+        TranscriptRow::TurnStepsSummary { .. } => scaled(34.),
         TranscriptRow::AssistantTextChunk {
             text,
             streaming,
@@ -5506,32 +5552,32 @@ pub(super) fn estimate_row_height(row: &TranscriptRow, expanded: bool) -> Pixels
             } else {
                 0.
             };
-            px(16. + action_pad + lines * 21.)
+            px(16. + action_pad + lines * 21. * scale)
         }
         TranscriptRow::BashExecution { output, .. } => {
             if output.trim().is_empty() {
-                px(44.)
+                scaled(44.)
             } else {
                 let lines = output.lines().take(12).count().max(1) as f32;
-                px(52. + lines * 15.)
+                px(52. + lines * 15. * scale)
             }
         }
         TranscriptRow::AssistantError { message, .. } => {
             let lines = estimate_wrapped_lines(message, 44).clamp(1, 8) as f32;
-            px(24. + lines * 16.)
+            px(24. + lines * 16. * scale)
         }
         TranscriptRow::Compaction { summary, .. }
         | TranscriptRow::BranchSummary { summary, .. } => {
             let lines = estimate_wrapped_lines(summary, 44).clamp(1, 10) as f32;
-            px(38. + lines * 16.)
+            px(38. + lines * 16. * scale)
         }
         TranscriptRow::Custom { content, .. } => {
             let lines = estimate_wrapped_lines(content, 44).clamp(1, 10) as f32;
-            px(36. + lines * 16.)
+            px(36. + lines * 16. * scale)
         }
         TranscriptRow::SystemNotice { message, .. } => {
             let lines = estimate_wrapped_lines(message, 48).clamp(1, 4) as f32;
-            px(16. + lines * 15.)
+            px(16. + lines * 15. * scale)
         }
         TranscriptRow::SubagentCard {
             latest_activity, ..
@@ -5540,16 +5586,16 @@ pub(super) fn estimate_row_height(row: &TranscriptRow, expanded: bool) -> Pixels
                 .as_ref()
                 .is_some_and(|s| !s.trim().is_empty())
             {
-                px(56.)
+                scaled(56.)
             } else {
-                px(40.)
+                scaled(40.)
             }
         }
         TranscriptRow::SessionMessage { text, .. } => {
             let lines = estimate_wrapped_lines(text, 44).clamp(1, 8) as f32;
-            px(34. + lines * 16.)
+            px(34. + lines * 16. * scale)
         }
-        TranscriptRow::WaitingIndicator => px(32.),
+        TranscriptRow::WaitingIndicator => scaled(32.),
     }
 }
 
@@ -6438,5 +6484,28 @@ mod unit_tests {
             }
             other => panic!("expected TurnStepsSummary, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn derived_font_sizes_stay_below_or_equal_to_body_across_global_bounds() {
+        use gpui::px;
+
+        assert_eq!(super::derived_code_size(px(13.)), px(12.));
+        assert_eq!(super::derived_meta_size(px(13.)), px(12.));
+        assert_eq!(super::derived_micro_size(px(13.)), px(11.5));
+
+        for size in [10.0_f32, 10.5, 11.0, 12.0, 13.0, 18.0, 32.0] {
+            let body = px(size);
+            let code = super::derived_code_size(body);
+            let meta = super::derived_meta_size(body);
+            let micro = super::derived_micro_size(body);
+            assert!(code <= body, "code={code:?} exceeded body={body:?}");
+            assert!(meta <= body, "meta={meta:?} exceeded body={body:?}");
+            assert!(micro <= body, "micro={micro:?} exceeded body={body:?}");
+        }
+
+        assert!(super::derived_code_size(px(32.)) > super::derived_code_size(px(13.)));
+        assert!(super::derived_meta_size(px(13.)) > super::derived_meta_size(px(10.)));
+        assert!(super::derived_micro_size(px(13.)) > super::derived_micro_size(px(10.)));
     }
 }
