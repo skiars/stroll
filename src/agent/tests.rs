@@ -7597,4 +7597,132 @@ for raw in sys.stdin.buffer:
             "expected initial + fallback spawn: {spawns:?}"
         );
     }
+
+    #[test]
+    fn acp_list_sessions_skips_empty_pages_and_stops_on_repeated_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let script_path = write_python_script(
+            dir.path(),
+            "mock_acp_list_skip_empty.py",
+            r#"#!/usr/bin/env python3
+import json
+import os
+import sys
+
+repo_root = os.environ["MOCK_ACP_ROOT"]
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin.buffer:
+    line = raw.decode("utf-8").rstrip("\r\n")
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {
+                    "loadSession": True,
+                    "sessionCapabilities": {"list": {}},
+                },
+                "authMethods": [],
+            },
+        })
+    elif method == "session/new":
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": "acp-cur"}})
+    elif method == "session/list":
+        cursor = params.get("cursor")
+        if cursor is None:
+            emit({"jsonrpc": "2.0", "id": req_id, "result": {"sessions": [], "nextCursor": "empty-1"}})
+        elif cursor == "empty-1":
+            emit({"jsonrpc": "2.0", "id": req_id, "result": {"sessions": [], "nextCursor": "empty-2"}})
+        elif cursor == "empty-2":
+            emit({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "sessions": [
+                        {
+                            "sessionId": "codex-p3-1",
+                            "cwd": repo_root,
+                            "title": "Page 3 Hit",
+                            "updatedAt": "2026-12-18T00:00:00Z",
+                        }
+                    ],
+                    "nextCursor": "repeat-cur",
+                },
+            })
+        elif cursor == "repeat-cur":
+            emit({"jsonrpc": "2.0", "id": req_id, "result": {"sessions": [], "nextCursor": "repeat-cur"}})
+"#,
+        );
+
+        let mut env = BTreeMap::new();
+        env.insert("MOCK_ACP_ROOT".into(), repo.to_string_lossy().into_owned());
+        let driver = AgentEndpoint::Local
+            .start_driver(AgentLaunch {
+                repository: repo.clone(),
+                cwd: repo,
+                profile: AgentProfile {
+                    id: "acp-list-empty".into(),
+                    label: "ACP List Empty".into(),
+                    protocol: AgentProtocol::Acp,
+                    command: script_path.to_string_lossy().into_owned(),
+                    args: Vec::new(),
+                    env,
+                },
+                session_path: None,
+            })
+            .unwrap();
+        let events = driver.events();
+
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready { .. } => Some(()),
+            _ => None,
+        });
+
+        driver.send(AgentCommand::ListSessions).unwrap();
+        let (sessions, next_cursor, append) =
+            recv_until(&events, Duration::from_secs(5), |ev| match ev {
+                AgentEvent::SessionsListed {
+                    sessions,
+                    next_cursor,
+                    append,
+                } => Some((sessions.clone(), next_cursor.clone(), *append)),
+                _ => None,
+            });
+        assert!(!append);
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, "codex-p3-1");
+        assert_eq!(next_cursor.as_deref(), Some("repeat-cur"));
+
+        // Repeated cursor stops immediately without infinite recursion and clears next_cursor.
+        driver
+            .send(AgentCommand::ListSessionsMore {
+                cursor: "repeat-cur".into(),
+            })
+            .unwrap();
+        let (more_sessions, more_cursor, more_append) =
+            recv_until(&events, Duration::from_secs(5), |ev| match ev {
+                AgentEvent::SessionsListed {
+                    sessions,
+                    next_cursor,
+                    append,
+                } => Some((sessions.clone(), next_cursor.clone(), *append)),
+                _ => None,
+            });
+        assert!(more_append);
+        assert!(more_sessions.is_empty());
+        assert_eq!(more_cursor, None);
+    }
 }

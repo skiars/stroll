@@ -5,7 +5,7 @@ use std::{
 
 use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt,
+    ActiveTheme as _, Sizable as _, StyledExt,
     button::ButtonVariants as _,
     h_flex,
     input::{Enter as InputEnter, Escape as InputEscape, Input, MoveDown, MoveUp},
@@ -25,6 +25,8 @@ use crate::{
 };
 
 use super::BackgroundSessionIndicator;
+
+const SESSION_PICKER_LOAD_MORE_THRESHOLD: Pixels = px(48.);
 
 struct PartitionedSession<'a> {
     summary: &'a AgentSessionSummary,
@@ -183,6 +185,10 @@ impl Workspace {
         current_project
     }
 
+    pub(super) fn visible_agent_session_count(&self, cx: &App) -> usize {
+        self.visible_agent_sessions(cx).len()
+    }
+
     fn move_agent_session_picker_selection(
         &mut self,
         delta: isize,
@@ -220,6 +226,9 @@ impl Workspace {
         self.agent_panel
             .session_picker_scroll
             .scroll_to_item(scroll_idx);
+        if delta > 0 && next + 3 >= count && self.agent_panel.sessions_next_cursor.is_some() {
+            self.load_more_agent_sessions(cx);
+        }
         cx.notify();
     }
 
@@ -274,6 +283,8 @@ impl Workspace {
         let this_proj_ws = workspace.clone();
         let all_proj_ws = workspace.clone();
         let load_more_ws = workspace.clone();
+        let scroll_canvas_ws = workspace.clone();
+        let scroll_wheel_ws = workspace.clone();
 
         let render_row = |idx: usize, item: PartitionedSession<'_>| {
             let summary = item.summary;
@@ -683,6 +694,8 @@ impl Workspace {
                                     _ = this_proj_ws.update(cx, |this, cx| {
                                         this.agent_panel.sessions_show_all_projects = false;
                                         this.agent_panel.session_picker_selected = 0;
+                                        this.agent_panel.sessions_auto_load_pages = 0;
+                                        this.maybe_auto_load_more_agent_sessions(cx);
                                         cx.notify();
                                     });
                                 }),
@@ -699,6 +712,8 @@ impl Workspace {
                                     _ = all_proj_ws.update(cx, |this, cx| {
                                         this.agent_panel.sessions_show_all_projects = true;
                                         this.agent_panel.session_picker_selected = 0;
+                                        this.agent_panel.sessions_auto_load_pages = 0;
+                                        this.maybe_auto_load_more_agent_sessions(cx);
                                         cx.notify();
                                     });
                                 }),
@@ -755,7 +770,9 @@ impl Workspace {
                             )
                             .when(
                                 !self.agent_panel.sessions_loading
+                                    && !self.agent_panel.sessions_loading_more
                                     && self.agent_panel.sessions_error.is_none()
+                                    && self.agent_panel.sessions_next_cursor.is_none()
                                     && !has_rows,
                                 |list| {
                                     list.child(
@@ -771,30 +788,93 @@ impl Workspace {
                             .children(list_children)
                             .when(self.agent_panel.sessions_next_cursor.is_some(), |list| {
                                 let loading_more = self.agent_panel.sessions_loading_more;
-                                list.child(
-                                    h_flex().pt_1().justify_center().child(
-                                        quiet_button("agent-sessions-load-more")
-                                            .debug_selector(|| "agent-sessions-load-more".into())
-                                            .h(px(22.))
-                                            .px_2()
-                                            .label_size(micro_size)
-                                            .disabled(loading_more)
-                                            .when(loading_more, |btn| {
-                                                btn.icon(
-                                                    Spinner::new()
-                                                        .with_size(gpui_component::Size::XSmall),
-                                                )
-                                            })
-                                            .label(t!("agent.load_more_sessions"))
-                                            .on_click(move |_, _, cx| {
-                                                _ = load_more_ws.update(cx, |this, cx| {
-                                                    this.load_more_agent_sessions(cx);
-                                                });
-                                            }),
-                                    ),
-                                )
+                                let can_fallback_button = !self.agent_panel.sessions_loading
+                                    && (self.agent_panel.session_picker_scroll.max_offset().y
+                                        <= px(0.)
+                                        || self.agent_panel.sessions_error.is_some());
+                                if loading_more {
+                                    list.child(
+                                        h_flex()
+                                            .debug_selector(|| "agent-sessions-loading-more".into())
+                                            .pt_1()
+                                            .py_1()
+                                            .gap_1p5()
+                                            .justify_center()
+                                            .items_center()
+                                            .text_size(micro_size)
+                                            .text_color(colors.muted)
+                                            .child(
+                                                Spinner::new()
+                                                    .with_size(gpui_component::Size::XSmall),
+                                            )
+                                            .child(t!("agent.loading_sessions")),
+                                    )
+                                } else if can_fallback_button {
+                                    list.child(
+                                        h_flex().pt_1().justify_center().child(
+                                            quiet_button("agent-sessions-load-more")
+                                                .debug_selector(|| {
+                                                    "agent-sessions-load-more".into()
+                                                })
+                                                .h(px(22.))
+                                                .px_2()
+                                                .label_size(micro_size)
+                                                .label(t!("agent.load_more_sessions"))
+                                                .on_click(move |_, _, cx| {
+                                                    _ = load_more_ws.update(cx, |this, cx| {
+                                                        this.load_more_agent_sessions(cx);
+                                                    });
+                                                }),
+                                        ),
+                                    )
+                                } else {
+                                    list
+                                }
                             }),
                     )
+                    .when(self.agent_panel.sessions_next_cursor.is_some(), |wrap| {
+                        let scroll_for_canvas = self.agent_panel.session_picker_scroll.clone();
+                        let scroll_for_wheel = self.agent_panel.session_picker_scroll.clone();
+                        let loading = self.agent_panel.sessions_loading
+                            || self.agent_panel.sessions_loading_more;
+                        let has_error = self.agent_panel.sessions_error.is_some();
+                        wrap.child(
+                            canvas(
+                                move |_, window, cx| {
+                                    if loading || has_error {
+                                        return;
+                                    }
+                                    let offset = scroll_for_canvas.offset();
+                                    let max_offset = scroll_for_canvas.max_offset();
+                                    if max_offset.y > px(0.)
+                                        && (-offset.y + SESSION_PICKER_LOAD_MORE_THRESHOLD)
+                                            >= max_offset.y
+                                    {
+                                        let ws = scroll_canvas_ws.clone();
+                                        window.defer(cx, move |_, cx| {
+                                            _ = ws.update(cx, |this, cx| {
+                                                this.load_more_agent_sessions(cx);
+                                            });
+                                        });
+                                    }
+                                },
+                                |_, (), _, _| {},
+                            )
+                            .absolute()
+                            .size_0(),
+                        )
+                        .on_scroll(
+                            move |event: &ScrollEvent, _window, cx| {
+                                if event.delta.content_delta().y < px(0.)
+                                    && scroll_for_wheel.max_offset().y <= px(0.)
+                                {
+                                    _ = scroll_wheel_ws.update(cx, |this, cx| {
+                                        this.load_more_agent_sessions(cx);
+                                    });
+                                }
+                            },
+                        )
+                    })
                     .child(pane_scrollbar(&self.agent_panel.session_picker_scroll)),
             )
             .into_any_element()

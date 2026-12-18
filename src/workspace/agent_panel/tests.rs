@@ -16740,3 +16740,203 @@ fn agent_panel_restart_local_pi_clears_deleted_session_file_and_switch_error_rol
 
     Ok(())
 }
+
+#[test]
+fn agent_panel_session_picker_auto_fills_and_infinite_scrolls_without_persistent_load_more_button()
+-> Result<()> {
+    use crate::agent::{
+        AgentEndpoint, AgentProfile, AgentProtocol, AgentSessionSummary, ProjectAgentHub,
+        protocol::{AgentCapabilities, AgentSessionSnapshot},
+    };
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(&root)?;
+    fs::write(root.join("README.md"), "# Demo\n")?;
+    init_git_repo(&root)?;
+
+    let (app, workspace, handle) = setup_workspace(
+        &root,
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"acp\"\n[agent.profiles.acp]\nlabel = \"ACP\"\nprotocol = \"acp\"\ncommand = \"acp\"\n",
+        None,
+    )?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    let project_key = visual.update(|_, cx| {
+        workspace
+            .read(cx)
+            .repository
+            .as_deref()
+            .map(ProjectAgentHub::project_key)
+            .unwrap()
+    });
+    let profile = AgentProfile {
+        id: "acp".into(),
+        label: "ACP".into(),
+        protocol: AgentProtocol::Acp,
+        command: "acp".into(),
+        args: Vec::new(),
+        env: Default::default(),
+    };
+    let driver = MockBatch2Driver::new(AgentCapabilities {
+        supports_session_switching: true,
+        ..Default::default()
+    });
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.session.agent_open = Some(true);
+            let h = this.agent_panel.hub.insert(
+                project_key,
+                root.clone(),
+                profile,
+                AgentEndpoint::Local,
+                driver.clone(),
+            );
+            this.attach_agent_handle(h, window, cx);
+        });
+    });
+
+    driver.emit(AgentEvent::Ready {
+        state: AgentSessionSnapshot {
+            session_id: Some("sess-cur".into()),
+            ..Default::default()
+        },
+        models: Vec::new(),
+        thinking_levels: Vec::new(),
+        messages: Vec::new(),
+    });
+    wait(visual, "acp idle", |visual| {
+        visual.update(|_, cx| {
+            matches!(
+                workspace.read(cx).agent_panel.run_state,
+                AgentRunState::Idle
+            )
+        })
+    })?;
+
+    // Open session picker -> sends ListSessions.
+    let _ = driver.take_commands();
+    let trigger = visual
+        .debug_bounds("agent-session-picker-trigger")
+        .expect("session picker trigger");
+    visual.simulate_click(trigger.center(), Modifiers::none());
+    wait(visual, "picker open and ListSessions sent", |visual| {
+        visual.debug_bounds("agent-session-picker").is_some()
+            && driver
+                .take_commands()
+                .into_iter()
+                .any(|cmd| matches!(cmd, AgentCommand::ListSessions))
+    })?;
+
+    // Empty page with next_cursor must NOT show "agent-sessions-load-more" as "No sessions found" error;
+    // instead it auto-triggers ListSessionsMore to continue fetching.
+    driver.emit(AgentEvent::SessionsListed {
+        sessions: Vec::new(),
+        next_cursor: Some("p1".into()),
+        append: false,
+    });
+    wait(visual, "empty page with cursor auto-requests p1", |_| {
+        driver
+            .take_commands()
+            .into_iter()
+            .any(|cmd| matches!(cmd, AgentCommand::ListSessionsMore { cursor } if cursor == "p1"))
+    })?;
+    assert!(visual.debug_bounds("agent-sessions-loading-more").is_some());
+
+    // Emit 3 sessions with cursor p2 -> still below min visible rows (8), so auto-fills p2.
+    let make_summary = |idx: usize| AgentSessionSummary {
+        id: format!("sess-{idx}"),
+        path: PathBuf::from(format!("sess-{idx}")),
+        cwd: root.clone(),
+        title: format!("Session {idx}"),
+        updated_at_ms: 1_700_000_000_000 + idx as u64,
+        message_count: 1,
+        worktree_name: None,
+        is_main_worktree: true,
+    };
+    driver.emit(AgentEvent::SessionsListed {
+        sessions: (1..=3).map(make_summary).collect(),
+        next_cursor: Some("p2".into()),
+        append: true,
+    });
+    wait(visual, "3 rows auto-triggers p2", |_| {
+        driver
+            .take_commands()
+            .into_iter()
+            .any(|cmd| matches!(cmd, AgentCommand::ListSessionsMore { cursor } if cursor == "p2"))
+    })?;
+
+    // Emit 7 more sessions (total 10, overflowing picker viewport) with cursor p3 ->
+    // stops auto-loading AND hides the persistent load-more button while scrollable.
+    driver.emit(AgentEvent::SessionsListed {
+        sessions: (4..=10).map(make_summary).collect(),
+        next_cursor: Some("p3".into()),
+        append: true,
+    });
+    wait(
+        visual,
+        "10 rows rendered and scrollable without load-more button",
+        |visual| {
+            frame(visual);
+            visual.update(|_, cx| {
+                let ws = workspace.read(cx);
+                ws.agent_panel.sessions.len() == 10
+                    && !ws.agent_panel.sessions_loading_more
+                    && ws.agent_panel.session_picker_scroll.max_offset().y > px(0.)
+            }) && visual.debug_bounds("agent-sessions-load-more").is_none()
+        },
+    )?;
+    assert!(
+        !driver
+            .take_commands()
+            .into_iter()
+            .any(|cmd| matches!(cmd, AgentCommand::ListSessionsMore { .. })),
+        "scrollable viewport with >= 8 rows should not auto-load p3 before scrolling"
+    );
+
+    // Scroll to the bottom of the picker -> infinite scroll automatically triggers ListSessionsMore("p3").
+    let list_bounds = visual
+        .debug_bounds("agent-session-row:sess-1")
+        .expect("session row bounds");
+    for _ in 0..8 {
+        visual.simulate_event(ScrollEvent {
+            position: list_bounds.center(),
+            delta: ScrollDelta::Lines(point(0., -6.)),
+            ..ScrollEvent::default()
+        });
+        frame(visual);
+    }
+    wait(
+        visual,
+        "scrolling to bottom triggers ListSessionsMore(p3)",
+        |_| {
+            driver.take_commands().into_iter().any(
+                |cmd| matches!(cmd, AgentCommand::ListSessionsMore { cursor } if cursor == "p3"),
+            )
+        },
+    )?;
+    assert!(visual.debug_bounds("agent-sessions-loading-more").is_some());
+
+    // Emit final page -> cursor cleared and loading-more spinner disappears.
+    driver.emit(AgentEvent::SessionsListed {
+        sessions: (11..=12).map(make_summary).collect(),
+        next_cursor: None,
+        append: true,
+    });
+    wait(
+        visual,
+        "final page appended and loading indicator cleared",
+        |visual| {
+            visual.update(|_, cx| {
+                let ws = workspace.read(cx);
+                ws.agent_panel.sessions.len() == 12
+                    && ws.agent_panel.sessions_next_cursor.is_none()
+                    && !ws.agent_panel.sessions_loading_more
+            }) && visual.debug_bounds("agent-sessions-loading-more").is_none()
+                && visual.debug_bounds("agent-sessions-load-more").is_none()
+        },
+    )?;
+
+    Ok(())
+}

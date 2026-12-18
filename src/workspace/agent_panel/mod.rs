@@ -42,6 +42,9 @@ use crate::{
     session::{AgentProfilePreferences, RightInspectorLayout, RightInspectorTab},
 };
 
+pub(super) const SESSION_PICKER_MIN_VISIBLE_ROWS: usize = 8;
+pub(super) const SESSION_PICKER_MAX_AUTO_LOAD_PAGES: usize = 4;
+
 use super::{
     FileOpen, Palette, SourcePosition, Workspace, WorkspaceView, file_name, file_tabs::TabDrag,
     flash_editor_range, pane_resize_handle, toast, tree_transfer::TreeDrag,
@@ -620,6 +623,7 @@ pub(in crate::workspace) struct AgentPanelState {
     pub(crate) sessions_loading: bool,
     pub(crate) sessions_loading_more: bool,
     pub(crate) sessions_next_cursor: Option<String>,
+    pub(crate) sessions_auto_load_pages: usize,
     pub(crate) sessions_show_all_projects: bool,
     pub(crate) sessions_last_fetched: Option<Instant>,
     pub(crate) sessions_error: Option<String>,
@@ -716,6 +720,8 @@ impl AgentPanelState {
         let filter_sub = cx.subscribe(&session_filter, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 this.agent_panel.session_picker_selected = 0;
+                this.agent_panel.sessions_auto_load_pages = 0;
+                this.maybe_auto_load_more_agent_sessions(cx);
                 cx.notify();
             }
         });
@@ -839,6 +845,7 @@ impl AgentPanelState {
             sessions_loading: false,
             sessions_loading_more: false,
             sessions_next_cursor: None,
+            sessions_auto_load_pages: 0,
             sessions_show_all_projects: false,
             sessions_last_fetched: None,
             sessions_error: None,
@@ -1898,6 +1905,7 @@ impl Workspace {
             self.agent_panel.probes.clear();
             self.agent_panel.sessions.clear();
             self.agent_panel.sessions_next_cursor = None;
+            self.agent_panel.sessions_auto_load_pages = 0;
             self.agent_panel.sessions_loading_more = false;
             self.agent_panel.sessions_last_fetched = None;
             self.agent_panel.picker_worktree_roots.clear();
@@ -1953,6 +1961,7 @@ impl Workspace {
             self.agent_panel.probe_error = None;
             self.agent_panel.sessions.clear();
             self.agent_panel.sessions_next_cursor = None;
+            self.agent_panel.sessions_auto_load_pages = 0;
             self.agent_panel.sessions_loading_more = false;
             self.agent_panel.sessions_last_fetched = None;
             self.agent_panel.picker_worktree_roots.clear();
@@ -2040,6 +2049,7 @@ impl Workspace {
             self.session.agent_profile = Some(default_id.clone());
             self.agent_panel.sessions.clear();
             self.agent_panel.sessions_next_cursor = None;
+            self.agent_panel.sessions_auto_load_pages = 0;
             self.agent_panel.sessions_loading_more = false;
             self.agent_panel.sessions_last_fetched = None;
             self.agent_panel.sessions_error = None;
@@ -2367,15 +2377,19 @@ impl Workspace {
                 match handle.driver.send(AgentCommand::ListSessions) {
                     Ok(()) => {
                         self.agent_panel.sessions_loading = true;
+                        self.agent_panel.sessions_loading_more = false;
+                        self.agent_panel.sessions_auto_load_pages = 0;
                         self.agent_panel.sessions_error = None;
                     }
                     Err(error) => {
                         self.agent_panel.sessions_loading = false;
+                        self.agent_panel.sessions_loading_more = false;
                         self.agent_panel.sessions_error = Some(error.to_string());
                     }
                 }
             } else {
                 self.agent_panel.sessions_loading = false;
+                self.agent_panel.sessions_loading_more = false;
                 self.agent_panel.sessions_error = None;
             }
             return;
@@ -2405,6 +2419,7 @@ impl Workspace {
                     Ok((sessions, roots, worktree_count)) => {
                         this.agent_panel.sessions = sessions;
                         this.agent_panel.sessions_next_cursor = None;
+                        this.agent_panel.sessions_auto_load_pages = 0;
                         this.agent_panel.sessions_last_fetched = Some(Instant::now());
                         this.agent_panel.picker_worktree_roots = roots;
                         this.agent_panel.picker_worktree_count = worktree_count;
@@ -3084,6 +3099,7 @@ impl Workspace {
         self.agent_panel.pending_delete_timer = Task::ready(());
         if open {
             self.agent_panel.completion = None;
+            self.agent_panel.sessions_auto_load_pages = 0;
             self.agent_panel.session_filter.update(cx, |state, cx| {
                 state.set_value("", window, cx);
                 state.focus(window, cx);
@@ -3101,7 +3117,7 @@ impl Workspace {
     }
 
     pub(in crate::workspace) fn load_more_agent_sessions(&mut self, cx: &mut Context<Self>) {
-        if self.agent_panel.sessions_loading_more {
+        if self.agent_panel.sessions_loading || self.agent_panel.sessions_loading_more {
             return;
         }
         let Some(cursor) = self.agent_panel.sessions_next_cursor.clone() else {
@@ -3110,6 +3126,7 @@ impl Workspace {
         let Some(handle) = self.agent_panel.active_handle.clone() else {
             return;
         };
+        self.agent_panel.sessions_error = None;
         if let Err(error) = handle
             .driver
             .send(AgentCommand::ListSessionsMore { cursor })
@@ -3119,6 +3136,20 @@ impl Workspace {
             self.agent_panel.sessions_loading_more = true;
         }
         cx.notify();
+    }
+
+    pub(super) fn maybe_auto_load_more_agent_sessions(&mut self, cx: &mut Context<Self>) {
+        if self.agent_panel.session_picker_open
+            && self.agent_panel.sessions_next_cursor.is_some()
+            && !self.agent_panel.sessions_loading
+            && !self.agent_panel.sessions_loading_more
+            && self.agent_panel.sessions_error.is_none()
+            && self.agent_panel.sessions_auto_load_pages < SESSION_PICKER_MAX_AUTO_LOAD_PAGES
+            && self.visible_agent_session_count(cx) < SESSION_PICKER_MIN_VISIBLE_ROWS
+        {
+            self.agent_panel.sessions_auto_load_pages += 1;
+            self.load_more_agent_sessions(cx);
+        }
     }
 
     pub(in crate::workspace) fn switch_agent_session(
@@ -6506,12 +6537,14 @@ impl Workspace {
                     }
                 } else {
                     self.agent_panel.sessions = sessions;
+                    self.agent_panel.sessions_auto_load_pages = 0;
                 }
                 self.agent_panel.sessions_next_cursor = next_cursor;
                 self.agent_panel.sessions_loading = false;
                 self.agent_panel.sessions_loading_more = false;
                 self.agent_panel.sessions_error = None;
                 self.agent_panel.sessions_last_fetched = Some(Instant::now());
+                self.maybe_auto_load_more_agent_sessions(cx);
             }
             AgentEvent::CapabilitiesUpdated(caps) => {
                 self.agent_panel.capabilities = caps;

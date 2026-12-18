@@ -221,6 +221,8 @@ enum HostInput {
     Transport(TransportEvent),
 }
 
+const MAX_EMPTY_SESSION_LIST_PAGES: usize = 8;
+
 enum PendingRpc {
     Initialize,
     NewSession,
@@ -275,6 +277,8 @@ enum PendingRpc {
     },
     ListSessions {
         append: bool,
+        empty_pages_skipped: usize,
+        seen_cursors: Vec<String>,
     },
     ReadSession {
         requested_id: String,
@@ -2095,14 +2099,19 @@ impl AcpSessionSlot {
                 self.list_sessions_in_flight = true;
                 rpc.send_rpc_request(
                     Some(self.slot_id),
-                    PendingRpc::ListSessions { append: false },
+                    PendingRpc::ListSessions {
+                        append: false,
+                        empty_pages_skipped: 0,
+                        seen_cursors: Vec::new(),
+                    },
                     "session/list",
                     json!({ "cwd": self.cwd }),
                     Some(&self.events),
                 );
             }
             AgentCommand::ListSessionsMore { cursor } => {
-                if !initialized || !caps.supports_list_sessions || cursor.trim().is_empty() {
+                let cursor = cursor.trim().to_owned();
+                if !initialized || !caps.supports_list_sessions || cursor.is_empty() {
                     self.emit(AgentEvent::SessionsListed {
                         sessions: Vec::new(),
                         next_cursor: None,
@@ -2112,7 +2121,11 @@ impl AcpSessionSlot {
                 }
                 rpc.send_rpc_request(
                     Some(self.slot_id),
-                    PendingRpc::ListSessions { append: true },
+                    PendingRpc::ListSessions {
+                        append: true,
+                        empty_pages_skipped: 0,
+                        seen_cursors: vec![cursor.clone()],
+                    },
                     "session/list",
                     json!({
                         "cwd": self.cwd,
@@ -3437,11 +3450,15 @@ impl AcpSessionSlot {
                 self.emit(AgentEvent::Forked { restored_text });
                 self.emit_config_updates(caps);
             }
-            PendingRpc::ListSessions { append } => {
-                if !append {
-                    self.list_sessions_in_flight = false;
-                }
+            PendingRpc::ListSessions {
+                append,
+                empty_pages_skipped,
+                mut seen_cursors,
+            } => {
                 if let Some(err) = error {
+                    if !append {
+                        self.list_sessions_in_flight = false;
+                    }
                     if err.code != -32601 {
                         self.emit(AgentEvent::Error(format_rpc_error(
                             "Failed to list ACP sessions",
@@ -3456,12 +3473,42 @@ impl AcpSessionSlot {
                     return;
                 }
                 let sessions = result.map(parse_session_list).unwrap_or_default();
-                let next_cursor = result
+                let mut next_cursor = result
                     .and_then(|r| r.get("nextCursor"))
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(ToOwned::to_owned);
+                if next_cursor
+                    .as_ref()
+                    .is_some_and(|c| seen_cursors.iter().any(|prev| prev == c))
+                {
+                    next_cursor = None;
+                }
+                if sessions.is_empty()
+                    && let Some(cursor) = next_cursor.clone()
+                    && empty_pages_skipped < MAX_EMPTY_SESSION_LIST_PAGES
+                {
+                    seen_cursors.push(cursor.clone());
+                    rpc.send_rpc_request(
+                        Some(self.slot_id),
+                        PendingRpc::ListSessions {
+                            append,
+                            empty_pages_skipped: empty_pages_skipped + 1,
+                            seen_cursors,
+                        },
+                        "session/list",
+                        json!({
+                            "cwd": self.cwd,
+                            "cursor": cursor,
+                        }),
+                        Some(&self.events),
+                    );
+                    return;
+                }
+                if !append {
+                    self.list_sessions_in_flight = false;
+                }
                 self.emit(AgentEvent::SessionsListed {
                     sessions,
                     next_cursor,
