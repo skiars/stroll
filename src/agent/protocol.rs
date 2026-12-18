@@ -36,6 +36,57 @@ pub(crate) struct AgentCommandInfo {
     pub is_skill: bool,
 }
 
+/// Capabilities advertised by an ACP agent for a specific subagent session.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct SubagentCapabilities {
+    pub can_cancel: bool,
+    pub can_prompt: bool,
+}
+
+/// Foreground execution state of an ACP subagent session.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) enum SubagentState {
+    #[default]
+    Unknown,
+    Running,
+    RequiresAction,
+    Idle {
+        stop_reason: Option<String>,
+        error_message: Option<String>,
+    },
+}
+
+impl SubagentState {
+    pub(crate) fn is_active(&self) -> bool {
+        matches!(self, Self::Running | Self::RequiresAction)
+    }
+
+    pub(crate) fn needs_attention(&self) -> bool {
+        matches!(
+            self,
+            Self::RequiresAction
+                | Self::Idle {
+                    error_message: Some(_),
+                    ..
+                }
+        )
+    }
+}
+
+/// Metadata and latest state for a child subagent session.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct SubagentInfo {
+    pub session_id: String,
+    pub parent_session_id: String,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub cwd: Option<PathBuf>,
+    pub state: SubagentState,
+    pub capabilities: SubagentCapabilities,
+    pub model: Option<AgentModelInfo>,
+    pub thinking_level: Option<String>,
+}
+
 /// Operating mode advertised by an ACP agent.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct AgentModeInfo {
@@ -210,6 +261,14 @@ pub(crate) enum AssistantBlock {
         duration_ms: Option<u64>,
         repo_paths: Vec<String>,
     },
+    Subagent {
+        session_id: String,
+        title: String,
+        description: Option<String>,
+        state: SubagentState,
+        can_cancel: bool,
+        latest_activity: Option<String>,
+    },
 }
 
 /// Normalized conversation transcript item.
@@ -260,6 +319,25 @@ pub(crate) enum TranscriptItem {
         id: String,
         message: String,
     },
+    SubagentCard {
+        id: String,
+        session_id: String,
+        title: String,
+        description: Option<String>,
+        state: SubagentState,
+        can_cancel: bool,
+        latest_activity: Option<String>,
+        timestamp_ms: Option<u64>,
+    },
+    SessionMessage {
+        id: String,
+        message_id: String,
+        sender_session_id: Option<String>,
+        recipient_session_id: Option<String>,
+        incoming: bool,
+        text: String,
+        timestamp_ms: Option<u64>,
+    },
 }
 
 /// Interactive dialog request initiated by an agent extension.
@@ -295,6 +373,8 @@ pub(crate) enum InteractionRequest {
         detail: Option<String>,
         locations: Vec<String>,
         options: Vec<PermissionOption>,
+        source_session_id: Option<String>,
+        source_session_title: Option<String>,
     },
 }
 
@@ -403,6 +483,14 @@ pub(crate) enum AgentCommand {
     },
     ReadSession {
         session_id: String,
+    },
+    CancelSubagent {
+        session_id: String,
+    },
+    PromptSubagent {
+        session_id: String,
+        text: String,
+        images: Vec<AgentImage>,
     },
     RefreshState,
     Shutdown,
@@ -558,6 +646,17 @@ pub(crate) enum AgentEvent {
     },
     ForkFailed {
         error: String,
+    },
+    SubagentUpdated(SubagentInfo),
+    SubagentHistoryLoaded {
+        info: SubagentInfo,
+        messages: Vec<TranscriptItem>,
+        plan: Vec<AgentPlanEntry>,
+        usage: Option<AgentUsage>,
+    },
+    SubagentEvent {
+        session_id: String,
+        event: Box<AgentEvent>,
     },
     Error(String),
     Exited {

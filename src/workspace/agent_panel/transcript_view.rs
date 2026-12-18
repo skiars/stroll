@@ -20,7 +20,7 @@ use rust_i18n::t;
 use serde_json::Value;
 
 use crate::{
-    agent::protocol::{AssistantBlock, ForkMessage, ToolCallStatus, TranscriptItem},
+    agent::protocol::{AssistantBlock, ForkMessage, SubagentState, ToolCallStatus, TranscriptItem},
     doc_graphics::DiagramPreviewFn,
     docs::{
         Destination, DocumentMarkdownStyle, build_panel_text_view, destination,
@@ -164,6 +164,25 @@ pub(super) enum TranscriptRow {
         item_idx: usize,
         id: SharedString,
         message: SharedString,
+    },
+    SubagentCard {
+        item_idx: usize,
+        id: SharedString,
+        session_id: SharedString,
+        title: SharedString,
+        description: Option<SharedString>,
+        state: SubagentState,
+        can_cancel: bool,
+        latest_activity: Option<SharedString>,
+    },
+    SessionMessage {
+        item_idx: usize,
+        id: SharedString,
+        message_id: SharedString,
+        sender_session_id: Option<SharedString>,
+        recipient_session_id: Option<SharedString>,
+        incoming: bool,
+        text: SharedString,
     },
     WaitingIndicator,
 }
@@ -833,7 +852,11 @@ impl AgentTranscriptView {
         self.refresh_expanded_tools_for_item(item);
 
         if item_idx == self.synced_item_count {
-            if matches!(item, TranscriptItem::User { .. }) || self.turns.is_empty() {
+            if matches!(
+                item,
+                TranscriptItem::User { .. } | TranscriptItem::SessionMessage { incoming: true, .. }
+            ) || self.turns.is_empty()
+            {
                 let (turn_key, selector_id) = turn_identity(item_idx, item);
                 let insert_at = self.content_row_end();
                 self.turns.push(TurnEntry {
@@ -1049,7 +1072,7 @@ impl AgentTranscriptView {
                                 }
                             }
                         }
-                        AssistantBlock::Text { .. } => {}
+                        AssistantBlock::Text { .. } | AssistantBlock::Subagent { .. } => {}
                     }
                 }
             }
@@ -1306,8 +1329,12 @@ impl AgentTranscriptView {
         };
         let Ok(Some((item_range, turn_items))) = self.workspace.read_with(cx, |ws, _| {
             let range = self.turns[turn_idx].item_range.clone();
-            ws.agent_panel
-                .transcript
+            let transcript = ws
+                .agent_panel
+                .focused_subagent()
+                .map(|sub| sub.transcript.as_slice())
+                .unwrap_or(&ws.agent_panel.transcript);
+            transcript
                 .get(range.clone())
                 .map(|slice| (range, slice.to_vec()))
         }) else {
@@ -2033,7 +2060,12 @@ impl AgentTranscriptView {
         } else {
             self.expanded_tools.insert(call_id.clone());
             if let Ok(Some(expanded)) = self.workspace.read_with(cx, |ws, _| {
-                find_tool_call_in_transcript(&ws.agent_panel.transcript, &call_id)
+                let transcript = ws
+                    .agent_panel
+                    .focused_subagent()
+                    .map(|sub| sub.transcript.as_slice())
+                    .unwrap_or(&ws.agent_panel.transcript);
+                find_tool_call_in_transcript(transcript, &call_id)
             }) {
                 self.expanded_tool_cache.insert(call_id.clone(), expanded);
             }
@@ -2057,7 +2089,9 @@ impl AgentTranscriptView {
             | TranscriptRow::BranchSummary { item_idx, .. }
             | TranscriptRow::BashExecution { item_idx, .. }
             | TranscriptRow::Custom { item_idx, .. }
-            | TranscriptRow::SystemNotice { item_idx, .. } => Some(*item_idx),
+            | TranscriptRow::SystemNotice { item_idx, .. }
+            | TranscriptRow::SubagentCard { item_idx, .. }
+            | TranscriptRow::SessionMessage { item_idx, .. } => Some(*item_idx),
             TranscriptRow::TurnStepsSummary { first_item_idx, .. } => Some(*first_item_idx),
             TranscriptRow::WaitingIndicator => None,
         }
@@ -2405,6 +2439,14 @@ fn row_pool_key(row: &TranscriptRow) -> Option<SharedString> {
         TranscriptRow::SystemNotice { item_idx, id, .. } => {
             SharedString::from(format!("notice:{id}:{item_idx}"))
         }
+        TranscriptRow::SubagentCard {
+            item_idx,
+            session_id,
+            ..
+        } => SharedString::from(format!("subagent:{session_id}:{item_idx}")),
+        TranscriptRow::SessionMessage { item_idx, id, .. } => {
+            SharedString::from(format!("smsg:{id}:{item_idx}"))
+        }
         TranscriptRow::WaitingIndicator => return None,
     })
 }
@@ -2609,6 +2651,40 @@ impl CachedRowSnapshot {
                 .text_color(colors.muted)
                 .child(message.clone())
                 .into_any_element(),
+            TranscriptRow::SubagentCard {
+                item_idx,
+                session_id,
+                title,
+                description,
+                state,
+                can_cancel,
+                latest_activity,
+                ..
+            } => self.render_subagent_card_row(
+                *item_idx,
+                session_id,
+                title,
+                description.as_ref(),
+                state,
+                *can_cancel,
+                latest_activity.as_ref(),
+            ),
+            TranscriptRow::SessionMessage {
+                item_idx,
+                message_id,
+                sender_session_id,
+                recipient_session_id,
+                incoming,
+                text,
+                ..
+            } => self.render_session_message_row(
+                *item_idx,
+                message_id,
+                sender_session_id.as_ref(),
+                recipient_session_id.as_ref(),
+                *incoming,
+                text,
+            ),
             TranscriptRow::WaitingIndicator => div().into_any_element(),
         };
 
@@ -2620,6 +2696,262 @@ impl CachedRowSnapshot {
             .pb(self.bottom_pad)
             .when(self.dim_for_edit, |row| row.opacity(0.45))
             .child(inner)
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_subagent_card_row(
+        &self,
+        _item_idx: usize,
+        session_id: &SharedString,
+        title: &SharedString,
+        description: Option<&SharedString>,
+        state: &SubagentState,
+        can_cancel: bool,
+        latest_activity: Option<&SharedString>,
+    ) -> AnyElement {
+        let colors = self.colors;
+        let meta_size = self.meta_size;
+        let micro_size = self.micro_size;
+        let active = state.is_active();
+
+        let status_label = match state {
+            SubagentState::Running => t!("agent.subagent_status_running"),
+            SubagentState::RequiresAction => t!("agent.subagent_status_requires_action"),
+            SubagentState::Idle {
+                stop_reason: Some(reason),
+                ..
+            } if reason == "cancelled" => t!("agent.subagent_status_cancelled"),
+            SubagentState::Idle { .. } | SubagentState::Unknown => t!("agent.subagent_status_idle"),
+        };
+
+        let status_color = match state {
+            SubagentState::Running => colors.accent,
+            SubagentState::RequiresAction => colors.warning,
+            SubagentState::Idle {
+                error_message: Some(_),
+                ..
+            } => colors.danger,
+            SubagentState::Idle {
+                stop_reason: Some(reason),
+                ..
+            } if reason == "cancelled" => colors.muted,
+            SubagentState::Idle { .. } => self.success_color,
+            SubagentState::Unknown => colors.muted,
+        };
+
+        let lead_indicator = match state {
+            SubagentState::Running => Spinner::new()
+                .with_size(gpui_component::Size::XSmall)
+                .into_any_element(),
+            SubagentState::RequiresAction => {
+                icon(IconName::CircleAlert, colors.warning, 13.).into_any_element()
+            }
+            SubagentState::Idle {
+                error_message: Some(_),
+                ..
+            } => icon(IconName::TriangleAlert, colors.danger, 13.).into_any_element(),
+            SubagentState::Idle {
+                stop_reason: Some(reason),
+                ..
+            } if reason == "cancelled" => icon(IconName::X, colors.muted, 13.).into_any_element(),
+            SubagentState::Idle { .. } => {
+                icon(IconName::Check, self.success_color, 13.).into_any_element()
+            }
+            SubagentState::Unknown => icon(IconName::Bot, colors.muted, 13.).into_any_element(),
+        };
+
+        let subtitle = match state {
+            SubagentState::Idle {
+                error_message: Some(err),
+                ..
+            } => Some(SharedString::from(err.clone())),
+            _ => latest_activity.cloned(),
+        };
+
+        let selector_id = format!("agent-subagent-card:{session_id}");
+        let cancel_selector = format!("agent-subagent-card-cancel:{session_id}");
+        let click_session = session_id.to_string();
+        let cancel_session = session_id.to_string();
+        let focus_ws = self.workspace.clone();
+        let cancel_ws = self.workspace.clone();
+
+        v_flex()
+            .id(SharedString::from(selector_id.clone()))
+            .debug_selector(move || selector_id.clone())
+            .w_full()
+            .min_w_0()
+            .px_2p5()
+            .py_2()
+            .gap_1()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(if active {
+                colors.accent.opacity(0.35)
+            } else {
+                colors.border
+            })
+            .bg(colors.surface.opacity(0.75))
+            .cursor_pointer()
+            .hover(|s| s.bg(colors.hover))
+            .on_click(move |_, window, cx| {
+                _ = focus_ws.update(cx, |ws, cx| {
+                    ws.focus_subagent(click_session.clone(), window, cx);
+                });
+            })
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_2()
+                    .items_center()
+                    .child(lead_indicator)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(meta_size)
+                            .font_medium()
+                            .text_color(colors.ink)
+                            .child(title.clone()),
+                    )
+                    .when_some(
+                        description.filter(|d| !d.trim().is_empty()).cloned(),
+                        |row, desc| {
+                            row.child(
+                                div()
+                                    .max_w(px(160.))
+                                    .truncate()
+                                    .px_1p5()
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .bg(colors.soft)
+                                    .text_size(micro_size)
+                                    .text_color(colors.muted)
+                                    .child(desc),
+                            )
+                        },
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(micro_size)
+                            .text_color(status_color)
+                            .child(status_label),
+                    )
+                    .when(can_cancel && active, |row| {
+                        row.child(
+                            compact_icon_button(
+                                SharedString::from(cancel_selector.clone()),
+                                IconName::Square,
+                                t!("agent.subagent_cancel"),
+                            )
+                            .debug_selector(move || cancel_selector.clone())
+                            .size(px(18.))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                _ = cancel_ws.update(cx, |ws, cx| {
+                                    ws.cancel_subagent(cancel_session.clone(), cx);
+                                });
+                            }),
+                        )
+                    })
+                    .child(icon(IconName::ChevronRight, colors.muted, 12.)),
+            )
+            .when_some(subtitle.filter(|s| !s.trim().is_empty()), |card, line| {
+                card.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(micro_size)
+                        .text_color(colors.muted)
+                        .child(line),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_session_message_row(
+        &self,
+        item_idx: usize,
+        message_id: &SharedString,
+        sender_session_id: Option<&SharedString>,
+        recipient_session_id: Option<&SharedString>,
+        incoming: bool,
+        text: &SharedString,
+    ) -> AnyElement {
+        let colors = self.colors;
+        let meta_size = self.meta_size;
+        let micro_size = self.micro_size;
+        let label = if incoming {
+            if sender_session_id.is_some() {
+                t!("agent.session_message_from_parent")
+            } else {
+                t!("agent.session_message_from_subagent")
+            }
+        } else {
+            t!("agent.session_message_outgoing")
+        };
+        let target_hint = if incoming {
+            sender_session_id
+        } else {
+            recipient_session_id
+        };
+        let selector_id = format!("agent-session-message:{message_id}");
+
+        v_flex()
+            .id(SharedString::from(format!(
+                "agent-session-message:{message_id}:{item_idx}"
+            )))
+            .debug_selector(move || selector_id.clone())
+            .w_full()
+            .min_w_0()
+            .px_2p5()
+            .py_2()
+            .gap_1()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(colors.border.opacity(0.8))
+            .bg(colors.soft.opacity(0.45))
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_1p5()
+                    .items_center()
+                    .child(icon(IconName::Bot, colors.accent, 12.))
+                    .child(
+                        div()
+                            .text_size(micro_size)
+                            .font_medium()
+                            .text_color(colors.accent)
+                            .child(label),
+                    )
+                    .when_some(
+                        target_hint.filter(|s| !s.is_empty()).cloned(),
+                        |row, hint| {
+                            row.child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(micro_size)
+                                    .text_color(colors.muted)
+                                    .child(hint),
+                            )
+                        },
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_size(meta_size)
+                    .text_color(colors.ink)
+                    .child(text.clone()),
+            )
             .into_any_element()
     }
 
@@ -3476,8 +3808,19 @@ impl CachedRowSnapshot {
                                                         cx.stop_propagation();
                                                         let full = ws
                                                             .read_with(cx, |this, _| {
+                                                                let transcript = this
+                                                                    .agent_panel
+                                                                    .focused_subagent()
+                                                                    .map(|sub| {
+                                                                        sub.transcript.as_slice()
+                                                                    })
+                                                                    .unwrap_or(
+                                                                        &this
+                                                                            .agent_panel
+                                                                            .transcript,
+                                                                    );
                                                                 find_full_tool_output(
-                                                                    &this.agent_panel.transcript,
+                                                                    transcript,
                                                                     copy_call_id.as_ref(),
                                                                 )
                                                             })
@@ -3882,7 +4225,9 @@ fn item_id_str(item: &TranscriptItem) -> &str {
         | TranscriptItem::BranchSummary { id, .. }
         | TranscriptItem::BashExecution { id, .. }
         | TranscriptItem::Custom { id, .. }
-        | TranscriptItem::SystemNotice { id, .. } => id,
+        | TranscriptItem::SystemNotice { id, .. }
+        | TranscriptItem::SubagentCard { id, .. }
+        | TranscriptItem::SessionMessage { id, .. } => id,
     }
 }
 
@@ -3904,7 +4249,10 @@ fn partition_turns(items: &[TranscriptItem]) -> Vec<(SharedString, SharedString,
     }
     let mut start = 0usize;
     for (idx, item) in items.iter().enumerate().skip(1) {
-        if matches!(item, TranscriptItem::User { .. }) {
+        if matches!(
+            item,
+            TranscriptItem::User { .. } | TranscriptItem::SessionMessage { incoming: true, .. }
+        ) {
             let (turn_key, selector_id) = turn_identity(start, &items[start]);
             turns.push((turn_key, selector_id, start..idx));
             start = idx;
@@ -4296,6 +4644,16 @@ enum TurnSegment<'a> {
         item_id: &'a str,
         message: &'a str,
     },
+    SubagentCard {
+        item_idx: usize,
+        item_id: &'a str,
+        session_id: &'a str,
+        title: &'a str,
+        description: Option<&'a str>,
+        state: &'a SubagentState,
+        can_cancel: bool,
+        latest_activity: Option<&'a str>,
+    },
 }
 
 fn segment_turn_items<'a>(
@@ -4387,6 +4745,26 @@ fn segment_turn_items<'a>(
                                 streaming: *streaming,
                             });
                         }
+                        AssistantBlock::Subagent {
+                            session_id,
+                            title,
+                            description,
+                            state,
+                            can_cancel,
+                            latest_activity,
+                        } => {
+                            flush_steps(&mut pending_steps, false, &mut segments);
+                            segments.push(TurnSegment::SubagentCard {
+                                item_idx: idx,
+                                item_id: id,
+                                session_id,
+                                title,
+                                description: description.as_deref(),
+                                state,
+                                can_cancel: *can_cancel,
+                                latest_activity: latest_activity.as_deref(),
+                            });
+                        }
                     }
                 }
                 if let Some(message) = error_message {
@@ -4419,7 +4797,9 @@ fn segment_turn_items<'a>(
             | TranscriptItem::CompactionSummary { .. }
             | TranscriptItem::BranchSummary { .. }
             | TranscriptItem::Custom { .. }
-            | TranscriptItem::SystemNotice { .. } => {
+            | TranscriptItem::SystemNotice { .. }
+            | TranscriptItem::SubagentCard { .. }
+            | TranscriptItem::SessionMessage { .. } => {
                 flush_steps(&mut pending_steps, false, &mut segments);
                 segments.push(TurnSegment::Item(idx));
             }
@@ -4645,6 +5025,27 @@ fn build_turn_rows(
                     message: SharedString::from(message),
                 });
             }
+            TurnSegment::SubagentCard {
+                item_idx,
+                item_id,
+                session_id,
+                title,
+                description,
+                state,
+                can_cancel,
+                latest_activity,
+            } => {
+                rows.push(TranscriptRow::SubagentCard {
+                    item_idx,
+                    id: SharedString::from(item_id),
+                    session_id: SharedString::from(session_id),
+                    title: SharedString::from(title),
+                    description: description.map(SharedString::from),
+                    state: state.clone(),
+                    can_cancel,
+                    latest_activity: latest_activity.map(SharedString::from),
+                });
+            }
         }
     }
 
@@ -4820,6 +5221,25 @@ fn build_assistant_blocks_range(
                     is_last_in_turn: false,
                 });
             }
+            AssistantBlock::Subagent {
+                session_id,
+                title,
+                description,
+                state,
+                can_cancel,
+                latest_activity,
+            } => {
+                out.push(TranscriptRow::SubagentCard {
+                    item_idx,
+                    id: SharedString::from(id),
+                    session_id: SharedString::from(session_id.as_str()),
+                    title: SharedString::from(title.as_str()),
+                    description: description.as_deref().map(SharedString::from),
+                    state: state.clone(),
+                    can_cancel: *can_cancel,
+                    latest_activity: latest_activity.as_deref().map(SharedString::from),
+                });
+            }
         }
     }
 
@@ -4954,6 +5374,46 @@ pub(super) fn build_rows_for_item(
                 message: SharedString::from(message.as_str()),
             });
         }
+        TranscriptItem::SubagentCard {
+            id,
+            session_id,
+            title,
+            description,
+            state,
+            can_cancel,
+            latest_activity,
+            ..
+        } => {
+            out.push(TranscriptRow::SubagentCard {
+                item_idx,
+                id: SharedString::from(id.as_str()),
+                session_id: SharedString::from(session_id.as_str()),
+                title: SharedString::from(title.as_str()),
+                description: description.as_deref().map(SharedString::from),
+                state: state.clone(),
+                can_cancel: *can_cancel,
+                latest_activity: latest_activity.as_deref().map(SharedString::from),
+            });
+        }
+        TranscriptItem::SessionMessage {
+            id,
+            message_id,
+            sender_session_id,
+            recipient_session_id,
+            incoming,
+            text,
+            ..
+        } => {
+            out.push(TranscriptRow::SessionMessage {
+                item_idx,
+                id: SharedString::from(id.as_str()),
+                message_id: SharedString::from(message_id.as_str()),
+                sender_session_id: sender_session_id.as_deref().map(SharedString::from),
+                recipient_session_id: recipient_session_id.as_deref().map(SharedString::from),
+                incoming: *incoming,
+                text: SharedString::from(text.as_str()),
+            });
+        }
     }
 }
 
@@ -5031,6 +5491,22 @@ pub(super) fn estimate_row_height(row: &TranscriptRow, expanded: bool) -> Pixels
             let lines = estimate_wrapped_lines(message, 48).clamp(1, 4) as f32;
             px(16. + lines * 15.)
         }
+        TranscriptRow::SubagentCard {
+            latest_activity, ..
+        } => {
+            if latest_activity
+                .as_ref()
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                px(56.)
+            } else {
+                px(40.)
+            }
+        }
+        TranscriptRow::SessionMessage { text, .. } => {
+            let lines = estimate_wrapped_lines(text, 44).clamp(1, 8) as f32;
+            px(34. + lines * 16.)
+        }
         TranscriptRow::WaitingIndicator => px(32.),
     }
 }
@@ -5042,7 +5518,7 @@ fn last_item_has_visible_assistant(items: &[TranscriptItem]) -> bool {
     blocks.iter().any(|block| match block {
         AssistantBlock::Text { text } => !text.trim().is_empty(),
         AssistantBlock::Thinking { thinking, redacted } => *redacted || !thinking.trim().is_empty(),
-        AssistantBlock::ToolCall { .. } => true,
+        AssistantBlock::ToolCall { .. } | AssistantBlock::Subagent { .. } => true,
     })
 }
 

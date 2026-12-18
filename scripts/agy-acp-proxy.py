@@ -414,6 +414,17 @@ class SessionState:
     loading_replay: list[dict[str, Any]] | None = None
     clients: set[ClientConnection] = dataclasses.field(default_factory=set)
     loading_clients: set[ClientConnection] = dataclasses.field(default_factory=set)
+    parent_session_id: str | None = None
+    child_session_ids: list[str] = dataclasses.field(default_factory=list)
+    latest_subagent_updates: dict[str, dict[str, Any]] = dataclasses.field(
+        default_factory=dict
+    )
+    pending_permissions: dict[str, dict[str, Any]] = dataclasses.field(
+        default_factory=dict
+    )
+    delayed_cancels: dict[str, tuple[ClientConnection, asyncio.Task[None]]] = (
+        dataclasses.field(default_factory=dict)
+    )
 
     def append_completed(self, items: list[dict[str, Any]]) -> None:
         self.completed_updates.extend(items)
@@ -503,8 +514,10 @@ class AcpWorker:
         self.init_result: dict[str, Any] | None = None
         self.init_waiters: list[tuple[ClientConnection, Any]] = []
         self.init_in_flight = False
+        self.negotiated_client_capabilities: dict[str, Any] = {}
 
         self.sessions: dict[str, SessionState] = {}
+        self.child_to_parent: dict[str, str] = {}
         self.recently_closed_sessions: dict[str, None] = {}
         self.pending_permissions: dict[str, tuple[str | None, dict[str, Any]]] = {}
         self.recently_answered_permissions: collections.deque[str] = collections.deque(
@@ -572,6 +585,10 @@ class AcpWorker:
                         for (c, cid) in session.active_turn.load_waiters
                         if c is not client
                     ]
+            for key, (owner, task) in list(session.delayed_cancels.items()):
+                if owner is client:
+                    task.cancel()
+                    session.delayed_cancels.pop(key, None)
             if session.queued_prompts:
                 session.queued_prompts = collections.deque(
                     item for item in session.queued_prompts if item[0] is not client
@@ -595,6 +612,9 @@ class AcpWorker:
                     task.cancel()
                 session.active_turn.delayed_cancels.clear()
                 session.active_turn.load_waiters.clear()
+            for _, task in list(session.delayed_cancels.values()):
+                task.cancel()
+            session.delayed_cancels.clear()
         if self.proc is not None and self.proc.returncode is None:
             try:
                 if self.proc.stdin is not None and not self.proc.stdin.is_closing():
@@ -644,8 +664,79 @@ class AcpWorker:
         for client in list(clients):
             await self._send_to_client(client, obj)
 
+    def _collect_descendants(self, session_id: str) -> list[str]:
+        descendants: list[str] = []
+        visited: set[str] = {session_id}
+        queue = collections.deque([session_id])
+        while queue:
+            cur = queue.popleft()
+            state = self.sessions.get(cur)
+            if state is None:
+                continue
+            for child_id in state.child_session_ids:
+                if child_id not in visited:
+                    visited.add(child_id)
+                    descendants.append(child_id)
+                    queue.append(child_id)
+        return descendants
+
+    def _target_clients_for_session(self, session_id: str) -> set[ClientConnection]:
+        targets: set[ClientConnection] = set()
+        cur: str | None = session_id
+        visited: set[str] = set()
+        while cur and cur not in visited:
+            visited.add(cur)
+            state = self.sessions.get(cur)
+            if state is not None:
+                targets.update(state.clients)
+                parent_id = state.parent_session_id or self.child_to_parent.get(cur)
+            else:
+                parent_id = self.child_to_parent.get(cur)
+            cur = parent_id
+        return targets
+
+    def _ancestor_loading_session(self, session_id: str) -> SessionState | None:
+        cur: str | None = self.child_to_parent.get(session_id)
+        visited: set[str] = {session_id}
+        while cur and cur not in visited:
+            visited.add(cur)
+            state = self.sessions.get(cur)
+            if state is not None and state.loading_replay is not None:
+                return state
+            cur = (
+                state.parent_session_id
+                if state is not None and state.parent_session_id
+                else self.child_to_parent.get(cur)
+            )
+        return None
+
+    def _clear_session_permissions(self, session_id: str) -> None:
+        session = self.sessions.get(session_id)
+        if session is not None:
+            for key, (_, task) in list(session.delayed_cancels.items()):
+                task.cancel()
+                self.pending_permissions.pop(key, None)
+            session.delayed_cancels.clear()
+            for key in list(session.pending_permissions.keys()):
+                self.pending_permissions.pop(key, None)
+            session.pending_permissions.clear()
+            if session.active_turn is not None:
+                for key, (_, task) in list(session.active_turn.delayed_cancels.items()):
+                    task.cancel()
+                    self.pending_permissions.pop(key, None)
+                session.active_turn.delayed_cancels.clear()
+                for key in list(session.active_turn.pending_permissions.keys()):
+                    self.pending_permissions.pop(key, None)
+                session.active_turn.pending_permissions.clear()
+        for key in [
+            k for k, (sid, _) in self.pending_permissions.items() if sid == session_id
+        ]:
+            self.pending_permissions.pop(key, None)
+
     def _mark_session_closed(self, session_id: str) -> None:
-        self.recently_closed_sessions[session_id] = None
+        to_close = [session_id] + self._collect_descendants(session_id)
+        for sid in to_close:
+            self.recently_closed_sessions[sid] = None
         while len(self.recently_closed_sessions) > 1000:
             oldest = next(iter(self.recently_closed_sessions))
             self.recently_closed_sessions.pop(oldest, None)
@@ -653,11 +744,21 @@ class AcpWorker:
     async def _evict_session(
         self, session_id: str, reason: str = "Session closed"
     ) -> None:
+        to_evict = self._collect_descendants(session_id) + [session_id]
+        for sid in to_evict:
+            await self._evict_single_session(sid, reason=reason)
+
+    async def _evict_single_session(
+        self, session_id: str, reason: str = "Session closed"
+    ) -> None:
+        parent_id = self.child_to_parent.pop(session_id, None)
+        if parent_id and parent_id in self.sessions:
+            parent_state = self.sessions[parent_id]
+            if session_id in parent_state.child_session_ids:
+                parent_state.child_session_ids.remove(session_id)
+            parent_state.latest_subagent_updates.pop(session_id, None)
+        self._clear_session_permissions(session_id)
         session = self.sessions.pop(session_id, None)
-        for key in [
-            k for k, (sid, _) in self.pending_permissions.items() if sid == session_id
-        ]:
-            self.pending_permissions.pop(key, None)
         if session is None:
             return
         session.clients.clear()
@@ -747,6 +848,10 @@ class AcpWorker:
         raw_msg: dict[str, Any],
     ) -> None:
         if method == "initialize":
+            if isinstance(params.get("clientCapabilities"), dict):
+                self.negotiated_client_capabilities = deep_copy_json(
+                    params["clientCapabilities"]
+                )
             if self.init_result is not None:
                 await self._send_to_client(
                     client,
@@ -969,15 +1074,44 @@ class AcpWorker:
         # active turn finishes so Stroll keeps live updates inside `replay_buffer` and
         # transitions cleanly to `Idle` on completion without getting stuck in `Streaming`.
         session.clients.add(client)
+        for sub_update in session.latest_subagent_updates.values():
+            await self._send_to_client(client, sub_update)
+        for desc_id in self._collect_descendants(session.session_id):
+            desc = self.sessions.get(desc_id)
+            if desc is None:
+                continue
+            for item in list(desc.completed_updates):
+                await self._send_to_client(client, item)
+            if desc.active_turn is not None:
+                for item in list(desc.active_turn.updates):
+                    await self._send_to_client(client, item)
+            for sub_update in desc.latest_subagent_updates.values():
+                await self._send_to_client(client, sub_update)
+            if desc.latest_plan_update is not None:
+                await self._send_to_client(client, desc.latest_plan_update)
+
         turn.load_waiters.append((client, client_id))
-        perms_snapshot = list(turn.pending_permissions.items())
+        perms_snapshot = list(session.pending_permissions.items())
+        for key, perm in turn.pending_permissions.items():
+            if all(k != key for k, _ in perms_snapshot):
+                perms_snapshot.append((key, perm))
+        for desc_id in self._collect_descendants(session.session_id):
+            desc = self.sessions.get(desc_id)
+            if desc is not None:
+                perms_snapshot.extend(desc.pending_permissions.items())
         for key, perm in perms_snapshot:
-            if key in turn.pending_permissions:
+            if key in self.pending_permissions:
                 await self._send_to_client(client, perm)
 
     async def _handle_client_notification(
         self, method: str, raw_msg: dict[str, Any]
     ) -> None:
+        if method == "session/cancel":
+            params = raw_msg.get("params")
+            if isinstance(params, dict):
+                sid = params.get("sessionId")
+                if isinstance(sid, str) and sid in self.child_to_parent:
+                    self._clear_session_permissions(sid)
         await self._send_upstream(raw_msg)
 
     async def _handle_client_response(
@@ -1000,16 +1134,19 @@ class AcpWorker:
             and result["outcome"].get("outcome") == "cancelled"
         )
 
-        if (
-            is_cancelled
-            and session is not None
-            and session.active_turn is not None
-            and key in session.active_turn.pending_permissions
-        ):
+        has_session_perm = session is not None and (
+            key in session.pending_permissions
+            or (
+                session.active_turn is not None
+                and key in session.active_turn.pending_permissions
+            )
+        )
+        if is_cancelled and has_session_perm:
+            assert session is not None
             # Stroll cancels pending permissions on graceful shutdown right before closing stdin.
             # Delay forwarding briefly; if this client disconnects first, keep the prompt alive.
             turn = session.active_turn
-            existing = turn.delayed_cancels.pop(key, None)
+            existing = session.delayed_cancels.pop(key, None)
             if existing is not None:
                 existing[1].cancel()
 
@@ -1020,23 +1157,29 @@ class AcpWorker:
                     return
                 if client not in self.clients or client.closed:
                     return
-                turn.delayed_cancels.pop(key, None)
-                turn.pending_permissions.pop(key, None)
+                session.delayed_cancels.pop(key, None)
+                session.pending_permissions.pop(key, None)
+                if turn is not None:
+                    turn.delayed_cancels.pop(key, None)
+                    turn.pending_permissions.pop(key, None)
                 self.pending_permissions.pop(key, None)
                 self.recently_answered_permissions.append(key)
                 await self._send_upstream(msg)
 
-            turn.delayed_cancels[key] = (
-                client,
-                asyncio.create_task(send_delayed_cancel()),
-            )
+            task = asyncio.create_task(send_delayed_cancel())
+            session.delayed_cancels[key] = (client, task)
             return
 
-        if session is not None and session.active_turn is not None:
-            delayed = session.active_turn.delayed_cancels.pop(key, None)
+        if session is not None:
+            delayed = session.delayed_cancels.pop(key, None)
             if delayed is not None:
                 delayed[1].cancel()
-            session.active_turn.pending_permissions.pop(key, None)
+            session.pending_permissions.pop(key, None)
+            if session.active_turn is not None:
+                turn_delayed = session.active_turn.delayed_cancels.pop(key, None)
+                if turn_delayed is not None:
+                    turn_delayed[1].cancel()
+                session.active_turn.pending_permissions.pop(key, None)
         self.pending_permissions.pop(key, None)
         self.recently_answered_permissions.append(key)
         await self._send_upstream(msg)
@@ -1150,17 +1293,19 @@ class AcpWorker:
                 if session_id in self.recently_closed_sessions:
                     return
                 session = self._get_or_create_session(session_id)
+                session.pending_permissions[key] = msg
                 if session.active_turn is not None:
                     session.active_turn.pending_permissions[key] = msg
-                await self._send_to_clients(session.clients, msg)
+                targets = self._target_clients_for_session(session_id)
+                await self._send_to_clients(targets, msg)
             else:
                 await self._send_to_clients(self.clients, msg)
             return
 
         if session_id is not None:
-            session = self.sessions.get(session_id)
-            if session is not None and session.clients:
-                await self._send_to_client(next(iter(session.clients)), msg)
+            targets = self._target_clients_for_session(session_id)
+            if targets:
+                await self._send_to_client(next(iter(targets)), msg)
                 return
         if self.clients:
             await self._send_to_client(next(iter(self.clients)), msg)
@@ -1176,13 +1321,30 @@ class AcpWorker:
                 if not isinstance(update, dict):
                     update = params
                 kind = update.get("sessionUpdate")
-                if kind == "available_commands_update":
+                if kind == "available_commands_update" and (
+                    session_id is None or session_id not in self.child_to_parent
+                ):
                     self.worker_available_commands = msg
                 if session_id is not None:
                     if session_id in self.recently_closed_sessions:
                         return
                     session = self._get_or_create_session(session_id)
-                    if kind == "available_commands_update":
+                    if kind == "subagent_update":
+                        child_sid = update.get("sessionId")
+                        if isinstance(child_sid, str) and child_sid:
+                            self.child_to_parent[child_sid] = session_id
+                            child_session = self._get_or_create_session(child_sid)
+                            child_session.parent_session_id = session_id
+                            if child_sid not in session.child_session_ids:
+                                session.child_session_ids.append(child_sid)
+                            session.latest_subagent_updates[child_sid] = msg
+                            child_state = update.get("state")
+                            if (
+                                isinstance(child_state, dict)
+                                and child_state.get("state") == "idle"
+                            ):
+                                self._clear_session_permissions(child_sid)
+                    elif kind == "available_commands_update":
                         session.available_commands_update = msg
                     elif kind == "plan":
                         session.latest_plan_update = msg
@@ -1203,10 +1365,35 @@ class AcpWorker:
                         targets = session.loading_clients or session.clients
                         await self._send_to_clients(targets, msg)
                         return
+                    ancestor_loading = self._ancestor_loading_session(session_id)
+                    if ancestor_loading is not None:
+                        if kind not in ("available_commands_update", "plan"):
+                            session.append_completed([msg])
+                        targets = (
+                            ancestor_loading.loading_clients
+                            or self._target_clients_for_session(session_id)
+                        )
+                        await self._send_to_clients(targets, msg)
+                        return
                     if session.active_turn is not None:
                         if kind not in ("available_commands_update", "plan"):
                             session.active_turn.updates.append(msg)
-                    await self._send_to_clients(session.clients, msg)
+                    elif kind not in ("available_commands_update", "plan") and (
+                        session_id in self.child_to_parent
+                        or kind
+                        in (
+                            "subagent_update",
+                            "session_message",
+                            "session_message_chunk",
+                            "agent_message_chunk",
+                            "agent_thought_chunk",
+                            "tool_call",
+                            "tool_call_update",
+                        )
+                    ):
+                        session.append_completed([msg])
+                    targets = self._target_clients_for_session(session_id)
+                    await self._send_to_clients(targets, msg)
                     return
         await self._send_to_clients(self.clients, msg)
 
@@ -1265,6 +1452,21 @@ class AcpWorker:
             and isinstance(result, dict)
         ):
             sid = result.get("sessionId")
+            if isinstance(sid, str) and sid:
+                self.recently_closed_sessions.pop(sid, None)
+                session = self._get_or_create_session(sid)
+                session.last_session_result = deep_copy_json(result)
+                if pending.client is not None and pending.client in self.clients:
+                    session.clients.add(pending.client)
+
+        elif (
+            pending.method == "session/resume"
+            and error is None
+            and isinstance(result, dict)
+        ):
+            sid = result.get("sessionId")
+            if not isinstance(sid, str) or not sid:
+                sid = pending.session_id
             if isinstance(sid, str) and sid:
                 self.recently_closed_sessions.pop(sid, None)
                 session = self._get_or_create_session(sid)
@@ -1397,11 +1599,11 @@ class AcpWorker:
                     if turn is not None
                     else None,
                     "turn_updates": len(turn.updates) if turn is not None else 0,
-                    "pending_permissions": len(turn.pending_permissions)
-                    if turn is not None
-                    else 0,
+                    "pending_permissions": len(s.pending_permissions),
                     "completed_updates": len(s.completed_updates),
                     "queued_prompts": len(s.queued_prompts),
+                    "parent_session_id": s.parent_session_id,
+                    "child_session_ids": list(s.child_session_ids),
                 }
             )
         client_pids = sorted(c.peer_pid for c in self.clients if c.peer_pid is not None)

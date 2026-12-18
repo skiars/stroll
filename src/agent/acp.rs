@@ -22,7 +22,8 @@ use super::{
         AgentDriver, AgentEvent, AgentImage, AgentModeInfo, AgentModelInfo, AgentPlanEntry,
         AgentRunState, AgentSessionSnapshot, AgentUsage, AssistantBlock, ForkMessage,
         InteractionRequest, InteractionResponse, NotifyLevel, PermissionOption,
-        PermissionOptionKind, ToolCallStatus, TranscriptItem,
+        PermissionOptionKind, SubagentCapabilities, SubagentInfo, SubagentState, ToolCallStatus,
+        TranscriptItem,
     },
     transport::{Transport, TransportEvent},
 };
@@ -107,6 +108,8 @@ pub(crate) struct AcpClientCapabilities {
     pub terminal: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<AcpClientSessionCapabilities>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagents: Option<Value>,
 }
 
 /// Client metadata advertised during ACP initialization.
@@ -232,6 +235,11 @@ enum PendingRpc {
         is_compaction: bool,
         optimistic_user_id: Option<String>,
         optimistic_turn_entry_id: Option<String>,
+    },
+    SubagentPrompt {
+        session_id: String,
+        prompt_text: String,
+        optimistic_user_id: Option<String>,
     },
     SetModel {
         model_id: String,
@@ -656,11 +664,68 @@ struct ReplayState {
     pending_before_cursor_msg_id: Option<String>,
     pending_before_cursor_rewindable: bool,
     available_commands: Option<Vec<AgentCommandInfo>>,
+    plan_entries: Vec<AgentPlanEntry>,
+    session_messages: HashMap<String, usize>,
+    subagents: BTreeMap<String, ReplaySubagentState>,
+    subagent_order: Vec<String>,
+}
+
+struct ReplaySubagentState {
+    info: SubagentInfo,
+    messages: Vec<TranscriptItem>,
+    pending_user_text: String,
+    pending_assistant: Option<Vec<AssistantBlock>>,
+    plan_entries: Vec<AgentPlanEntry>,
+    last_usage: Option<AgentUsage>,
+    session_messages: HashMap<String, usize>,
+}
+
+impl ReplaySubagentState {
+    fn new(session_id: String, parent_session_id: String) -> Self {
+        Self {
+            info: SubagentInfo {
+                session_id,
+                parent_session_id,
+                ..Default::default()
+            },
+            messages: Vec::new(),
+            pending_user_text: String::new(),
+            pending_assistant: None,
+            plan_entries: Vec::new(),
+            last_usage: None,
+            session_messages: HashMap::new(),
+        }
+    }
+}
+
+struct AcpSubagentSlot {
+    info: SubagentInfo,
+    transcript: Vec<TranscriptItem>,
+    streaming_assistant: Option<StreamingAssistant>,
+    plan_entries: Vec<AgentPlanEntry>,
+    last_usage: Option<AgentUsage>,
+    is_streaming: bool,
+    session_messages: HashMap<String, usize>,
+}
+
+impl AcpSubagentSlot {
+    fn new(info: SubagentInfo) -> Self {
+        Self {
+            is_streaming: info.state.is_active(),
+            info,
+            transcript: Vec::new(),
+            streaming_assistant: None,
+            plan_entries: Vec::new(),
+            last_usage: None,
+            session_messages: HashMap::new(),
+        }
+    }
 }
 
 struct PendingPermission {
     rpc_id: Value,
     options: Vec<PermissionOption>,
+    session_id: Option<String>,
 }
 
 /// Agent Client Protocol (ACP) JSON-RPC 2.0 driver implementing `AgentDriver`.
@@ -1111,6 +1176,7 @@ impl AcpHostLoop {
                     compaction: json!({}),
                     notices: json!({}),
                 }),
+                subagents: Some(json!({})),
             },
             client_info: Some(AcpClientInfo {
                 name: "stroll".into(),
@@ -1256,9 +1322,9 @@ impl AcpHostLoop {
 
             let msg_sid = params.get("sessionId").and_then(Value::as_str);
             let target_slot_id = if let Some(sid) = msg_sid {
-                self.slots.iter().find_map(|(&slot_id, slot)| {
-                    (slot.session_id.as_deref() == Some(sid)).then_some(slot_id)
-                })
+                self.slots
+                    .iter()
+                    .find_map(|(&slot_id, slot)| slot.owns_session(sid).then_some(slot_id))
             } else if self.slots.len() == 1 {
                 self.slots.keys().next().copied()
             } else {
@@ -1285,11 +1351,21 @@ impl AcpHostLoop {
             let slot = self.slots.get_mut(&slot_id).expect("verified slot_id");
             let detail = extract_permission_detail(tool_call.get("rawInput"));
             let locations = extract_acp_repo_paths(tool_call, &slot.repo_root);
+            let (source_session_id, source_session_title) = msg_sid
+                .and_then(|sid| slot.subagents.get(sid))
+                .map(|sub| {
+                    (
+                        Some(sub.info.session_id.clone()),
+                        Some(subagent_display_title(&sub.info)),
+                    )
+                })
+                .unwrap_or((None, None));
             slot.pending_permissions.insert(
                 interaction_id.clone(),
                 PendingPermission {
                     rpc_id,
                     options: parsed_options.clone(),
+                    session_id: msg_sid.map(ToOwned::to_owned),
                 },
             );
             slot.emit(AgentEvent::InteractionRequested(
@@ -1299,6 +1375,8 @@ impl AcpHostLoop {
                     detail,
                     locations,
                     options: parsed_options,
+                    source_session_id,
+                    source_session_title,
                 },
             ));
             return;
@@ -1326,52 +1404,44 @@ impl AcpHostLoop {
             return;
         };
 
-        let target_slot_ids: Vec<u64> =
-            if let Some(msg_sid) = params.get("sessionId").and_then(Value::as_str) {
-                let mut matched: Vec<u64> = self
+        let msg_sid = params.get("sessionId").and_then(Value::as_str);
+        let target_slot_ids: Vec<u64> = if let Some(msg_sid) = msg_sid {
+            let mut matched: Vec<u64> = self
+                .slots
+                .iter()
+                .filter_map(|(&slot_id, slot)| slot.owns_session(msg_sid).then_some(slot_id))
+                .collect();
+            if matched.is_empty() {
+                let awaiting_new: Vec<u64> = self
                     .slots
                     .iter()
                     .filter_map(|(&slot_id, slot)| {
-                        let matches = if let Some(replay) = &slot.replay_buffer {
-                            replay.requested_session_id == msg_sid
-                        } else {
-                            slot.session_id.as_deref() == Some(msg_sid)
-                                || slot.read_only_session_id.as_deref() == Some(msg_sid)
-                        };
-                        matches.then_some(slot_id)
+                        (slot.replay_buffer.is_none()
+                            && slot.session_id.is_none()
+                            && self.rpc.pending.values().any(|(sid, kind)| {
+                                *sid == Some(slot_id)
+                                    && matches!(
+                                        kind,
+                                        PendingRpc::NewSession | PendingRpc::ForkViaNew { .. }
+                                    )
+                            }))
+                        .then_some(slot_id)
                     })
                     .collect();
-                if matched.is_empty() {
-                    let awaiting_new: Vec<u64> = self
-                        .slots
-                        .iter()
-                        .filter_map(|(&slot_id, slot)| {
-                            (slot.replay_buffer.is_none()
-                                && slot.session_id.is_none()
-                                && self.rpc.pending.values().any(|(sid, kind)| {
-                                    *sid == Some(slot_id)
-                                        && matches!(
-                                            kind,
-                                            PendingRpc::NewSession | PendingRpc::ForkViaNew { .. }
-                                        )
-                                }))
-                            .then_some(slot_id)
-                        })
-                        .collect();
-                    if awaiting_new.len() == 1 {
-                        matched = awaiting_new;
-                    }
+                if awaiting_new.len() == 1 {
+                    matched = awaiting_new;
                 }
-                matched
-            } else if self.slots.len() == 1 {
-                self.slots.keys().copied().collect()
-            } else {
-                Vec::new()
-            };
+            }
+            matched
+        } else if self.slots.len() == 1 {
+            self.slots.keys().copied().collect()
+        } else {
+            Vec::new()
+        };
 
         for slot_id in target_slot_ids {
             if let Some(slot) = self.slots.get_mut(&slot_id) {
-                slot.handle_session_update(params, &self.caps);
+                slot.handle_session_update(msg_sid, params, &self.caps);
             }
         }
     }
@@ -1523,6 +1593,9 @@ struct AcpSessionSlot {
     available_commands: Vec<AgentCommandInfo>,
     active_compaction_summaries: HashMap<String, String>,
     read_only_session_id: Option<String>,
+    session_messages: HashMap<String, usize>,
+    subagents: BTreeMap<String, AcpSubagentSlot>,
+    subagent_order: Vec<String>,
 }
 
 impl AcpSessionSlot {
@@ -1571,6 +1644,19 @@ impl AcpSessionSlot {
             available_commands: Vec::new(),
             active_compaction_summaries: HashMap::new(),
             read_only_session_id: None,
+            session_messages: HashMap::new(),
+            subagents: BTreeMap::new(),
+            subagent_order: Vec::new(),
+        }
+    }
+
+    fn owns_session(&self, session_id: &str) -> bool {
+        if let Some(replay) = &self.replay_buffer {
+            replay.requested_session_id == session_id || replay.subagents.contains_key(session_id)
+        } else {
+            self.session_id.as_deref() == Some(session_id)
+                || self.read_only_session_id.as_deref() == Some(session_id)
+                || self.subagents.contains_key(session_id)
         }
     }
 
@@ -2116,6 +2202,24 @@ impl AcpSessionSlot {
                     );
                 }
             }
+            AgentCommand::CancelSubagent { session_id } => {
+                let trimmed = session_id.trim().to_owned();
+                if !trimmed.is_empty() {
+                    self.cancel_subagent_pending_permissions(&trimmed, rpc);
+                    rpc.send_rpc_notification(
+                        "session/cancel",
+                        json!({ "sessionId": trimmed }),
+                        Some(&self.events),
+                    );
+                }
+            }
+            AgentCommand::PromptSubagent {
+                session_id,
+                text,
+                images,
+            } => {
+                self.send_subagent_prompt_request(session_id, text, images, rpc, caps);
+            }
             AgentCommand::Fork { entry_id } => {
                 self.handle_fork_at_message(&entry_id, rpc, caps);
             }
@@ -2169,6 +2273,7 @@ impl AcpSessionSlot {
                     self.emit(AgentEvent::ForkMessagesUpdated(
                         self.eligible_fork_messages(caps),
                     ));
+                    self.emit_subagent_histories();
                 }
             }
             AgentCommand::SetAutoCompaction { .. }
@@ -2343,6 +2448,189 @@ impl AcpSessionSlot {
         self.last_assistant_message_id = None;
         self.user_turns.clear();
         self.active_prompt_turn_idx = None;
+        self.session_messages.clear();
+        self.subagents.clear();
+        self.subagent_order.clear();
+    }
+
+    fn cancel_subagent_pending_permissions(&mut self, session_id: &str, rpc: &RpcMessenger) {
+        let matching_keys: Vec<String> = self
+            .pending_permissions
+            .iter()
+            .filter_map(|(key, entry)| {
+                entry
+                    .session_id
+                    .as_deref()
+                    .filter(|perm_sid| {
+                        is_subagent_or_descendant(&self.subagents, perm_sid, session_id)
+                    })
+                    .map(|_| key.clone())
+            })
+            .collect();
+        for key in matching_keys {
+            if let Some(entry) = self.pending_permissions.remove(&key) {
+                rpc.send_raw_json(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": entry.rpc_id,
+                        "result": {
+                            "outcome": { "outcome": "cancelled" },
+                        },
+                    }),
+                    None,
+                );
+            }
+        }
+    }
+
+    fn emit_subagent_histories(&self) {
+        for sid in &self.subagent_order {
+            let Some(sub) = self.subagents.get(sid) else {
+                continue;
+            };
+            let mut messages = sub.transcript.clone();
+            if let Some(assistant) = &sub.streaming_assistant {
+                messages.push(TranscriptItem::Assistant {
+                    id: assistant.id.clone(),
+                    blocks: assistant.blocks.clone(),
+                    model: sub.info.model.as_ref().map(|m| m.id.clone()),
+                    provider: sub
+                        .info
+                        .model
+                        .as_ref()
+                        .map(|m| m.provider.clone())
+                        .filter(|p| !p.is_empty()),
+                    usage: assistant.usage.clone(),
+                    stop_reason: None,
+                    error_message: None,
+                    streaming: true,
+                    timestamp_ms: None,
+                });
+            }
+            self.emit(AgentEvent::SubagentHistoryLoaded {
+                info: sub.info.clone(),
+                messages,
+                plan: sub.plan_entries.clone(),
+                usage: sub.last_usage.clone(),
+            });
+        }
+    }
+
+    fn send_subagent_prompt_request(
+        &mut self,
+        session_id: String,
+        text: String,
+        images: Vec<AgentImage>,
+        rpc: &mut RpcMessenger,
+        caps: &HostCapabilities,
+    ) {
+        let trimmed_sid = session_id.trim().to_owned();
+        let Some(sub) = self.subagents.get(&trimmed_sid) else {
+            let error = format!("Subagent session '{trimmed_sid}' was not found.");
+            self.emit(AgentEvent::SubagentEvent {
+                session_id: trimmed_sid,
+                event: Box::new(AgentEvent::PromptRejected {
+                    message: text,
+                    error: error.clone(),
+                }),
+            });
+            self.emit(AgentEvent::Error(error));
+            return;
+        };
+        if !sub.info.capabilities.can_prompt {
+            let error = "This subagent session does not accept direct prompts.".to_owned();
+            self.emit(AgentEvent::SubagentEvent {
+                session_id: trimmed_sid,
+                event: Box::new(AgentEvent::PromptRejected {
+                    message: text,
+                    error: error.clone(),
+                }),
+            });
+            self.emit(AgentEvent::Error(error));
+            return;
+        }
+        if !images.is_empty() && !caps.supports_image_prompt {
+            let error = "This ACP agent does not support image attachments.".to_owned();
+            self.emit(AgentEvent::SubagentEvent {
+                session_id: trimmed_sid,
+                event: Box::new(AgentEvent::PromptRejected {
+                    message: text,
+                    error: error.clone(),
+                }),
+            });
+            self.emit(AgentEvent::Error(error));
+            return;
+        }
+
+        let image_count = images.len();
+        let mut prompt = Vec::new();
+        if !text.is_empty() || image_count == 0 {
+            prompt.push(json!({
+                "type": "text",
+                "text": text,
+            }));
+        }
+        for img in images {
+            prompt.push(json!({
+                "type": "image",
+                "data": img.data,
+                "mimeType": img.mime_type,
+            }));
+        }
+        let display_text = if image_count == 0 {
+            text.clone()
+        } else {
+            let marker = if image_count == 1 {
+                "[1 image attached]".to_owned()
+            } else {
+                format!("[{image_count} images attached]")
+            };
+            if text.trim().is_empty() {
+                marker
+            } else {
+                format!("{text}\n{marker}")
+            }
+        };
+
+        let user_id = self.next_msg_id();
+        let user_item = TranscriptItem::User {
+            id: user_id.clone(),
+            text: display_text,
+            timestamp_ms: None,
+        };
+        let sub = self
+            .subagents
+            .get_mut(&trimmed_sid)
+            .expect("verified subagent exists");
+        sub.transcript.push(user_item.clone());
+        sub.is_streaming = true;
+        sub.info.state = SubagentState::Running;
+        let updated_info = sub.info.clone();
+
+        self.emit(AgentEvent::SubagentUpdated(updated_info));
+        self.emit(AgentEvent::SubagentEvent {
+            session_id: trimmed_sid.clone(),
+            event: Box::new(AgentEvent::MessageStarted { item: user_item }),
+        });
+        self.emit(AgentEvent::SubagentEvent {
+            session_id: trimmed_sid.clone(),
+            event: Box::new(AgentEvent::RunStateChanged(AgentRunState::Streaming)),
+        });
+
+        rpc.send_rpc_request(
+            Some(self.slot_id),
+            PendingRpc::SubagentPrompt {
+                session_id: trimmed_sid.clone(),
+                prompt_text: text,
+                optimistic_user_id: Some(user_id),
+            },
+            "session/prompt",
+            json!({
+                "sessionId": trimmed_sid,
+                "prompt": prompt,
+            }),
+            Some(&self.events),
+        );
     }
 
     fn handle_interaction_response(&mut self, response: InteractionResponse, rpc: &RpcMessenger) {
@@ -2533,7 +2821,7 @@ impl AcpSessionSlot {
                 self.reset_conversation_state(caps);
                 self.emit(AgentEvent::PlanUpdated(Vec::new()));
                 self.replay_buffer = saved_replay;
-                let (replayed, replay_title, replay_usage, replay_commands) =
+                let (replayed, replay_title, replay_usage, replay_commands, replay_plan) =
                     self.take_replayed_state();
                 if let Some(title) = replay_title {
                     self.session_name = Some(title);
@@ -2548,6 +2836,9 @@ impl AcpSessionSlot {
                     self.available_commands = cmds;
                 }
                 self.finish_session_start(session_id.clone(), result, replayed, rpc, caps);
+                if !replay_plan.is_empty() {
+                    self.emit(AgentEvent::PlanUpdated(replay_plan));
+                }
                 if !self.available_commands.is_empty() {
                     self.emit(AgentEvent::AvailableCommandsUpdated(
                         self.available_commands.clone(),
@@ -2709,6 +3000,140 @@ impl AcpSessionSlot {
                 self.emit(AgentEvent::ForkMessagesUpdated(
                     self.eligible_fork_messages(caps),
                 ));
+            }
+            PendingRpc::SubagentPrompt {
+                session_id,
+                prompt_text,
+                optimistic_user_id,
+            } => {
+                let mut pending_events = Vec::new();
+                {
+                    let Some(sub) = self.subagents.get_mut(&session_id) else {
+                        return;
+                    };
+                    sub.is_streaming = false;
+                    if let Some(err) = error {
+                        let msg = format_rpc_error("ACP subagent prompt failed", &err);
+                        if let Some(mut assistant) = sub.streaming_assistant.take() {
+                            settle_unfinished_tool_calls(&mut assistant.blocks, true);
+                            let item = TranscriptItem::Assistant {
+                                id: assistant.id,
+                                blocks: assistant.blocks,
+                                model: sub.info.model.as_ref().map(|m| m.id.clone()),
+                                provider: sub
+                                    .info
+                                    .model
+                                    .as_ref()
+                                    .map(|m| m.provider.clone())
+                                    .filter(|p| !p.is_empty()),
+                                usage: assistant.usage,
+                                stop_reason: Some("error".into()),
+                                error_message: Some(msg.clone()),
+                                streaming: false,
+                                timestamp_ms: None,
+                            };
+                            sub.transcript.push(item.clone());
+                            pending_events.push(AgentEvent::SubagentEvent {
+                                session_id: session_id.clone(),
+                                event: Box::new(AgentEvent::MessageEnded { item }),
+                            });
+                        } else if let Some(user_id) = optimistic_user_id {
+                            if matches!(
+                                sub.transcript.last(),
+                                Some(TranscriptItem::User { id, .. }) if id == &user_id
+                            ) {
+                                sub.transcript.pop();
+                                let replaced = sub.transcript.clone();
+                                pending_events.push(AgentEvent::SubagentEvent {
+                                    session_id: session_id.clone(),
+                                    event: Box::new(AgentEvent::TranscriptReplaced(replaced)),
+                                });
+                            }
+                            pending_events.push(AgentEvent::SubagentEvent {
+                                session_id: session_id.clone(),
+                                event: Box::new(AgentEvent::PromptRejected {
+                                    message: prompt_text,
+                                    error: msg.clone(),
+                                }),
+                            });
+                        }
+                        sub.info.state = SubagentState::Idle {
+                            stop_reason: Some("error".into()),
+                            error_message: Some(msg.clone()),
+                        };
+                        let info = sub.info.clone();
+                        pending_events.push(AgentEvent::SubagentUpdated(info));
+                        pending_events.push(AgentEvent::SubagentEvent {
+                            session_id: session_id.clone(),
+                            event: Box::new(AgentEvent::Error(msg)),
+                        });
+                        pending_events.push(AgentEvent::SubagentEvent {
+                            session_id: session_id.clone(),
+                            event: Box::new(AgentEvent::AgentSettled { aborted: false }),
+                        });
+                        pending_events.push(AgentEvent::SubagentEvent {
+                            session_id,
+                            event: Box::new(AgentEvent::RunStateChanged(AgentRunState::Idle)),
+                        });
+                    } else {
+                        let result = result.unwrap_or(&Value::Null);
+                        let stop_reason = result
+                            .get("stopReason")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned);
+                        let aborted = stop_reason.as_deref() == Some("cancelled");
+                        let response_usage = result.get("usage").and_then(parse_acp_usage);
+                        if let Some(mut assistant) = sub.streaming_assistant.take() {
+                            settle_unfinished_tool_calls(&mut assistant.blocks, aborted);
+                            let usage = response_usage.clone().or(assistant.usage);
+                            let item = TranscriptItem::Assistant {
+                                id: assistant.id,
+                                blocks: assistant.blocks,
+                                model: sub.info.model.as_ref().map(|m| m.id.clone()),
+                                provider: sub
+                                    .info
+                                    .model
+                                    .as_ref()
+                                    .map(|m| m.provider.clone())
+                                    .filter(|p| !p.is_empty()),
+                                usage,
+                                stop_reason: stop_reason.clone(),
+                                error_message: None,
+                                streaming: false,
+                                timestamp_ms: None,
+                            };
+                            sub.transcript.push(item.clone());
+                            pending_events.push(AgentEvent::SubagentEvent {
+                                session_id: session_id.clone(),
+                                event: Box::new(AgentEvent::MessageEnded { item }),
+                            });
+                        }
+                        if let Some(usage) = response_usage {
+                            sub.last_usage = Some(usage.clone());
+                            pending_events.push(AgentEvent::SubagentEvent {
+                                session_id: session_id.clone(),
+                                event: Box::new(AgentEvent::UsageUpdated(usage)),
+                            });
+                        }
+                        sub.info.state = SubagentState::Idle {
+                            stop_reason,
+                            error_message: None,
+                        };
+                        let info = sub.info.clone();
+                        pending_events.push(AgentEvent::SubagentUpdated(info));
+                        pending_events.push(AgentEvent::SubagentEvent {
+                            session_id: session_id.clone(),
+                            event: Box::new(AgentEvent::AgentSettled { aborted }),
+                        });
+                        pending_events.push(AgentEvent::SubagentEvent {
+                            session_id,
+                            event: Box::new(AgentEvent::RunStateChanged(AgentRunState::Idle)),
+                        });
+                    }
+                }
+                for event in pending_events {
+                    self.emit(event);
+                }
             }
             PendingRpc::SetModel { model_id, provider } => {
                 if let Some(err) = error {
@@ -3105,6 +3530,7 @@ impl AcpSessionSlot {
         self.emit(AgentEvent::ForkMessagesUpdated(
             self.eligible_fork_messages(caps),
         ));
+        self.emit_subagent_histories();
 
         if self.pending_list_sessions {
             self.pending_list_sessions = false;
@@ -3162,31 +3588,73 @@ impl AcpSessionSlot {
         Option<String>,
         Option<AgentUsage>,
         Option<Vec<AgentCommandInfo>>,
+        Vec<AgentPlanEntry>,
     ) {
         let Some(mut replay) = self.replay_buffer.take() else {
             self.user_turns.clear();
             self.latest_cursor_id = None;
             self.last_assistant_message_id = None;
-            return (Vec::new(), None, None, None);
+            self.session_messages.clear();
+            self.subagents.clear();
+            self.subagent_order.clear();
+            return (Vec::new(), None, None, None, Vec::new());
         };
         flush_replay_user(&mut replay, &mut self.next_message_seq);
         flush_replay_assistant(&mut replay, &mut self.next_message_seq, &self.current_model);
         self.user_turns = replay.user_turns;
         self.latest_cursor_id = replay.latest_cursor_id;
         self.last_assistant_message_id = replay.last_assistant_message_id;
+        self.session_messages = replay.session_messages;
+        self.subagent_order = replay.subagent_order;
+        for (sid, mut sub_replay) in replay.subagents {
+            let sub_model = sub_replay.info.model.clone();
+            flush_subagent_replay_user(&mut sub_replay, &mut self.next_message_seq);
+            flush_subagent_replay_assistant(
+                &mut sub_replay,
+                &mut self.next_message_seq,
+                &sub_model,
+            );
+            let mut slot = AcpSubagentSlot::new(sub_replay.info);
+            slot.transcript = sub_replay.messages;
+            slot.plan_entries = sub_replay.plan_entries;
+            slot.last_usage = sub_replay.last_usage;
+            slot.session_messages = sub_replay.session_messages;
+            self.subagents.insert(sid, slot);
+        }
         (
             replay.messages,
             replay.title,
             replay.last_usage,
             replay.available_commands,
+            replay.plan_entries,
         )
     }
 
-    fn handle_session_update(&mut self, params: &Value, caps: &HostCapabilities) {
+    fn handle_session_update(
+        &mut self,
+        msg_sid: Option<&str>,
+        params: &Value,
+        caps: &HostCapabilities,
+    ) {
         let update = params.get("update").unwrap_or(params);
         let Some(kind) = update.get("sessionUpdate").and_then(Value::as_str) else {
             return;
         };
+
+        if let Some(sid) = msg_sid {
+            if self
+                .replay_buffer
+                .as_ref()
+                .is_some_and(|replay| replay.subagents.contains_key(sid))
+            {
+                self.handle_replay_subagent_update(sid, update, kind);
+                return;
+            }
+            if self.replay_buffer.is_none() && self.subagents.contains_key(sid) {
+                self.handle_live_subagent_update(sid, update, kind);
+                return;
+            }
+        }
 
         let msg_id = update
             .get("messageId")
@@ -3599,7 +4067,70 @@ impl AcpSessionSlot {
             }
             "plan" => {
                 let entries = parse_plan_entries(update);
-                self.emit(AgentEvent::PlanUpdated(entries));
+                if let Some(replay) = self.replay_buffer.as_mut() {
+                    replay.plan_entries = entries;
+                } else {
+                    self.emit(AgentEvent::PlanUpdated(entries));
+                }
+            }
+            "subagent_update" => {
+                let parent_sid = msg_sid
+                    .map(ToOwned::to_owned)
+                    .or_else(|| {
+                        self.replay_buffer
+                            .as_ref()
+                            .map(|r| r.requested_session_id.clone())
+                    })
+                    .or_else(|| self.session_id.clone())
+                    .unwrap_or_default();
+                self.handle_subagent_update(&parent_sid, update);
+            }
+            "session_message" | "session_message_chunk" => {
+                let is_chunk = kind == "session_message_chunk";
+                let enclosing_sid = msg_sid
+                    .map(ToOwned::to_owned)
+                    .or_else(|| {
+                        self.replay_buffer
+                            .as_ref()
+                            .map(|r| r.requested_session_id.clone())
+                    })
+                    .or_else(|| self.session_id.clone())
+                    .unwrap_or_default();
+                if let Some(replay) = self.replay_buffer.as_mut() {
+                    let is_existing = update
+                        .get("messageId")
+                        .and_then(Value::as_str)
+                        .is_some_and(|mid| replay.session_messages.contains_key(mid.trim()));
+                    if !is_existing {
+                        flush_replay_user(replay, &mut self.next_message_seq);
+                        flush_replay_assistant(
+                            replay,
+                            &mut self.next_message_seq,
+                            &self.current_model,
+                        );
+                    }
+                    apply_session_message_update(
+                        &mut replay.messages,
+                        &mut replay.session_messages,
+                        &mut self.next_message_seq,
+                        &enclosing_sid,
+                        update,
+                        is_chunk,
+                    );
+                } else if let Some((item, is_new)) = apply_session_message_update(
+                    &mut self.transcript,
+                    &mut self.session_messages,
+                    &mut self.next_message_seq,
+                    &enclosing_sid,
+                    update,
+                    is_chunk,
+                ) {
+                    if is_new {
+                        self.emit(AgentEvent::MessageStarted { item });
+                    } else {
+                        self.emit(AgentEvent::MessageEnded { item });
+                    }
+                }
             }
             "cursor_update" => {}
             "session_info_update" => {
@@ -3801,6 +4332,601 @@ impl AcpSessionSlot {
         }
     }
 
+    fn handle_subagent_update(&mut self, parent_sid: &str, update: &Value) {
+        let Some(child_sid) = update
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+        else {
+            return;
+        };
+
+        if let Some(replay) = self.replay_buffer.as_mut() {
+            let is_new = !replay.subagents.contains_key(&child_sid);
+            if is_new {
+                replay.subagent_order.push(child_sid.clone());
+            }
+            let sub = replay
+                .subagents
+                .entry(child_sid.clone())
+                .or_insert_with(|| {
+                    ReplaySubagentState::new(child_sid.clone(), parent_sid.to_owned())
+                });
+            if sub.info.parent_session_id.is_empty() && !parent_sid.is_empty() {
+                sub.info.parent_session_id = parent_sid.to_owned();
+            }
+            apply_subagent_update_patch(&mut sub.info, update);
+            let info = sub.info.clone();
+
+            if parent_sid == replay.requested_session_id {
+                flush_replay_user(replay, &mut self.next_message_seq);
+                upsert_parent_inline_subagent(
+                    &mut replay.pending_assistant,
+                    &mut replay.messages,
+                    &mut self.next_message_seq,
+                    &info,
+                );
+            } else if let Some(parent_sub) = replay.subagents.get_mut(parent_sid) {
+                flush_subagent_replay_user(parent_sub, &mut self.next_message_seq);
+                upsert_parent_inline_subagent(
+                    &mut parent_sub.pending_assistant,
+                    &mut parent_sub.messages,
+                    &mut self.next_message_seq,
+                    &info,
+                );
+            }
+            return;
+        }
+
+        let is_new = !self.subagents.contains_key(&child_sid);
+        if is_new {
+            self.subagent_order.push(child_sid.clone());
+        }
+        let mut settled_event: Option<(bool, Option<String>)> = None;
+        let mut became_running = false;
+        let info = {
+            let sub = self.subagents.entry(child_sid.clone()).or_insert_with(|| {
+                AcpSubagentSlot::new(SubagentInfo {
+                    session_id: child_sid.clone(),
+                    parent_session_id: parent_sid.to_owned(),
+                    ..Default::default()
+                })
+            });
+            if sub.info.parent_session_id.is_empty() && !parent_sid.is_empty() {
+                sub.info.parent_session_id = parent_sid.to_owned();
+            }
+            let was_active = sub.is_streaming || sub.info.state.is_active();
+            apply_subagent_update_patch(&mut sub.info, update);
+            match &sub.info.state {
+                SubagentState::Running | SubagentState::RequiresAction => {
+                    if !sub.is_streaming && matches!(sub.info.state, SubagentState::Running) {
+                        became_running = true;
+                    }
+                    sub.is_streaming = true;
+                }
+                SubagentState::Idle {
+                    stop_reason,
+                    error_message,
+                } => {
+                    let aborted = stop_reason.as_deref() == Some("cancelled");
+                    sub.is_streaming = false;
+                    if let Some(mut assistant) = sub.streaming_assistant.take() {
+                        settle_unfinished_tool_calls(&mut assistant.blocks, aborted);
+                        let item = TranscriptItem::Assistant {
+                            id: assistant.id,
+                            blocks: assistant.blocks,
+                            model: sub.info.model.as_ref().map(|m| m.id.clone()),
+                            provider: sub
+                                .info
+                                .model
+                                .as_ref()
+                                .map(|m| m.provider.clone())
+                                .filter(|p| !p.is_empty()),
+                            usage: assistant.usage,
+                            stop_reason: stop_reason.clone(),
+                            error_message: error_message.clone(),
+                            streaming: false,
+                            timestamp_ms: None,
+                        };
+                        sub.transcript.push(item.clone());
+                        self.events
+                            .send_blocking(AgentEvent::SubagentEvent {
+                                session_id: child_sid.clone(),
+                                event: Box::new(AgentEvent::MessageEnded { item }),
+                            })
+                            .ok();
+                    }
+                    if was_active || stop_reason.is_some() || error_message.is_some() {
+                        settled_event = Some((aborted, error_message.clone()));
+                    }
+                }
+                SubagentState::Unknown => {
+                    sub.is_streaming = false;
+                }
+            }
+            sub.info.clone()
+        };
+
+        if let Some((aborted, error_message)) = settled_event {
+            if let Some(err) = error_message {
+                self.emit(AgentEvent::SubagentEvent {
+                    session_id: child_sid.clone(),
+                    event: Box::new(AgentEvent::Error(err)),
+                });
+            }
+            self.emit(AgentEvent::SubagentEvent {
+                session_id: child_sid.clone(),
+                event: Box::new(AgentEvent::AgentSettled { aborted }),
+            });
+            self.emit(AgentEvent::SubagentEvent {
+                session_id: child_sid.clone(),
+                event: Box::new(AgentEvent::RunStateChanged(AgentRunState::Idle)),
+            });
+        } else if became_running {
+            self.emit(AgentEvent::SubagentEvent {
+                session_id: child_sid.clone(),
+                event: Box::new(AgentEvent::RunStateChanged(AgentRunState::Streaming)),
+            });
+        }
+
+        if self.session_id.as_deref() == Some(parent_sid) || parent_sid.is_empty() {
+            let mut streaming_blocks = self.streaming_assistant.as_mut().map(|a| &mut a.blocks);
+            let action = upsert_live_parent_inline_subagent(
+                streaming_blocks.as_deref_mut(),
+                &mut self.transcript,
+                &mut self.next_message_seq,
+                &info,
+            );
+            match action {
+                InlineSubagentSync::StreamingAssistantUpdated => {
+                    if let Some(assistant) = &self.streaming_assistant {
+                        self.emit(AgentEvent::MessageUpdated {
+                            id: assistant.id.clone(),
+                            blocks: assistant.blocks.clone(),
+                            usage: assistant.usage.clone(),
+                        });
+                    }
+                }
+                InlineSubagentSync::CardStarted(item) => {
+                    self.emit(AgentEvent::MessageStarted { item });
+                }
+                InlineSubagentSync::UpdatedInTranscript => {}
+            }
+        } else if let Some(parent_sub) = self.subagents.get_mut(parent_sid) {
+            let mut streaming_blocks = parent_sub
+                .streaming_assistant
+                .as_mut()
+                .map(|a| &mut a.blocks);
+            let action = upsert_live_parent_inline_subagent(
+                streaming_blocks.as_deref_mut(),
+                &mut parent_sub.transcript,
+                &mut self.next_message_seq,
+                &info,
+            );
+            let parent_event = match action {
+                InlineSubagentSync::StreamingAssistantUpdated => parent_sub
+                    .streaming_assistant
+                    .as_ref()
+                    .map(|assistant| AgentEvent::SubagentEvent {
+                        session_id: parent_sid.to_owned(),
+                        event: Box::new(AgentEvent::MessageUpdated {
+                            id: assistant.id.clone(),
+                            blocks: assistant.blocks.clone(),
+                            usage: assistant.usage.clone(),
+                        }),
+                    }),
+                InlineSubagentSync::CardStarted(item) => Some(AgentEvent::SubagentEvent {
+                    session_id: parent_sid.to_owned(),
+                    event: Box::new(AgentEvent::MessageStarted { item }),
+                }),
+                InlineSubagentSync::UpdatedInTranscript => None,
+            };
+            if let Some(ev) = parent_event {
+                self.emit(ev);
+            }
+        }
+
+        self.emit(AgentEvent::SubagentUpdated(info));
+    }
+
+    fn handle_replay_subagent_update(&mut self, sid: &str, update: &Value, kind: &str) {
+        if kind == "subagent_update" {
+            self.handle_subagent_update(sid, update);
+            return;
+        }
+        let Some(replay) = self.replay_buffer.as_mut() else {
+            return;
+        };
+        let Some(sub) = replay.subagents.get_mut(sid) else {
+            return;
+        };
+        match kind {
+            "user_message_chunk" => {
+                let text = update
+                    .get("content")
+                    .map(extract_acp_content_text)
+                    .unwrap_or_default();
+                let model = sub.info.model.clone();
+                flush_subagent_replay_assistant(sub, &mut self.next_message_seq, &model);
+                sub.pending_user_text.push_str(&text);
+            }
+            "agent_message_chunk" => {
+                let text = update
+                    .get("content")
+                    .map(extract_acp_content_text)
+                    .unwrap_or_default();
+                flush_subagent_replay_user(sub, &mut self.next_message_seq);
+                let blocks = sub.pending_assistant.get_or_insert_with(Vec::new);
+                append_text_block(blocks, &text);
+            }
+            "agent_thought_chunk" => {
+                let text = update
+                    .get("content")
+                    .map(extract_acp_content_text)
+                    .unwrap_or_default();
+                flush_subagent_replay_user(sub, &mut self.next_message_seq);
+                let blocks = sub.pending_assistant.get_or_insert_with(Vec::new);
+                append_thinking_block(blocks, &text);
+            }
+            "tool_call" | "tool_call_update" => {
+                let Some(tool_call_id) = update
+                    .get("toolCallId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                else {
+                    return;
+                };
+                let title = non_empty_str_field(update, "title");
+                let tool_kind = non_empty_str_field(update, "kind");
+                let status_str = update.get("status").and_then(Value::as_str);
+                let raw_input = update.get("rawInput").cloned();
+                let location_line = update
+                    .get("locations")
+                    .and_then(Value::as_array)
+                    .and_then(|locs| locs.first())
+                    .and_then(|loc| loc.get("line"))
+                    .and_then(Value::as_u64)
+                    .filter(|line| *line > 0);
+                let extracted_paths = extract_acp_repo_paths(update, &self.repo_root);
+                let output_text =
+                    format_acp_tool_output(update.get("content"), update.get("rawOutput"));
+                flush_subagent_replay_user(sub, &mut self.next_message_seq);
+                let blocks = sub.pending_assistant.get_or_insert_with(Vec::new);
+                upsert_tool_call_block(
+                    blocks,
+                    &tool_call_id,
+                    title,
+                    tool_kind,
+                    status_str,
+                    raw_input,
+                    location_line,
+                    extracted_paths,
+                    output_text,
+                );
+            }
+            "session_message" | "session_message_chunk" => {
+                let is_chunk = kind == "session_message_chunk";
+                let is_existing = update
+                    .get("messageId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|mid| sub.session_messages.contains_key(mid.trim()));
+                if !is_existing {
+                    flush_subagent_replay_user(sub, &mut self.next_message_seq);
+                    let model = sub.info.model.clone();
+                    flush_subagent_replay_assistant(sub, &mut self.next_message_seq, &model);
+                }
+                apply_session_message_update(
+                    &mut sub.messages,
+                    &mut sub.session_messages,
+                    &mut self.next_message_seq,
+                    sid,
+                    update,
+                    is_chunk,
+                );
+            }
+            "plan" => {
+                sub.plan_entries = parse_plan_entries(update);
+            }
+            "session_info_update" => {
+                if let Some(title) = non_empty_str_field(update, "title") {
+                    sub.info.title = Some(title);
+                }
+            }
+            "config_option_update" | "config_options_update" => {
+                if let Some(options) = update.get("configOptions") {
+                    apply_subagent_config_options(&mut sub.info, options);
+                }
+            }
+            "usage_update" => {
+                if let Some(usage) = parse_acp_usage(update) {
+                    sub.last_usage = Some(usage);
+                }
+            }
+            "state_update" => {
+                if let Some(obj) = update.as_object() {
+                    sub.info.state = parse_subagent_state(obj);
+                }
+            }
+            "notice" => {
+                if let Some(item) = parse_acp_notice_item(update, &mut self.next_message_seq) {
+                    flush_subagent_replay_user(sub, &mut self.next_message_seq);
+                    let model = sub.info.model.clone();
+                    flush_subagent_replay_assistant(sub, &mut self.next_message_seq, &model);
+                    sub.messages.push(item);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_live_subagent_update(&mut self, sid: &str, update: &Value, kind: &str) {
+        if kind == "subagent_update" {
+            self.handle_subagent_update(sid, update);
+            return;
+        }
+        let mut emitted: Vec<AgentEvent> = Vec::new();
+        let mut updated_info: Option<SubagentInfo> = None;
+
+        {
+            let Some(sub) = self.subagents.get_mut(sid) else {
+                return;
+            };
+            match kind {
+                "agent_message_chunk" => {
+                    let text = update
+                        .get("content")
+                        .map(extract_acp_content_text)
+                        .unwrap_or_default();
+                    ensure_subagent_streaming_assistant(
+                        sub,
+                        &mut self.next_message_seq,
+                        &mut emitted,
+                    );
+                    if let Some(assistant) = sub.streaming_assistant.as_mut() {
+                        append_text_block(&mut assistant.blocks, &text);
+                        emitted.push(AgentEvent::MessageUpdated {
+                            id: assistant.id.clone(),
+                            blocks: assistant.blocks.clone(),
+                            usage: assistant.usage.clone(),
+                        });
+                    }
+                }
+                "agent_thought_chunk" => {
+                    let text = update
+                        .get("content")
+                        .map(extract_acp_content_text)
+                        .unwrap_or_default();
+                    ensure_subagent_streaming_assistant(
+                        sub,
+                        &mut self.next_message_seq,
+                        &mut emitted,
+                    );
+                    if let Some(assistant) = sub.streaming_assistant.as_mut() {
+                        append_thinking_block(&mut assistant.blocks, &text);
+                        emitted.push(AgentEvent::MessageUpdated {
+                            id: assistant.id.clone(),
+                            blocks: assistant.blocks.clone(),
+                            usage: assistant.usage.clone(),
+                        });
+                    }
+                }
+                "tool_call" | "tool_call_update" => {
+                    let is_initial = kind == "tool_call";
+                    let Some(tool_call_id) = update
+                        .get("toolCallId")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                    else {
+                        return;
+                    };
+                    let title = non_empty_str_field(update, "title");
+                    let tool_kind = non_empty_str_field(update, "kind");
+                    let status_str = update.get("status").and_then(Value::as_str);
+                    let raw_input = update.get("rawInput").cloned();
+                    let location_line = update
+                        .get("locations")
+                        .and_then(Value::as_array)
+                        .and_then(|locs| locs.first())
+                        .and_then(|loc| loc.get("line"))
+                        .and_then(Value::as_u64)
+                        .filter(|line| *line > 0);
+                    let extracted_paths = extract_acp_repo_paths(update, &self.repo_root);
+                    let output_text =
+                        format_acp_tool_output(update.get("content"), update.get("rawOutput"));
+
+                    ensure_subagent_streaming_assistant(
+                        sub,
+                        &mut self.next_message_seq,
+                        &mut emitted,
+                    );
+                    if let Some(assistant) = sub.streaming_assistant.as_mut() {
+                        let existed = assistant.blocks.iter().any(
+                            |b| matches!(b, AssistantBlock::ToolCall { id, .. } if id == &tool_call_id),
+                        );
+                        let (
+                            tool_name,
+                            args,
+                            repo_paths,
+                            status,
+                            partial_output,
+                            final_output,
+                            is_error,
+                        ) = upsert_tool_call_block(
+                            &mut assistant.blocks,
+                            &tool_call_id,
+                            title,
+                            tool_kind,
+                            status_str,
+                            raw_input,
+                            location_line,
+                            extracted_paths,
+                            output_text.clone(),
+                        );
+                        emitted.push(AgentEvent::MessageUpdated {
+                            id: assistant.id.clone(),
+                            blocks: assistant.blocks.clone(),
+                            usage: assistant.usage.clone(),
+                        });
+                        if is_initial || !existed {
+                            emitted.push(AgentEvent::ToolExecutionStarted {
+                                tool_call_id: tool_call_id.clone(),
+                                tool_name: tool_name.clone(),
+                                args,
+                                repo_paths,
+                            });
+                        }
+                        match status {
+                            ToolCallStatus::Completed | ToolCallStatus::Error => {
+                                emitted.push(AgentEvent::ToolExecutionEnded {
+                                    tool_call_id,
+                                    tool_name,
+                                    output: final_output.or(partial_output),
+                                    is_error,
+                                    duration_ms: None,
+                                });
+                            }
+                            ToolCallStatus::Running | ToolCallStatus::StreamingArgs => {
+                                if !is_initial || output_text.is_some() {
+                                    emitted.push(AgentEvent::ToolExecutionUpdated {
+                                        tool_call_id,
+                                        tool_name,
+                                        partial_output,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                "session_message" | "session_message_chunk" => {
+                    let is_chunk = kind == "session_message_chunk";
+                    if let Some((item, is_new)) = apply_session_message_update(
+                        &mut sub.transcript,
+                        &mut sub.session_messages,
+                        &mut self.next_message_seq,
+                        sid,
+                        update,
+                        is_chunk,
+                    ) {
+                        if is_new {
+                            emitted.push(AgentEvent::MessageStarted { item });
+                        } else {
+                            emitted.push(AgentEvent::MessageEnded { item });
+                        }
+                    }
+                }
+                "plan" => {
+                    let entries = parse_plan_entries(update);
+                    sub.plan_entries = entries.clone();
+                    emitted.push(AgentEvent::PlanUpdated(entries));
+                }
+                "session_info_update" => {
+                    if let Some(title) = non_empty_str_field(update, "title") {
+                        sub.info.title = Some(title.clone());
+                        updated_info = Some(sub.info.clone());
+                        emitted.push(AgentEvent::SessionInfoChanged {
+                            name: Some(title),
+                            session_id: Some(sid.to_owned()),
+                            session_file: None,
+                        });
+                    }
+                }
+                "config_option_update" | "config_options_update" => {
+                    if let Some(options) = update.get("configOptions")
+                        && apply_subagent_config_options(&mut sub.info, options)
+                    {
+                        updated_info = Some(sub.info.clone());
+                    }
+                }
+                "usage_update" => {
+                    if let Some(usage) = parse_acp_usage(update) {
+                        sub.last_usage = Some(usage.clone());
+                        if let Some(assistant) = sub.streaming_assistant.as_mut() {
+                            assistant.usage = Some(usage.clone());
+                        }
+                        emitted.push(AgentEvent::UsageUpdated(usage));
+                    }
+                }
+                "state_update" => {
+                    if let Some(obj) = update.as_object() {
+                        let next_state = parse_subagent_state(obj);
+                        sub.info.state = next_state.clone();
+                        updated_info = Some(sub.info.clone());
+                        match next_state {
+                            SubagentState::Running | SubagentState::RequiresAction => {
+                                if !sub.is_streaming && matches!(next_state, SubagentState::Running)
+                                {
+                                    sub.is_streaming = true;
+                                    emitted.push(AgentEvent::RunStateChanged(
+                                        AgentRunState::Streaming,
+                                    ));
+                                } else {
+                                    sub.is_streaming = true;
+                                }
+                            }
+                            SubagentState::Idle {
+                                stop_reason,
+                                error_message,
+                            } => {
+                                let aborted = stop_reason.as_deref() == Some("cancelled");
+                                sub.is_streaming = false;
+                                if let Some(mut assistant) = sub.streaming_assistant.take() {
+                                    settle_unfinished_tool_calls(&mut assistant.blocks, aborted);
+                                    let item = TranscriptItem::Assistant {
+                                        id: assistant.id,
+                                        blocks: assistant.blocks,
+                                        model: sub.info.model.as_ref().map(|m| m.id.clone()),
+                                        provider: sub
+                                            .info
+                                            .model
+                                            .as_ref()
+                                            .map(|m| m.provider.clone())
+                                            .filter(|p| !p.is_empty()),
+                                        usage: assistant.usage,
+                                        stop_reason,
+                                        error_message: error_message.clone(),
+                                        streaming: false,
+                                        timestamp_ms: None,
+                                    };
+                                    sub.transcript.push(item.clone());
+                                    emitted.push(AgentEvent::MessageEnded { item });
+                                }
+                                if let Some(err) = error_message {
+                                    emitted.push(AgentEvent::Error(err));
+                                }
+                                emitted.push(AgentEvent::AgentSettled { aborted });
+                                emitted.push(AgentEvent::RunStateChanged(AgentRunState::Idle));
+                            }
+                            SubagentState::Unknown => {
+                                sub.is_streaming = false;
+                            }
+                        }
+                    }
+                }
+                "notice" => {
+                    if let Some(item) = parse_acp_notice_item(update, &mut self.next_message_seq) {
+                        sub.transcript.push(item.clone());
+                        emitted.push(AgentEvent::MessageStarted { item });
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(info) = updated_info {
+            self.emit(AgentEvent::SubagentUpdated(info));
+        }
+        for event in emitted {
+            self.emit(AgentEvent::SubagentEvent {
+                session_id: sid.to_owned(),
+                event: Box::new(event),
+            });
+        }
+    }
+
     fn apply_config_options(&mut self, value: &Value) -> bool {
         let Some(options_array) = value.as_array() else {
             return false;
@@ -3988,6 +5114,543 @@ fn alloc_msg_id(seq: &mut u64) -> String {
     let id = format!("acp-msg-{}", *seq);
     *seq += 1;
     id
+}
+
+fn non_empty_str_field(obj: &Value, key: &str) -> Option<String> {
+    obj.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn subagent_display_title(info: &SubagentInfo) -> String {
+    info.title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            info.description
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        })
+        .unwrap_or_else(|| info.session_id.clone())
+}
+
+fn is_subagent_or_descendant(
+    subagents: &BTreeMap<String, AcpSubagentSlot>,
+    candidate_sid: &str,
+    ancestor_sid: &str,
+) -> bool {
+    let mut current = candidate_sid;
+    let mut depth = 0usize;
+    while depth <= subagents.len() {
+        if current == ancestor_sid {
+            return true;
+        }
+        let Some(slot) = subagents.get(current) else {
+            return false;
+        };
+        if slot.info.parent_session_id.is_empty() || slot.info.parent_session_id == current {
+            return false;
+        }
+        current = &slot.info.parent_session_id;
+        depth += 1;
+    }
+    false
+}
+
+fn apply_subagent_update_patch(info: &mut SubagentInfo, update: &Value) {
+    let Some(obj) = update.as_object() else {
+        return;
+    };
+    if let Some(val) = obj.get("title") {
+        info.title = match val {
+            Value::Null => None,
+            Value::String(s) => {
+                let t = s.trim();
+                (!t.is_empty()).then(|| t.to_owned())
+            }
+            _ => info.title.clone(),
+        };
+    }
+    if let Some(val) = obj.get("description") {
+        info.description = match val {
+            Value::Null => None,
+            Value::String(s) => {
+                let t = s.trim();
+                (!t.is_empty()).then(|| t.to_owned())
+            }
+            _ => info.description.clone(),
+        };
+    }
+    if let Some(val) = obj.get("cwd") {
+        info.cwd = match val {
+            Value::Null => None,
+            Value::String(s) => {
+                let t = s.trim();
+                (!t.is_empty()).then(|| PathBuf::from(t))
+            }
+            _ => info.cwd.clone(),
+        };
+    }
+    if let Some(val) = obj.get("capabilities") {
+        info.capabilities = match val {
+            Value::Null => SubagentCapabilities::default(),
+            Value::Object(caps) => SubagentCapabilities {
+                can_cancel: capability_enabled(caps.get("cancel")),
+                can_prompt: capability_enabled(caps.get("prompt")),
+            },
+            _ => info.capabilities.clone(),
+        };
+    }
+    if let Some(val) = obj.get("state") {
+        info.state = match val {
+            Value::Null => SubagentState::Unknown,
+            Value::Object(state_obj) => parse_subagent_state(state_obj),
+            _ => info.state.clone(),
+        };
+    }
+}
+
+fn parse_subagent_state(state_obj: &serde_json::Map<String, Value>) -> SubagentState {
+    match state_obj.get("state").and_then(Value::as_str) {
+        Some("running") => SubagentState::Running,
+        Some("requires_action") => SubagentState::RequiresAction,
+        Some("idle") => {
+            let stop_reason = state_obj
+                .get("stopReason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let error_message = state_obj
+                .get("error")
+                .and_then(|err| {
+                    err.as_str().map(ToOwned::to_owned).or_else(|| {
+                        err.get("message")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned)
+                    })
+                })
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            SubagentState::Idle {
+                stop_reason,
+                error_message,
+            }
+        }
+        _ => SubagentState::Unknown,
+    }
+}
+
+fn apply_subagent_config_options(info: &mut SubagentInfo, value: &Value) -> bool {
+    let Some(options_array) = value.as_array() else {
+        return false;
+    };
+    let mut changed = false;
+    for option in options_array {
+        let Some(id) = option.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let category = option.get("category").and_then(Value::as_str);
+        let current_value = option
+            .get("currentValue")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let choices = option.get("options");
+
+        if category == Some("model") || id == "model" {
+            let parsed_models = parse_config_models(choices);
+            let next_model = current_value.map(|val| {
+                parsed_models
+                    .into_iter()
+                    .find(|m| m.id == val)
+                    .unwrap_or_else(|| AgentModelInfo {
+                        provider: String::new(),
+                        id: val.clone(),
+                        name: Some(val),
+                        reasoning: None,
+                        context_window: None,
+                    })
+            });
+            if info.model != next_model {
+                info.model = next_model;
+                changed = true;
+            }
+        } else if category == Some("thought_level")
+            || matches!(id, "thought_level" | "reasoning_effort" | "thinking_level")
+        {
+            if info.thinking_level != current_value {
+                info.thinking_level = current_value;
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+fn ensure_subagent_streaming_assistant(
+    sub: &mut AcpSubagentSlot,
+    seq: &mut u64,
+    emitted: &mut Vec<AgentEvent>,
+) {
+    if !sub.is_streaming {
+        sub.is_streaming = true;
+        emitted.push(AgentEvent::RunStateChanged(AgentRunState::Streaming));
+    }
+    if sub.streaming_assistant.is_some() {
+        return;
+    }
+    let id = alloc_msg_id(seq);
+    let model = sub.info.model.as_ref().map(|m| m.id.clone());
+    let provider = sub
+        .info
+        .model
+        .as_ref()
+        .map(|m| m.provider.clone())
+        .filter(|p| !p.is_empty());
+    sub.streaming_assistant = Some(StreamingAssistant {
+        id: id.clone(),
+        blocks: Vec::new(),
+        usage: None,
+    });
+    emitted.push(AgentEvent::MessageStarted {
+        item: TranscriptItem::Assistant {
+            id,
+            blocks: Vec::new(),
+            model,
+            provider,
+            usage: None,
+            stop_reason: None,
+            error_message: None,
+            streaming: true,
+            timestamp_ms: None,
+        },
+    });
+}
+
+enum InlineSubagentSync {
+    StreamingAssistantUpdated,
+    CardStarted(TranscriptItem),
+    UpdatedInTranscript,
+}
+
+fn update_existing_inline_subagent(
+    transcript: &mut [TranscriptItem],
+    info: &SubagentInfo,
+    title: &str,
+) -> bool {
+    for item in transcript.iter_mut().rev() {
+        match item {
+            TranscriptItem::Assistant { blocks, .. } => {
+                for block in blocks.iter_mut().rev() {
+                    if let AssistantBlock::Subagent {
+                        session_id,
+                        title: block_title,
+                        description,
+                        state,
+                        can_cancel,
+                        ..
+                    } = block
+                        && session_id == &info.session_id
+                    {
+                        *block_title = title.to_owned();
+                        *description = info.description.clone();
+                        *state = info.state.clone();
+                        *can_cancel = info.capabilities.can_cancel;
+                        return true;
+                    }
+                }
+            }
+            TranscriptItem::SubagentCard {
+                session_id,
+                title: card_title,
+                description,
+                state,
+                can_cancel,
+                ..
+            } if session_id == &info.session_id => {
+                *card_title = title.to_owned();
+                *description = info.description.clone();
+                *state = info.state.clone();
+                *can_cancel = info.capabilities.can_cancel;
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn upsert_parent_inline_subagent(
+    pending_assistant: &mut Option<Vec<AssistantBlock>>,
+    messages: &mut Vec<TranscriptItem>,
+    seq: &mut u64,
+    info: &SubagentInfo,
+) {
+    let title = subagent_display_title(info);
+    if let Some(blocks) = pending_assistant.as_mut() {
+        for block in blocks.iter_mut().rev() {
+            if let AssistantBlock::Subagent {
+                session_id,
+                title: block_title,
+                description,
+                state,
+                can_cancel,
+                ..
+            } = block
+                && session_id == &info.session_id
+            {
+                *block_title = title;
+                *description = info.description.clone();
+                *state = info.state.clone();
+                *can_cancel = info.capabilities.can_cancel;
+                return;
+            }
+        }
+        blocks.push(AssistantBlock::Subagent {
+            session_id: info.session_id.clone(),
+            title,
+            description: info.description.clone(),
+            state: info.state.clone(),
+            can_cancel: info.capabilities.can_cancel,
+            latest_activity: None,
+        });
+        return;
+    }
+    if update_existing_inline_subagent(messages, info, &title) {
+        return;
+    }
+    messages.push(TranscriptItem::SubagentCard {
+        id: alloc_msg_id(seq),
+        session_id: info.session_id.clone(),
+        title,
+        description: info.description.clone(),
+        state: info.state.clone(),
+        can_cancel: info.capabilities.can_cancel,
+        latest_activity: None,
+        timestamp_ms: None,
+    });
+}
+
+fn upsert_live_parent_inline_subagent(
+    streaming_blocks: Option<&mut Vec<AssistantBlock>>,
+    transcript: &mut Vec<TranscriptItem>,
+    seq: &mut u64,
+    info: &SubagentInfo,
+) -> InlineSubagentSync {
+    let title = subagent_display_title(info);
+    if let Some(blocks) = streaming_blocks {
+        for block in blocks.iter_mut().rev() {
+            if let AssistantBlock::Subagent {
+                session_id,
+                title: block_title,
+                description,
+                state,
+                can_cancel,
+                ..
+            } = block
+                && session_id == &info.session_id
+            {
+                *block_title = title;
+                *description = info.description.clone();
+                *state = info.state.clone();
+                *can_cancel = info.capabilities.can_cancel;
+                return InlineSubagentSync::StreamingAssistantUpdated;
+            }
+        }
+        blocks.push(AssistantBlock::Subagent {
+            session_id: info.session_id.clone(),
+            title,
+            description: info.description.clone(),
+            state: info.state.clone(),
+            can_cancel: info.capabilities.can_cancel,
+            latest_activity: None,
+        });
+        return InlineSubagentSync::StreamingAssistantUpdated;
+    }
+    if update_existing_inline_subagent(transcript, info, &title) {
+        return InlineSubagentSync::UpdatedInTranscript;
+    }
+    let item = TranscriptItem::SubagentCard {
+        id: alloc_msg_id(seq),
+        session_id: info.session_id.clone(),
+        title,
+        description: info.description.clone(),
+        state: info.state.clone(),
+        can_cancel: info.capabilities.can_cancel,
+        latest_activity: None,
+        timestamp_ms: None,
+    };
+    transcript.push(item.clone());
+    InlineSubagentSync::CardStarted(item)
+}
+
+fn apply_session_message_update(
+    messages: &mut Vec<TranscriptItem>,
+    index_map: &mut HashMap<String, usize>,
+    seq: &mut u64,
+    enclosing_sid: &str,
+    update: &Value,
+    is_chunk: bool,
+) -> Option<(TranscriptItem, bool)> {
+    let message_id = non_empty_str_field(update, "messageId")?;
+    let content_text = update
+        .get("content")
+        .map(extract_acp_content_text)
+        .unwrap_or_default();
+
+    if let Some(&idx) = index_map.get(&message_id)
+        && let Some(TranscriptItem::SessionMessage {
+            sender_session_id,
+            recipient_session_id,
+            incoming,
+            text,
+            ..
+        }) = messages.get_mut(idx)
+    {
+        if let Some(obj) = update.as_object() {
+            if let Some(val) = obj.get("senderSessionId") {
+                *sender_session_id = val
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+            }
+            if let Some(val) = obj.get("recipientSessionId") {
+                *recipient_session_id = val
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+            }
+            *incoming = compute_session_message_incoming(
+                enclosing_sid,
+                sender_session_id.as_deref(),
+                recipient_session_id.as_deref(),
+            );
+            if is_chunk {
+                text.push_str(&content_text);
+            } else if let Some(val) = obj.get("content") {
+                if val.is_null() {
+                    text.clear();
+                } else {
+                    *text = content_text;
+                }
+            }
+        }
+        return messages.get(idx).cloned().map(|item| (item, false));
+    }
+
+    let sender_session_id = non_empty_str_field(update, "senderSessionId");
+    let recipient_session_id = non_empty_str_field(update, "recipientSessionId");
+    let incoming = compute_session_message_incoming(
+        enclosing_sid,
+        sender_session_id.as_deref(),
+        recipient_session_id.as_deref(),
+    );
+    let item = TranscriptItem::SessionMessage {
+        id: alloc_msg_id(seq),
+        message_id: message_id.clone(),
+        sender_session_id,
+        recipient_session_id,
+        incoming,
+        text: content_text,
+        timestamp_ms: None,
+    };
+    let idx = messages.len();
+    messages.push(item.clone());
+    index_map.insert(message_id, idx);
+    Some((item, true))
+}
+
+fn compute_session_message_incoming(
+    enclosing_sid: &str,
+    sender_session_id: Option<&str>,
+    recipient_session_id: Option<&str>,
+) -> bool {
+    if !enclosing_sid.is_empty() && recipient_session_id == Some(enclosing_sid) {
+        return true;
+    }
+    if !enclosing_sid.is_empty()
+        && let Some(sender) = sender_session_id
+        && sender != enclosing_sid
+    {
+        return true;
+    }
+    false
+}
+
+fn parse_acp_notice_item(update: &Value, seq: &mut u64) -> Option<TranscriptItem> {
+    let title = update
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("");
+    let description = update
+        .get("description")
+        .or_else(|| update.get("message"))
+        .or_else(|| update.get("content"))
+        .map(extract_acp_content_text)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let msg = match (title.is_empty(), description) {
+        (false, Some(desc)) => format!("{title}: {desc}"),
+        (false, None) => title.to_owned(),
+        (true, Some(desc)) => desc,
+        (true, None) => String::new(),
+    };
+    (!msg.is_empty()).then(|| TranscriptItem::SystemNotice {
+        id: alloc_msg_id(seq),
+        message: msg,
+    })
+}
+
+fn flush_subagent_replay_user(replay: &mut ReplaySubagentState, seq: &mut u64) {
+    if replay.pending_user_text.is_empty() {
+        return;
+    }
+    let text = std::mem::take(&mut replay.pending_user_text);
+    replay.messages.push(TranscriptItem::User {
+        id: alloc_msg_id(seq),
+        text,
+        timestamp_ms: None,
+    });
+}
+
+fn flush_subagent_replay_assistant(
+    replay: &mut ReplaySubagentState,
+    seq: &mut u64,
+    current_model: &Option<AgentModelInfo>,
+) {
+    let Some(mut blocks) = replay.pending_assistant.take() else {
+        return;
+    };
+    if blocks.is_empty() {
+        return;
+    }
+    settle_unfinished_tool_calls(&mut blocks, false);
+    replay.messages.push(TranscriptItem::Assistant {
+        id: alloc_msg_id(seq),
+        blocks,
+        model: current_model.as_ref().map(|m| m.id.clone()),
+        provider: current_model
+            .as_ref()
+            .map(|m| m.provider.clone())
+            .filter(|p| !p.is_empty()),
+        usage: None,
+        stop_reason: None,
+        error_message: None,
+        streaming: false,
+        timestamp_ms: None,
+    });
 }
 
 fn flush_replay_user(replay: &mut ReplayState, seq: &mut u64) {
@@ -4729,6 +6392,14 @@ fn format_acp_tool_content_item(item: &Value) -> Option<String> {
                 .and_then(Value::as_str)
                 .unwrap_or("unknown");
             Some(format!("[terminal: {terminal_id}]"))
+        }
+        Some("session") => {
+            let session_id = item
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            Some(format!("[subagent: {session_id}]"))
         }
         _ => None,
     }

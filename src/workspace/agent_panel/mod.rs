@@ -36,7 +36,7 @@ use crate::{
             AgentConfigOption, AgentEvent, AgentImage, AgentModeInfo, AgentModelInfo,
             AgentPlanEntry, AgentRunState, AgentSessionSnapshot, AgentUsage, AssistantBlock,
             DeliveryMode, ExtensionWidget, ForkMessage, InteractionRequest, InteractionResponse,
-            NotifyLevel, ToolCallStatus, TranscriptItem,
+            NotifyLevel, SubagentInfo, SubagentState, ToolCallStatus, TranscriptItem,
         },
     },
     session::{AgentProfilePreferences, RightInspectorLayout, RightInspectorTab},
@@ -118,6 +118,85 @@ pub(crate) enum BackgroundSessionIndicator {
     Idle,
 }
 
+/// UI-facing state for a single ACP child subagent session.
+#[derive(Clone, Debug)]
+pub(crate) struct SubagentViewState {
+    pub(crate) info: SubagentInfo,
+    pub(crate) run_state: AgentRunState,
+    pub(crate) transcript: Vec<TranscriptItem>,
+    pub(crate) plan_entries: Vec<AgentPlanEntry>,
+    pub(crate) plan_collapsed: bool,
+    pub(crate) usage: Option<AgentUsage>,
+    pub(crate) last_error: Option<String>,
+    pub(crate) tool_repo_paths: HashMap<String, Vec<String>>,
+    pub(crate) prompt_in_flight: bool,
+    pub(crate) abort_in_flight: bool,
+    pub(crate) has_unread_output: bool,
+    pub(crate) latest_activity: Option<String>,
+    pub(crate) draft_text: String,
+    pub(crate) draft_attachments: Vec<ContextAttachment>,
+}
+
+impl SubagentViewState {
+    pub(crate) fn from_info(info: SubagentInfo) -> Self {
+        let run_state = match info.state {
+            SubagentState::Running | SubagentState::RequiresAction => AgentRunState::Streaming,
+            _ => AgentRunState::Idle,
+        };
+        Self {
+            info,
+            run_state,
+            transcript: Vec::new(),
+            plan_entries: Vec::new(),
+            plan_collapsed: false,
+            usage: None,
+            last_error: None,
+            tool_repo_paths: HashMap::new(),
+            prompt_in_flight: false,
+            abort_in_flight: false,
+            has_unread_output: false,
+            latest_activity: None,
+            draft_text: String::new(),
+            draft_attachments: Vec::new(),
+        }
+    }
+
+    pub(crate) fn display_title(&self) -> String {
+        self.info
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                self.info
+                    .description
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            })
+            .unwrap_or_else(|| self.info.session_id.clone())
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.info.state.is_active()
+            || self.prompt_in_flight
+            || matches!(
+                self.run_state,
+                AgentRunState::Streaming
+                    | AgentRunState::Compacting
+                    | AgentRunState::Retrying { .. }
+            )
+    }
+
+    pub(crate) fn needs_attention(&self) -> bool {
+        self.info.state.needs_attention()
+            || self.last_error.is_some()
+            || matches!(self.run_state, AgentRunState::Failed(_))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct IdleSwitchBackup {
     pub(crate) capabilities: AgentCapabilities,
@@ -143,6 +222,10 @@ pub(crate) struct IdleSwitchBackup {
     pub(crate) title_override: Option<String>,
     pub(crate) tool_repo_paths: HashMap<String, Vec<String>>,
     pub(crate) applied_prefs_mask: u8,
+    pub(crate) subagents: BTreeMap<String, SubagentViewState>,
+    pub(crate) subagent_order: Vec<String>,
+    pub(crate) focused_subagent_id: Option<String>,
+    pub(crate) subagents_strip_collapsed: bool,
 }
 
 pub(crate) struct BackgroundAgentSession {
@@ -189,6 +272,12 @@ pub(crate) struct BackgroundAgentSession {
     pub(crate) title_override: Option<String>,
     pub(crate) tool_repo_paths: HashMap<String, Vec<String>>,
     pub(crate) prompt_history: Vec<String>,
+    pub(crate) subagents: BTreeMap<String, SubagentViewState>,
+    pub(crate) subagent_order: Vec<String>,
+    pub(crate) focused_subagent_id: Option<String>,
+    pub(crate) subagents_strip_collapsed: bool,
+    pub(crate) main_draft_text: String,
+    pub(crate) main_draft_attachments: Vec<ContextAttachment>,
 }
 
 impl BackgroundAgentSession {
@@ -207,6 +296,7 @@ impl BackgroundAgentSession {
         self.pending_interaction.is_some()
             || !self.pending_interaction_queue.is_empty()
             || matches!(self.run_state, AgentRunState::Failed(_))
+            || self.subagents.values().any(|s| s.needs_attention())
     }
 
     pub(crate) fn matches_session_key(&self, key: &Path) -> bool {
@@ -578,6 +668,12 @@ pub(in crate::workspace) struct AgentPanelState {
     pub(crate) prompt_history_draft: String,
     pub(crate) profile_prefs_cache: HashMap<String, AgentProfilePreferences>,
     pub(crate) idle_switch_backup: Option<IdleSwitchBackup>,
+    pub(crate) subagents: BTreeMap<String, SubagentViewState>,
+    pub(crate) subagent_order: Vec<String>,
+    pub(crate) focused_subagent_id: Option<String>,
+    pub(crate) subagents_strip_collapsed: bool,
+    pub(crate) main_draft_text: String,
+    pub(crate) main_draft_attachments: Vec<ContextAttachment>,
 
     event_task: Task<()>,
     probe_task: Task<()>,
@@ -785,6 +881,12 @@ impl AgentPanelState {
             prompt_history_draft: String::new(),
             profile_prefs_cache: HashMap::new(),
             idle_switch_backup: None,
+            subagents: BTreeMap::new(),
+            subagent_order: Vec::new(),
+            focused_subagent_id: None,
+            subagents_strip_collapsed: false,
+            main_draft_text: String::new(),
+            main_draft_attachments: Vec::new(),
             event_task: Task::ready(()),
             probe_task: Task::ready(()),
             sessions_task: Task::ready(()),
@@ -800,6 +902,19 @@ impl AgentPanelState {
         }
     }
 
+    pub(crate) fn focused_subagent(&self) -> Option<&SubagentViewState> {
+        self.focused_subagent_id
+            .as_deref()
+            .and_then(|sid| self.subagents.get(sid))
+    }
+
+    pub(crate) fn is_composer_read_only(&self) -> bool {
+        self.read_only_session.is_some()
+            || self
+                .focused_subagent()
+                .is_some_and(|sub| !sub.info.capabilities.can_prompt)
+    }
+
     pub(crate) fn is_streaming_or_active(&self) -> bool {
         self.snapshot.is_streaming
             || self.prompt_in_flight
@@ -813,6 +928,7 @@ impl AgentPanelState {
 
     pub(crate) fn has_active_or_unsent(&self, cx: &App) -> bool {
         self.is_streaming_or_active()
+            || self.subagents.values().any(|s| s.is_active())
             || matches!(self.run_state, AgentRunState::Starting)
             || self.session_loading
             || self.pending_interaction.is_some()
@@ -824,20 +940,23 @@ impl AgentPanelState {
                 .is_some_and(|e| e.submitting.is_some())
             || !self.composer_input.read(cx).value().trim().is_empty()
             || !self.attachments.is_empty()
+            || !self.main_draft_text.trim().is_empty()
+            || !self.main_draft_attachments.is_empty()
     }
 
     pub(crate) fn needs_attention(&self) -> bool {
         self.pending_interaction.is_some()
             || !self.pending_interaction_queue.is_empty()
             || matches!(self.run_state, AgentRunState::Failed(_))
+            || self.subagents.values().any(|s| s.needs_attention())
     }
 
     pub(crate) fn any_session_running(&self) -> bool {
         self.is_streaming_or_active()
-            || self
-                .background_sessions
-                .values()
-                .any(|bg| bg.is_streaming_or_active())
+            || self.subagents.values().any(|s| s.is_active())
+            || self.background_sessions.values().any(|bg| {
+                bg.is_streaming_or_active() || bg.subagents.values().any(|s| s.is_active())
+            })
     }
 
     pub(crate) fn any_session_needs_attention(&self) -> bool {
@@ -908,6 +1027,12 @@ impl AgentPanelState {
         self.prompt_history_cursor = None;
         self.prompt_history_draft.clear();
         self.idle_switch_backup = None;
+        self.subagents.clear();
+        self.subagent_order.clear();
+        self.focused_subagent_id = None;
+        self.subagents_strip_collapsed = false;
+        self.main_draft_text.clear();
+        self.main_draft_attachments.clear();
         self.transcript_view.update(cx, |view, cx| {
             view.set_streaming(false, cx);
             view.set_editing_from(None, cx);
@@ -1229,7 +1354,7 @@ impl Workspace {
         if self.focus_agent_interaction(window, cx) {
             return;
         }
-        if self.agent_panel.read_only_session.is_some() {
+        if self.agent_panel.is_composer_read_only() {
             self.focus_agent_transcript(window, cx);
             return;
         }
@@ -1527,7 +1652,7 @@ impl Workspace {
 
     pub(super) fn accepts_agent_drop(&self) -> bool {
         self.agent_panel_open()
-            && self.agent_panel.read_only_session.is_none()
+            && !self.agent_panel.is_composer_read_only()
             && self.accepts_file_drop()
     }
 
@@ -1589,7 +1714,7 @@ impl Workspace {
         cx: &App,
     ) -> bool {
         self.agent_panel_open()
-            && self.agent_panel.read_only_session.is_none()
+            && !self.agent_panel.is_composer_read_only()
             && self
                 .agent_panel
                 .composer_input
@@ -1604,7 +1729,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.agent_panel_open() || self.agent_panel.read_only_session.is_some() {
+        if !self.agent_panel_open() || self.agent_panel.is_composer_read_only() {
             return;
         }
         let virtual_path = PathBuf::from(format!("clipboard.{}", image.format.extension()));
@@ -2379,7 +2504,9 @@ impl Workspace {
                 self.agent_panel.run_state,
                 AgentRunState::Closed | AgentRunState::Failed(_)
             )
-            && (!self.agent_panel.transcript.is_empty() || has_unsent_or_active);
+            && (!self.agent_panel.transcript.is_empty()
+                || !self.agent_panel.subagents.is_empty()
+                || has_unsent_or_active);
 
         if !keep {
             self.agent_panel.session_loading = false;
@@ -2391,6 +2518,20 @@ impl Workspace {
             self.agent_panel.hub.remove(handle.id);
             return;
         }
+
+        let focused_subagent_id = self.agent_panel.focused_subagent_id.take();
+        let (root_draft_text, root_draft_attachments) = if let Some(sid) = &focused_subagent_id {
+            if let Some(sub) = self.agent_panel.subagents.get_mut(sid) {
+                sub.draft_text = draft_text;
+                sub.draft_attachments = draft_attachments;
+            }
+            (
+                std::mem::take(&mut self.agent_panel.main_draft_text),
+                std::mem::take(&mut self.agent_panel.main_draft_attachments),
+            )
+        } else {
+            (draft_text, draft_attachments)
+        };
 
         let session_key = self
             .agent_panel
@@ -2419,8 +2560,8 @@ impl Workspace {
             session_key,
             last_active_at: Instant::now(),
             has_unread_output: false,
-            draft_text,
-            draft_attachments,
+            draft_text: root_draft_text.clone(),
+            draft_attachments: root_draft_attachments.clone(),
             applied_prefs_mask: std::mem::take(&mut self.agent_panel.applied_prefs_mask),
             abort_in_flight: std::mem::take(&mut self.agent_panel.abort_in_flight),
             prompt_in_flight: std::mem::take(&mut self.agent_panel.prompt_in_flight),
@@ -2459,6 +2600,14 @@ impl Workspace {
             title_override: self.agent_panel.title_override.take(),
             tool_repo_paths: std::mem::take(&mut self.agent_panel.tool_repo_paths),
             prompt_history: std::mem::take(&mut self.agent_panel.prompt_history),
+            subagents: std::mem::take(&mut self.agent_panel.subagents),
+            subagent_order: std::mem::take(&mut self.agent_panel.subagent_order),
+            focused_subagent_id,
+            subagents_strip_collapsed: std::mem::take(
+                &mut self.agent_panel.subagents_strip_collapsed,
+            ),
+            main_draft_text: root_draft_text,
+            main_draft_attachments: root_draft_attachments,
         };
         let bg_handle_id = bg.handle.id;
         let bg_timeout = bg
@@ -2535,10 +2684,29 @@ impl Workspace {
         self.agent_panel.title_override = bg.title_override;
         self.agent_panel.tool_repo_paths = bg.tool_repo_paths;
         self.agent_panel.prompt_history = bg.prompt_history;
+        self.agent_panel.subagents = bg.subagents;
+        self.agent_panel.subagent_order = bg.subagent_order;
+        self.agent_panel.focused_subagent_id = bg.focused_subagent_id;
+        self.agent_panel.subagents_strip_collapsed = bg.subagents_strip_collapsed;
+        self.agent_panel.main_draft_text = bg.draft_text;
+        self.agent_panel.main_draft_attachments = bg.draft_attachments;
 
-        self.agent_panel.attachments = bg.draft_attachments;
+        let (composer_draft_text, composer_draft_attachments) = if let Some(sid) =
+            self.agent_panel.focused_subagent_id.as_deref()
+            && let Some(sub) = self.agent_panel.subagents.get_mut(sid)
+        {
+            sub.has_unread_output = false;
+            (sub.draft_text.clone(), sub.draft_attachments.clone())
+        } else {
+            self.agent_panel.focused_subagent_id = None;
+            (
+                self.agent_panel.main_draft_text.clone(),
+                self.agent_panel.main_draft_attachments.clone(),
+            )
+        };
+        self.agent_panel.attachments = composer_draft_attachments;
         self.agent_panel.composer_input.update(cx, |state, cx| {
-            state.set_value(bg.draft_text, window, cx);
+            state.set_value(composer_draft_text, window, cx);
         });
 
         if let Some(mut req) = bg.pending_interaction {
@@ -2558,29 +2726,41 @@ impl Workspace {
             self.agent_panel.interaction_timeout_task = Task::ready(());
         }
 
-        let is_streaming = matches!(self.agent_panel.run_state, AgentRunState::Streaming)
-            || self.agent_panel.snapshot.is_streaming;
-        let can_fork = self.agent_panel.capabilities.supports_fork;
-        let editing_from = self
-            .agent_panel
-            .pending_edit
-            .as_ref()
-            .map(|edit| edit.target_item_idx);
-        self.agent_panel.transcript_view.update(cx, |view, cx| {
-            view.set_streaming(is_streaming, cx);
-            view.set_editing_from(editing_from, cx);
-            view.reset_all(
-                &self.agent_panel.transcript,
-                self.agent_panel.last_error.as_deref(),
-                cx,
-            );
-            view.sync_fork_state(
-                &self.agent_panel.transcript,
-                &self.agent_panel.fork_messages,
-                can_fork,
-                cx,
-            );
-        });
+        if let Some(sub) = self.agent_panel.focused_subagent().cloned() {
+            let is_streaming = sub.is_active();
+            let transcript = sub.transcript.clone();
+            let err = sub.last_error.clone();
+            self.agent_panel.transcript_view.update(cx, |view, cx| {
+                view.set_streaming(is_streaming, cx);
+                view.set_editing_from(None, cx);
+                view.reset_all(&transcript, err.as_deref(), cx);
+                view.sync_fork_state(&transcript, &[], false, cx);
+            });
+        } else {
+            let is_streaming = matches!(self.agent_panel.run_state, AgentRunState::Streaming)
+                || self.agent_panel.snapshot.is_streaming;
+            let can_fork = self.agent_panel.capabilities.supports_fork;
+            let editing_from = self
+                .agent_panel
+                .pending_edit
+                .as_ref()
+                .map(|edit| edit.target_item_idx);
+            self.agent_panel.transcript_view.update(cx, |view, cx| {
+                view.set_streaming(is_streaming, cx);
+                view.set_editing_from(editing_from, cx);
+                view.reset_all(
+                    &self.agent_panel.transcript,
+                    self.agent_panel.last_error.as_deref(),
+                    cx,
+                );
+                view.sync_fork_state(
+                    &self.agent_panel.transcript,
+                    &self.agent_panel.fork_messages,
+                    can_fork,
+                    cx,
+                );
+            });
+        }
 
         let locator = self
             .agent_panel
@@ -2969,6 +3149,10 @@ impl Workspace {
                 title_override: self.agent_panel.title_override.clone(),
                 tool_repo_paths: self.agent_panel.tool_repo_paths.clone(),
                 applied_prefs_mask: self.agent_panel.applied_prefs_mask,
+                subagents: self.agent_panel.subagents.clone(),
+                subagent_order: self.agent_panel.subagent_order.clone(),
+                focused_subagent_id: self.agent_panel.focused_subagent_id.clone(),
+                subagents_strip_collapsed: self.agent_panel.subagents_strip_collapsed,
             };
             self.agent_panel.reset_session_view_state(cx);
             self.agent_panel.idle_switch_backup = Some(backup);
@@ -3070,12 +3254,79 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.agent_panel.read_only_session.is_some() {
+        if self.agent_panel.is_composer_read_only() {
             return;
         }
         let raw_text = self.agent_panel.composer_input.read(cx).value().to_string();
         let trimmed = raw_text.trim();
         if trimmed.is_empty() && self.agent_panel.attachments.is_empty() {
+            return;
+        }
+
+        if let Some(sub_sid) = self.agent_panel.focused_subagent_id.clone() {
+            let Some((can_prompt, is_active)) = self
+                .agent_panel
+                .subagents
+                .get(&sub_sid)
+                .map(|sub| (sub.info.capabilities.can_prompt, sub.is_active()))
+            else {
+                return;
+            };
+            if !can_prompt || is_active {
+                return;
+            }
+            let Some(handle) = self.agent_panel.active_handle.clone() else {
+                return;
+            };
+            let mut parts = Vec::new();
+            let mut images = Vec::new();
+            for attachment in &self.agent_panel.attachments {
+                if let Some(formatted) = attachment.format_for_prompt() {
+                    parts.push(formatted);
+                }
+                if let ContextAttachment::Image {
+                    mime_type,
+                    base64_data,
+                    ..
+                } = attachment
+                {
+                    images.push(AgentImage {
+                        data: base64_data.clone(),
+                        mime_type: mime_type.clone(),
+                    });
+                }
+            }
+            if !trimmed.is_empty() {
+                parts.push(trimmed.to_owned());
+            }
+            let message_text = parts.join("\n\n");
+            let saved_draft = Some((raw_text, self.agent_panel.attachments.clone()));
+            if let Some(sub) = self.agent_panel.subagents.get_mut(&sub_sid) {
+                sub.last_error = None;
+                sub.prompt_in_flight = true;
+            }
+            if let Err(error) = handle.driver.send(AgentCommand::PromptSubagent {
+                session_id: sub_sid.clone(),
+                text: message_text,
+                images,
+            }) {
+                if let Some(sub) = self.agent_panel.subagents.get_mut(&sub_sid) {
+                    sub.prompt_in_flight = false;
+                    sub.last_error = Some(error.to_string());
+                }
+                self.set_agent_last_error(Some(error.to_string()), cx);
+                cx.notify();
+                return;
+            }
+            self.agent_panel.last_submitted_draft = saved_draft;
+            self.agent_panel.attachments.clear();
+            self.agent_panel.composer_input.update(cx, |state, cx| {
+                state.set_value("", window, cx);
+            });
+            self.agent_panel.completion = None;
+            self.agent_panel.request_scroll_to_bottom(true, cx);
+            self.sync_composer_placeholder(window, cx);
+            cx.notify();
             return;
         }
 
@@ -3257,7 +3508,8 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> bool {
         if self.agent_panel.completion.is_some()
-            || self.agent_panel.read_only_session.is_some()
+            || self.agent_panel.is_composer_read_only()
+            || self.agent_panel.focused_subagent_id.is_some()
             || self.agent_panel.prompt_history.is_empty()
         {
             return false;
@@ -3366,7 +3618,8 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if self.agent_panel.is_streaming_or_active()
-            || self.agent_panel.read_only_session.is_some()
+            || self.agent_panel.is_composer_read_only()
+            || self.agent_panel.focused_subagent_id.is_some()
             || self.agent_panel.active_handle.is_none()
             || self
                 .agent_panel
@@ -3573,7 +3826,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.agent_panel.read_only_session.is_some() || self.agent_panel.is_streaming_or_active()
+        if self.agent_panel.is_composer_read_only()
+            || self.agent_panel.focused_subagent_id.is_some()
+            || self.agent_panel.is_streaming_or_active()
         {
             return;
         }
@@ -3619,7 +3874,9 @@ impl Workspace {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.agent_panel.read_only_session.is_some() || self.agent_panel.is_streaming_or_active()
+        if self.agent_panel.is_composer_read_only()
+            || self.agent_panel.focused_subagent_id.is_some()
+            || self.agent_panel.is_streaming_or_active()
         {
             return;
         }
@@ -3724,7 +3981,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.agent_panel.read_only_session.is_some()
+        if self.agent_panel.is_composer_read_only()
+            || self.agent_panel.focused_subagent_id.is_some()
             || self.agent_panel.is_streaming_or_active()
             || !self.agent_panel.capabilities.supports_session_fork
         {
@@ -3963,6 +4221,18 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(sub_sid) = self.agent_panel.focused_subagent_id.clone() {
+            if self
+                .agent_panel
+                .subagents
+                .get(&sub_sid)
+                .is_some_and(|sub| sub.info.capabilities.can_cancel && sub.is_active())
+            {
+                self.cancel_subagent(sub_sid, cx);
+            }
+            let _ = window;
+            return;
+        }
         let Some(handle) = self.agent_panel.active_handle.clone() else {
             return;
         };
@@ -3978,6 +4248,195 @@ impl Workspace {
             self.set_agent_last_error(Some(error.to_string()), cx);
         }
         let _ = window;
+        cx.notify();
+    }
+
+    pub(in crate::workspace) fn focus_subagent(
+        &mut self,
+        session_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.agent_panel.subagents.contains_key(&session_id) {
+            return;
+        }
+        if self.agent_panel.focused_subagent_id.as_deref() == Some(session_id.as_str()) {
+            return;
+        }
+        self.agent_panel.completion = None;
+        self.agent_panel.usage_popover_open = false;
+        if self.agent_panel.pending_edit.is_some() {
+            self.cancel_pending_message_edit(window, cx);
+        }
+
+        let current_text = self.agent_panel.composer_input.read(cx).value().to_string();
+        let current_atts = std::mem::take(&mut self.agent_panel.attachments);
+        if let Some(prev_sid) = self.agent_panel.focused_subagent_id.take() {
+            if let Some(prev_sub) = self.agent_panel.subagents.get_mut(&prev_sid) {
+                prev_sub.draft_text = current_text;
+                prev_sub.draft_attachments = current_atts;
+            }
+        } else {
+            self.agent_panel.main_draft_text = current_text;
+            self.agent_panel.main_draft_attachments = current_atts;
+        }
+
+        self.agent_panel.focused_subagent_id = Some(session_id.clone());
+        let (draft_text, draft_atts, transcript, last_error, is_streaming, can_prompt) = {
+            let sub = self
+                .agent_panel
+                .subagents
+                .get_mut(&session_id)
+                .expect("verified subagent");
+            sub.has_unread_output = false;
+            (
+                sub.draft_text.clone(),
+                sub.draft_attachments.clone(),
+                sub.transcript.clone(),
+                sub.last_error.clone(),
+                sub.is_active(),
+                sub.info.capabilities.can_prompt,
+            )
+        };
+
+        if can_prompt {
+            self.agent_panel.attachments = draft_atts;
+            self.agent_panel.composer_input.update(cx, |state, cx| {
+                state.set_value(draft_text, window, cx);
+            });
+        } else {
+            self.agent_panel.attachments.clear();
+            self.agent_panel.composer_input.update(cx, |state, cx| {
+                state.set_value("", window, cx);
+            });
+        }
+
+        self.agent_panel.transcript_view.update(cx, |view, cx| {
+            view.set_streaming(is_streaming, cx);
+            view.set_editing_from(None, cx);
+            view.reset_all(&transcript, last_error.as_deref(), cx);
+            view.sync_fork_state(&transcript, &[], false, cx);
+        });
+        self.sync_composer_placeholder(window, cx);
+        cx.notify();
+    }
+
+    pub(in crate::workspace) fn exit_subagent_view(
+        &mut self,
+        target_session_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(target_sid) = target_session_id
+            && self.agent_panel.subagents.contains_key(&target_sid)
+        {
+            self.focus_subagent(target_sid, window, cx);
+            return;
+        }
+        let Some(prev_sid) = self.agent_panel.focused_subagent_id.take() else {
+            return;
+        };
+        self.agent_panel.completion = None;
+        self.agent_panel.usage_popover_open = false;
+
+        let current_text = self.agent_panel.composer_input.read(cx).value().to_string();
+        let current_atts = std::mem::take(&mut self.agent_panel.attachments);
+        if let Some(prev_sub) = self.agent_panel.subagents.get_mut(&prev_sid)
+            && prev_sub.info.capabilities.can_prompt
+        {
+            prev_sub.draft_text = current_text;
+            prev_sub.draft_attachments = current_atts;
+        }
+
+        let main_text = std::mem::take(&mut self.agent_panel.main_draft_text);
+        let main_atts = std::mem::take(&mut self.agent_panel.main_draft_attachments);
+        self.agent_panel.attachments = main_atts;
+        self.agent_panel.composer_input.update(cx, |state, cx| {
+            state.set_value(main_text, window, cx);
+        });
+
+        let is_streaming = self.agent_panel.is_streaming_or_active();
+        let can_fork = self.agent_panel.capabilities.supports_fork;
+        let err = self.agent_panel.last_error.as_deref();
+        self.agent_panel.transcript_view.update(cx, |view, cx| {
+            view.set_streaming(is_streaming, cx);
+            view.set_editing_from(None, cx);
+            view.reset_all(&self.agent_panel.transcript, err, cx);
+            view.sync_fork_state(
+                &self.agent_panel.transcript,
+                &self.agent_panel.fork_messages,
+                can_fork,
+                cx,
+            );
+        });
+        self.sync_composer_placeholder(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn subagent_breadcrumb_chain(&self) -> Vec<(Option<String>, String)> {
+        let root_title = self.derived_session_title();
+        let Some(focused_sid) = self.agent_panel.focused_subagent_id.as_deref() else {
+            return vec![(None, root_title)];
+        };
+        let mut chain: Vec<(Option<String>, String)> = Vec::new();
+        let mut visited = std::collections::HashSet::new();
+        let mut cur = focused_sid;
+        while visited.insert(cur.to_owned()) {
+            let Some(sub) = self.agent_panel.subagents.get(cur) else {
+                break;
+            };
+            chain.push((Some(sub.info.session_id.clone()), sub.display_title()));
+            if sub.info.parent_session_id.is_empty()
+                || !self
+                    .agent_panel
+                    .subagents
+                    .contains_key(&sub.info.parent_session_id)
+            {
+                break;
+            }
+            cur = &sub.info.parent_session_id;
+        }
+        chain.push((None, root_title));
+        chain.reverse();
+        chain
+    }
+
+    pub(in crate::workspace) fn cancel_subagent(
+        &mut self,
+        session_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(handle) = self.agent_panel.active_handle.clone() else {
+            return;
+        };
+        if let Some(sub) = self.agent_panel.subagents.get_mut(&session_id) {
+            sub.abort_in_flight = true;
+        }
+        self.agent_panel.pending_interaction_queue.retain(|req| {
+            !interaction_belongs_to_subagent(req, &session_id, &self.agent_panel.subagents)
+        });
+        if self
+            .agent_panel
+            .pending_interaction
+            .as_ref()
+            .is_some_and(|req| {
+                interaction_belongs_to_subagent(req, &session_id, &self.agent_panel.subagents)
+            })
+        {
+            self.agent_panel.pending_interaction = None;
+            self.agent_panel.interaction_input = None;
+            self.agent_panel.interaction_input_sub = None;
+            self.agent_panel.interaction_deadline = None;
+            self.agent_panel.interaction_timeout_task = Task::ready(());
+        }
+        if let Err(error) = handle.driver.send(AgentCommand::CancelSubagent {
+            session_id: session_id.clone(),
+        }) {
+            if let Some(sub) = self.agent_panel.subagents.get_mut(&session_id) {
+                sub.abort_in_flight = false;
+            }
+            self.set_agent_last_error(Some(error.to_string()), cx);
+        }
         cx.notify();
     }
 
@@ -5358,6 +5817,11 @@ impl Workspace {
                 self.agent_panel.models = models;
                 self.agent_panel.thinking_levels = thinking_levels;
                 self.agent_panel.transcript = messages;
+                self.agent_panel.subagents.clear();
+                self.agent_panel.subagent_order.clear();
+                self.agent_panel.focused_subagent_id = None;
+                self.agent_panel.main_draft_text.clear();
+                self.agent_panel.main_draft_attachments.clear();
                 if self.agent_panel.prompt_history.is_empty() {
                     for item in &self.agent_panel.transcript {
                         if let TranscriptItem::User { text, .. } = item {
@@ -5416,25 +5880,29 @@ impl Workspace {
                 self.agent_panel.snapshot.is_compacting =
                     matches!(run_state, AgentRunState::Compacting);
                 self.agent_panel.run_state = run_state;
-                self.agent_panel.transcript_view.update(cx, |view, cx| {
-                    view.set_streaming(is_streaming, cx);
-                });
-                self.sync_composer_placeholder(window, cx);
+                if self.agent_panel.focused_subagent_id.is_none() {
+                    self.agent_panel.transcript_view.update(cx, |view, cx| {
+                        view.set_streaming(is_streaming, cx);
+                    });
+                    self.sync_composer_placeholder(window, cx);
+                }
             }
             AgentEvent::TranscriptReplaced(items) => {
                 self.agent_panel.idle_switch_backup = None;
                 self.agent_panel.transcript = items;
-                let err = self.agent_panel.last_error.as_deref();
-                let can_fork = self.agent_panel.capabilities.supports_fork;
-                self.agent_panel.transcript_view.update(cx, |view, cx| {
-                    view.reset_all(&self.agent_panel.transcript, err, cx);
-                    view.sync_fork_state(
-                        &self.agent_panel.transcript,
-                        &self.agent_panel.fork_messages,
-                        can_fork,
-                        cx,
-                    );
-                });
+                if self.agent_panel.focused_subagent_id.is_none() {
+                    let err = self.agent_panel.last_error.as_deref();
+                    let can_fork = self.agent_panel.capabilities.supports_fork;
+                    self.agent_panel.transcript_view.update(cx, |view, cx| {
+                        view.reset_all(&self.agent_panel.transcript, err, cx);
+                        view.sync_fork_state(
+                            &self.agent_panel.transcript,
+                            &self.agent_panel.fork_messages,
+                            can_fork,
+                            cx,
+                        );
+                    });
+                }
             }
             AgentEvent::MessageStarted { item } => {
                 let was_empty = self.agent_panel.transcript.is_empty();
@@ -5442,9 +5910,11 @@ impl Workspace {
                     self.agent_panel.last_submitted_draft = None;
                 }
                 let item_idx = upsert_transcript_item(&mut self.agent_panel.transcript, item);
-                self.agent_panel.transcript_view.update(cx, |view, cx| {
-                    view.sync_item_at(&self.agent_panel.transcript, item_idx, cx);
-                });
+                if self.agent_panel.focused_subagent_id.is_none() {
+                    self.agent_panel.transcript_view.update(cx, |view, cx| {
+                        view.sync_item_at(&self.agent_panel.transcript, item_idx, cx);
+                    });
+                }
                 notify_workspace = was_empty;
             }
             AgentEvent::MessageUpdated { id, blocks, usage } => {
@@ -5456,17 +5926,21 @@ impl Workspace {
                     blocks,
                     usage,
                 );
-                self.agent_panel.transcript_view.update(cx, |view, cx| {
-                    view.sync_item_at(&self.agent_panel.transcript, item_idx, cx);
-                });
+                if self.agent_panel.focused_subagent_id.is_none() {
+                    self.agent_panel.transcript_view.update(cx, |view, cx| {
+                        view.sync_item_at(&self.agent_panel.transcript, item_idx, cx);
+                    });
+                }
                 notify_workspace = was_empty;
             }
             AgentEvent::MessageEnded { item } => {
                 let was_empty = self.agent_panel.transcript.is_empty();
                 let item_idx = upsert_transcript_item(&mut self.agent_panel.transcript, item);
-                self.agent_panel.transcript_view.update(cx, |view, cx| {
-                    view.sync_item_at(&self.agent_panel.transcript, item_idx, cx);
-                });
+                if self.agent_panel.focused_subagent_id.is_none() {
+                    self.agent_panel.transcript_view.update(cx, |view, cx| {
+                        view.sync_item_at(&self.agent_panel.transcript, item_idx, cx);
+                    });
+                }
                 notify_workspace = was_empty;
             }
             AgentEvent::ToolExecutionStarted {
@@ -5496,7 +5970,8 @@ impl Workspace {
                             }
                         }
                     },
-                ) {
+                ) && self.agent_panel.focused_subagent_id.is_none()
+                {
                     self.agent_panel.transcript_view.update(cx, |view, cx| {
                         view.sync_tool_call(
                             &self.agent_panel.transcript,
@@ -5527,7 +6002,8 @@ impl Workspace {
                             *existing_partial = partial_output.clone();
                         }
                     },
-                ) {
+                ) && self.agent_panel.focused_subagent_id.is_none()
+                {
                     self.agent_panel.transcript_view.update(cx, |view, cx| {
                         view.sync_tool_call(
                             &self.agent_panel.transcript,
@@ -5568,7 +6044,8 @@ impl Workspace {
                             *existing_dur = duration_ms;
                         }
                     },
-                ) {
+                ) && self.agent_panel.focused_subagent_id.is_none()
+                {
                     self.agent_panel.transcript_view.update(cx, |view, cx| {
                         view.sync_tool_call(
                             &self.agent_panel.transcript,
@@ -5860,10 +6337,12 @@ impl Workspace {
                         }
                     }
                 }
-                self.agent_panel.transcript_view.update(cx, |view, cx| {
-                    view.on_turn_settled(&self.agent_panel.transcript, aborted, cx);
-                });
-                self.sync_composer_placeholder(window, cx);
+                if self.agent_panel.focused_subagent_id.is_none() {
+                    self.agent_panel.transcript_view.update(cx, |view, cx| {
+                        view.on_turn_settled(&self.agent_panel.transcript, aborted, cx);
+                    });
+                    self.sync_composer_placeholder(window, cx);
+                }
                 self.refresh_agent_sessions(window, cx);
                 if !aborted {
                     self.drain_next_local_queued_prompt(cx);
@@ -6004,6 +6483,11 @@ impl Workspace {
                         self.agent_panel.tool_repo_paths = backup.tool_repo_paths;
                         self.agent_panel.applied_prefs_mask = backup.applied_prefs_mask;
                         self.agent_panel.active_session_key = backup.active_session_key;
+                        self.agent_panel.subagents = backup.subagents;
+                        self.agent_panel.subagent_order = backup.subagent_order;
+                        self.agent_panel.focused_subagent_id = backup.focused_subagent_id;
+                        self.agent_panel.subagents_strip_collapsed =
+                            backup.subagents_strip_collapsed;
                         if self.session.agent_session_path != backup.agent_session_path {
                             self.session.agent_session_path = backup.agent_session_path;
                             self.window_session.session_revision += 1;
@@ -6132,6 +6616,189 @@ impl Workspace {
                     self.set_agent_last_error(Some(error), cx);
                 }
             }
+            AgentEvent::SubagentUpdated(info) => {
+                let sid = info.session_id.clone();
+                let parent_sid = info.parent_session_id.clone();
+                let synced_parent = apply_subagent_updated_into(
+                    &mut self.agent_panel.subagents,
+                    &mut self.agent_panel.subagent_order,
+                    &mut self.agent_panel.transcript,
+                    self.agent_panel.snapshot.session_id.as_deref(),
+                    info,
+                );
+                if let Some((synced_parent_sid, idx)) = synced_parent {
+                    if let Some(pid) = synced_parent_sid {
+                        if self.agent_panel.focused_subagent_id.as_deref() == Some(pid.as_str())
+                            && let Some(parent_sub) = self.agent_panel.subagents.get(&pid)
+                        {
+                            let parent_transcript = parent_sub.transcript.clone();
+                            self.agent_panel.transcript_view.update(cx, |view, cx| {
+                                view.sync_item_at(&parent_transcript, idx, cx);
+                            });
+                        }
+                    } else if self.agent_panel.focused_subagent_id.is_none() {
+                        self.agent_panel.transcript_view.update(cx, |view, cx| {
+                            view.sync_item_at(&self.agent_panel.transcript, idx, cx);
+                        });
+                    }
+                }
+                if self.agent_panel.focused_subagent_id.as_deref() == Some(sid.as_str())
+                    && let Some(sub) = self.agent_panel.subagents.get(&sid)
+                {
+                    let is_active = sub.is_active();
+                    self.agent_panel.transcript_view.update(cx, |view, cx| {
+                        view.set_streaming(is_active, cx);
+                    });
+                    self.sync_composer_placeholder(window, cx);
+                }
+                let _ = parent_sid;
+            }
+            AgentEvent::SubagentHistoryLoaded {
+                info,
+                messages,
+                plan,
+                usage,
+            } => {
+                let sid = info.session_id.clone();
+                let synced_parent = apply_subagent_history_into(
+                    &mut self.agent_panel.subagents,
+                    &mut self.agent_panel.subagent_order,
+                    &mut self.agent_panel.transcript,
+                    self.agent_panel.snapshot.session_id.as_deref(),
+                    info,
+                    messages,
+                    plan,
+                    usage,
+                );
+                if let Some((synced_parent_sid, idx)) = synced_parent {
+                    if let Some(pid) = synced_parent_sid {
+                        if self.agent_panel.focused_subagent_id.as_deref() == Some(pid.as_str())
+                            && let Some(parent_sub) = self.agent_panel.subagents.get(&pid)
+                        {
+                            let parent_transcript = parent_sub.transcript.clone();
+                            self.agent_panel.transcript_view.update(cx, |view, cx| {
+                                view.sync_item_at(&parent_transcript, idx, cx);
+                            });
+                        }
+                    } else if self.agent_panel.focused_subagent_id.is_none() {
+                        self.agent_panel.transcript_view.update(cx, |view, cx| {
+                            view.sync_item_at(&self.agent_panel.transcript, idx, cx);
+                        });
+                    }
+                }
+                if self.agent_panel.focused_subagent_id.as_deref() == Some(sid.as_str())
+                    && let Some(sub) = self.agent_panel.subagents.get(&sid)
+                {
+                    let is_active = sub.is_active();
+                    let transcript = sub.transcript.clone();
+                    let err = sub.last_error.clone();
+                    self.agent_panel.transcript_view.update(cx, |view, cx| {
+                        view.set_streaming(is_active, cx);
+                        view.reset_all(&transcript, err.as_deref(), cx);
+                    });
+                    self.sync_composer_placeholder(window, cx);
+                }
+            }
+            AgentEvent::SubagentEvent { session_id, event } => {
+                let is_focused =
+                    self.agent_panel.focused_subagent_id.as_deref() == Some(session_id.as_str());
+                let mut composer_draft_restore: Option<(String, Vec<ContextAttachment>)> = None;
+                let mut draft_restore_message: Option<String> = None;
+                let effect = apply_subagent_event_into(
+                    &mut self.agent_panel.subagents,
+                    &mut self.agent_panel.subagent_order,
+                    &mut self.agent_panel.transcript,
+                    self.agent_panel.snapshot.session_id.as_deref(),
+                    &session_id,
+                    *event,
+                    is_focused,
+                );
+                if is_focused && let Some((msg, err)) = effect.prompt_rejected {
+                    self.set_agent_last_error(Some(err), cx);
+                    if self
+                        .agent_panel
+                        .composer_input
+                        .read(cx)
+                        .value()
+                        .trim()
+                        .is_empty()
+                        && self.agent_panel.attachments.is_empty()
+                    {
+                        composer_draft_restore = self.agent_panel.last_submitted_draft.take();
+                        draft_restore_message = (!msg.is_empty()).then_some(msg);
+                    } else {
+                        self.agent_panel.last_submitted_draft = None;
+                    }
+                }
+                if let Some((draft_text, draft_atts)) = composer_draft_restore {
+                    self.agent_panel.attachments = draft_atts;
+                    self.agent_panel.composer_input.update(cx, |state, cx| {
+                        state.set_value(draft_text, window, cx);
+                    });
+                    self.agent_panel.completion = None;
+                } else if let Some(msg) = draft_restore_message {
+                    self.restore_prompt_into_composer(&msg, window, cx);
+                }
+
+                if is_focused {
+                    let sync_plan = self
+                        .agent_panel
+                        .subagents
+                        .get(&session_id)
+                        .map(|sub| (sub.transcript.clone(), sub.last_error.clone()));
+                    if let Some(streaming) = effect.streaming_changed {
+                        self.agent_panel.transcript_view.update(cx, |view, cx| {
+                            view.set_streaming(streaming, cx);
+                        });
+                    }
+                    if let Some((transcript, err)) = sync_plan {
+                        if effect.reset_focused {
+                            self.agent_panel.transcript_view.update(cx, |view, cx| {
+                                view.reset_all(&transcript, err.as_deref(), cx);
+                            });
+                        } else if let Some((item_idx, call_id)) = effect.sync_focused_tool {
+                            self.agent_panel.transcript_view.update(cx, |view, cx| {
+                                view.sync_tool_call(&transcript, item_idx, &call_id, cx);
+                            });
+                        } else if let Some(item_idx) = effect.sync_focused_item {
+                            self.agent_panel.transcript_view.update(cx, |view, cx| {
+                                view.sync_item_at(&transcript, item_idx, cx);
+                            });
+                        }
+                        if let Some(aborted) = effect.settled_focused {
+                            self.agent_panel.transcript_view.update(cx, |view, cx| {
+                                view.on_turn_settled(&transcript, aborted, cx);
+                            });
+                        }
+                    }
+                    if effect.streaming_changed.is_some() || effect.settled_focused.is_some() {
+                        self.sync_composer_placeholder(window, cx);
+                    }
+                }
+                if let Some((synced_parent_sid, idx)) = effect.sync_parent_item {
+                    if let Some(pid) = synced_parent_sid {
+                        if self.agent_panel.focused_subagent_id.as_deref() == Some(pid.as_str())
+                            && let Some(parent_sub) = self.agent_panel.subagents.get(&pid)
+                        {
+                            let parent_transcript = parent_sub.transcript.clone();
+                            self.agent_panel.transcript_view.update(cx, |view, cx| {
+                                view.sync_item_at(&parent_transcript, idx, cx);
+                            });
+                        }
+                    } else if self.agent_panel.focused_subagent_id.is_none() {
+                        self.agent_panel.transcript_view.update(cx, |view, cx| {
+                            view.sync_item_at(&self.agent_panel.transcript, idx, cx);
+                        });
+                    }
+                }
+                if !effect.sync_paths.is_empty() {
+                    self.sync_document_paths(effect.sync_paths, window, cx);
+                }
+                if effect.needs_rescan {
+                    self.rescan_workspace(window, cx);
+                }
+                notify_workspace = effect.notify_workspace;
+            }
             AgentEvent::Error(message) => {
                 self.agent_panel.session_loading = false;
                 self.set_agent_last_error(Some(message), cx);
@@ -6223,6 +6890,11 @@ impl Workspace {
                 bg.models = models;
                 bg.thinking_levels = thinking_levels;
                 bg.transcript = messages;
+                bg.subagents.clear();
+                bg.subagent_order.clear();
+                bg.focused_subagent_id = None;
+                bg.main_draft_text.clear();
+                bg.main_draft_attachments.clear();
                 bg.last_error = None;
                 bg.usage = None;
                 if !bg.is_streaming_or_active() && !bg.local_queued_prompts.is_empty() {
@@ -6770,6 +7442,10 @@ impl Workspace {
                         bg.tool_repo_paths = backup.tool_repo_paths;
                         bg.applied_prefs_mask = backup.applied_prefs_mask;
                         bg.session_key = backup.active_session_key;
+                        bg.subagents = backup.subagents;
+                        bg.subagent_order = backup.subagent_order;
+                        bg.focused_subagent_id = backup.focused_subagent_id;
+                        bg.subagents_strip_collapsed = backup.subagents_strip_collapsed;
                         if bg.last_error.is_none() {
                             bg.last_error = backup.last_error;
                         }
@@ -6825,6 +7501,66 @@ impl Workspace {
                 }
                 if !error.trim().is_empty() {
                     bg.last_error = Some(error);
+                    notify_workspace = true;
+                }
+            }
+            AgentEvent::SubagentUpdated(info) => {
+                apply_subagent_updated_into(
+                    &mut bg.subagents,
+                    &mut bg.subagent_order,
+                    &mut bg.transcript,
+                    bg.snapshot.session_id.as_deref(),
+                    info,
+                );
+                bg.last_active_at = Instant::now();
+                notify_workspace = true;
+            }
+            AgentEvent::SubagentHistoryLoaded {
+                info,
+                messages,
+                plan,
+                usage,
+            } => {
+                apply_subagent_history_into(
+                    &mut bg.subagents,
+                    &mut bg.subagent_order,
+                    &mut bg.transcript,
+                    bg.snapshot.session_id.as_deref(),
+                    info,
+                    messages,
+                    plan,
+                    usage,
+                );
+                notify_workspace = true;
+            }
+            AgentEvent::SubagentEvent { session_id, event } => {
+                let effect = apply_subagent_event_into(
+                    &mut bg.subagents,
+                    &mut bg.subagent_order,
+                    &mut bg.transcript,
+                    bg.snapshot.session_id.as_deref(),
+                    &session_id,
+                    *event,
+                    false,
+                );
+                if let Some((msg, err)) = effect.prompt_rejected
+                    && let Some(sub) = bg.subagents.get_mut(&session_id)
+                {
+                    sub.last_error = Some(err);
+                    if sub.draft_text.trim().is_empty()
+                        && sub.draft_attachments.is_empty()
+                        && !msg.is_empty()
+                    {
+                        let (atts, body) = parse_prompt_with_attachments(&msg);
+                        sub.draft_attachments = atts;
+                        sub.draft_text = body;
+                    }
+                }
+                sync_paths = effect.sync_paths;
+                needs_rescan = effect.needs_rescan;
+                if effect.notify_workspace {
+                    bg.has_unread_output = true;
+                    bg.last_active_at = Instant::now();
                     notify_workspace = true;
                 }
             }
@@ -6962,7 +7698,15 @@ impl Workspace {
     }
 
     fn sync_composer_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let placeholder = if self.agent_panel.read_only_session.is_some() {
+        let placeholder = if let Some(sub) = self.agent_panel.focused_subagent() {
+            if !sub.info.capabilities.can_prompt {
+                t!("agent.subagent_readonly_placeholder")
+            } else if sub.is_active() {
+                t!("agent.subagent_running_placeholder")
+            } else {
+                t!("agent.subagent_composer_placeholder")
+            }
+        } else if self.agent_panel.read_only_session.is_some() {
             t!("agent.readonly_placeholder")
         } else if self.agent_panel.is_streaming_or_active() {
             if self.agent_panel.capabilities.supports_steering {
@@ -7366,8 +8110,439 @@ fn transcript_item_id(item: &TranscriptItem) -> &str {
         | TranscriptItem::BranchSummary { id, .. }
         | TranscriptItem::BashExecution { id, .. }
         | TranscriptItem::Custom { id, .. }
-        | TranscriptItem::SystemNotice { id, .. } => id,
+        | TranscriptItem::SystemNotice { id, .. }
+        | TranscriptItem::SubagentCard { id, .. }
+        | TranscriptItem::SessionMessage { id, .. } => id,
     }
+}
+
+fn interaction_belongs_to_subagent(
+    req: &InteractionRequest,
+    target_sid: &str,
+    subagents: &BTreeMap<String, SubagentViewState>,
+) -> bool {
+    let InteractionRequest::Permission {
+        source_session_id: Some(sid),
+        ..
+    } = req
+    else {
+        return false;
+    };
+    let mut cur = sid.as_str();
+    let mut depth = 0usize;
+    while depth <= subagents.len() {
+        if cur == target_sid {
+            return true;
+        }
+        let Some(sub) = subagents.get(cur) else {
+            return false;
+        };
+        if sub.info.parent_session_id.is_empty() || sub.info.parent_session_id == cur {
+            return false;
+        }
+        cur = sub.info.parent_session_id.as_str();
+        depth += 1;
+    }
+    false
+}
+
+#[derive(Default)]
+struct SubagentEventEffect {
+    reset_focused: bool,
+    sync_focused_item: Option<usize>,
+    sync_focused_tool: Option<(usize, String)>,
+    settled_focused: Option<bool>,
+    streaming_changed: Option<bool>,
+    sync_parent_item: Option<(Option<String>, usize)>,
+    prompt_rejected: Option<(String, String)>,
+    sync_paths: Vec<PathBuf>,
+    needs_rescan: bool,
+    notify_workspace: bool,
+}
+
+fn sync_inline_card_in_transcript(
+    transcript: &mut [TranscriptItem],
+    sub: &SubagentViewState,
+) -> Option<usize> {
+    let next_title = sub.display_title();
+    let next_desc = sub.info.description.clone();
+    let next_state = sub.info.state.clone();
+    let next_cancel = sub.info.capabilities.can_cancel;
+    let next_activity = sub.latest_activity.clone();
+    for (idx, item) in transcript.iter_mut().enumerate().rev() {
+        match item {
+            TranscriptItem::Assistant { blocks, .. } => {
+                for block in blocks.iter_mut().rev() {
+                    if let AssistantBlock::Subagent {
+                        session_id,
+                        title,
+                        description,
+                        state,
+                        can_cancel,
+                        latest_activity,
+                    } = block
+                        && session_id == &sub.info.session_id
+                    {
+                        *title = next_title;
+                        *description = next_desc;
+                        *state = next_state;
+                        *can_cancel = next_cancel;
+                        *latest_activity = next_activity;
+                        return Some(idx);
+                    }
+                }
+            }
+            TranscriptItem::SubagentCard {
+                session_id,
+                title,
+                description,
+                state,
+                can_cancel,
+                latest_activity,
+                ..
+            } if session_id == &sub.info.session_id => {
+                *title = next_title;
+                *description = next_desc;
+                *state = next_state;
+                *can_cancel = next_cancel;
+                *latest_activity = next_activity;
+                return Some(idx);
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn sync_parent_inline_card(
+    subagents: &mut BTreeMap<String, SubagentViewState>,
+    root_transcript: &mut [TranscriptItem],
+    root_session_id: Option<&str>,
+    child_sid: &str,
+) -> Option<(Option<String>, usize)> {
+    let sub = subagents.get(child_sid)?.clone();
+    let parent_sid = sub.info.parent_session_id.clone();
+    if !parent_sid.is_empty()
+        && root_session_id != Some(parent_sid.as_str())
+        && let Some(parent_sub) = subagents.get_mut(&parent_sid)
+        && let Some(idx) = sync_inline_card_in_transcript(&mut parent_sub.transcript, &sub)
+    {
+        return Some((Some(parent_sid), idx));
+    }
+    sync_inline_card_in_transcript(root_transcript, &sub).map(|idx| (None, idx))
+}
+
+fn apply_subagent_updated_into(
+    subagents: &mut BTreeMap<String, SubagentViewState>,
+    subagent_order: &mut Vec<String>,
+    root_transcript: &mut [TranscriptItem],
+    root_session_id: Option<&str>,
+    info: SubagentInfo,
+) -> Option<(Option<String>, usize)> {
+    let sid = info.session_id.clone();
+    if !subagents.contains_key(&sid) {
+        subagent_order.push(sid.clone());
+        subagents.insert(sid.clone(), SubagentViewState::from_info(info));
+    } else if let Some(sub) = subagents.get_mut(&sid) {
+        sub.info = info;
+        sub.run_state = match &sub.info.state {
+            SubagentState::Running | SubagentState::RequiresAction => AgentRunState::Streaming,
+            _ => AgentRunState::Idle,
+        };
+        if !sub.info.state.is_active() {
+            sub.prompt_in_flight = false;
+            sub.abort_in_flight = false;
+            sub.latest_activity = None;
+        }
+        if let SubagentState::Idle {
+            error_message: Some(err),
+            ..
+        } = &sub.info.state
+        {
+            sub.last_error = Some(err.clone());
+        }
+    }
+    sync_parent_inline_card(subagents, root_transcript, root_session_id, &sid)
+}
+
+fn apply_subagent_history_into(
+    subagents: &mut BTreeMap<String, SubagentViewState>,
+    subagent_order: &mut Vec<String>,
+    root_transcript: &mut [TranscriptItem],
+    root_session_id: Option<&str>,
+    info: SubagentInfo,
+    messages: Vec<TranscriptItem>,
+    plan: Vec<AgentPlanEntry>,
+    usage: Option<AgentUsage>,
+) -> Option<(Option<String>, usize)> {
+    let sid = info.session_id.clone();
+    if !subagents.contains_key(&sid) {
+        subagent_order.push(sid.clone());
+    }
+    let mut view = subagents
+        .remove(&sid)
+        .unwrap_or_else(|| SubagentViewState::from_info(info.clone()));
+    view.info = info;
+    view.run_state = match &view.info.state {
+        SubagentState::Running | SubagentState::RequiresAction => AgentRunState::Streaming,
+        _ => AgentRunState::Idle,
+    };
+    view.transcript = messages;
+    view.plan_entries = plan;
+    view.usage = usage;
+    subagents.insert(sid.clone(), view);
+    sync_parent_inline_card(subagents, root_transcript, root_session_id, &sid)
+}
+
+fn apply_subagent_event_into(
+    subagents: &mut BTreeMap<String, SubagentViewState>,
+    subagent_order: &mut Vec<String>,
+    root_transcript: &mut [TranscriptItem],
+    root_session_id: Option<&str>,
+    session_id: &str,
+    event: AgentEvent,
+    is_focused: bool,
+) -> SubagentEventEffect {
+    let mut effect = SubagentEventEffect::default();
+    if !subagents.contains_key(session_id) {
+        subagent_order.push(session_id.to_owned());
+        subagents.insert(
+            session_id.to_owned(),
+            SubagentViewState::from_info(SubagentInfo {
+                session_id: session_id.to_owned(),
+                ..Default::default()
+            }),
+        );
+    }
+
+    let mut activity_changed = false;
+    {
+        let Some(sub) = subagents.get_mut(session_id) else {
+            return effect;
+        };
+        let snapshot = AgentSessionSnapshot {
+            session_id: Some(sub.info.session_id.clone()),
+            session_file: None,
+            session_name: sub.info.title.clone(),
+            model: sub.info.model.clone(),
+            thinking_level: sub.info.thinking_level.clone(),
+            is_streaming: sub.is_active(),
+            is_compacting: false,
+            auto_compaction_enabled: false,
+            message_count: sub.transcript.len(),
+            pending_message_count: 0,
+        };
+
+        match event {
+            AgentEvent::RunStateChanged(run_state) => {
+                let is_streaming = matches!(run_state, AgentRunState::Streaming);
+                sub.prompt_in_flight = false;
+                if matches!(
+                    run_state,
+                    AgentRunState::Idle | AgentRunState::Closed | AgentRunState::Failed(_)
+                ) {
+                    sub.abort_in_flight = false;
+                    if !is_streaming {
+                        sub.latest_activity = None;
+                        activity_changed = true;
+                    }
+                }
+                sub.run_state = run_state;
+                effect.streaming_changed = Some(sub.is_active());
+                effect.notify_workspace = true;
+            }
+            AgentEvent::TranscriptReplaced(items) => {
+                sub.transcript = items;
+                effect.reset_focused = true;
+                effect.notify_workspace = true;
+            }
+            AgentEvent::MessageStarted { item } => {
+                if !is_focused && matches!(item, TranscriptItem::Assistant { .. }) {
+                    sub.has_unread_output = true;
+                }
+                let idx = upsert_transcript_item(&mut sub.transcript, item);
+                effect.sync_focused_item = Some(idx);
+                effect.notify_workspace = true;
+            }
+            AgentEvent::MessageUpdated { id, blocks, usage } => {
+                if !is_focused {
+                    sub.has_unread_output = true;
+                }
+                if let Some(AssistantBlock::Thinking { .. }) = blocks.last()
+                    && sub.latest_activity.is_none()
+                {
+                    sub.latest_activity = Some(t!("agent.thinking_streaming").into_owned());
+                    activity_changed = true;
+                }
+                let idx = apply_message_updated_to_transcript(
+                    &mut sub.transcript,
+                    &snapshot,
+                    id,
+                    blocks,
+                    usage,
+                );
+                effect.sync_focused_item = Some(idx);
+                effect.notify_workspace = true;
+            }
+            AgentEvent::MessageEnded { item } => {
+                if !is_focused && matches!(item, TranscriptItem::Assistant { .. }) {
+                    sub.has_unread_output = true;
+                }
+                let idx = upsert_transcript_item(&mut sub.transcript, item);
+                effect.sync_focused_item = Some(idx);
+                effect.notify_workspace = true;
+            }
+            AgentEvent::ToolExecutionStarted {
+                tool_call_id,
+                tool_name,
+                args,
+                repo_paths,
+            } => {
+                sub.tool_repo_paths
+                    .insert(tool_call_id.clone(), repo_paths.clone());
+                let next_act = Some(tool_name);
+                if sub.latest_activity != next_act {
+                    sub.latest_activity = next_act;
+                    activity_changed = true;
+                }
+                if let Some(idx) =
+                    update_tool_call_in_transcript(&mut sub.transcript, &tool_call_id, |call| {
+                        if let AssistantBlock::ToolCall {
+                            arguments,
+                            status,
+                            repo_paths: existing_paths,
+                            ..
+                        } = call
+                        {
+                            *arguments = args.clone();
+                            *status = ToolCallStatus::Running;
+                            if !repo_paths.is_empty() {
+                                *existing_paths = repo_paths.clone();
+                            }
+                        }
+                    })
+                {
+                    effect.sync_focused_tool = Some((idx, tool_call_id));
+                }
+            }
+            AgentEvent::ToolExecutionUpdated {
+                tool_call_id,
+                tool_name,
+                partial_output,
+            } => {
+                let next_act = Some(tool_name);
+                if sub.latest_activity != next_act {
+                    sub.latest_activity = next_act;
+                    activity_changed = true;
+                }
+                if let Some(idx) =
+                    update_tool_call_in_transcript(&mut sub.transcript, &tool_call_id, |call| {
+                        if let AssistantBlock::ToolCall {
+                            status,
+                            partial_output: existing_partial,
+                            ..
+                        } = call
+                        {
+                            *status = ToolCallStatus::Running;
+                            *existing_partial = partial_output.clone();
+                        }
+                    })
+                {
+                    effect.sync_focused_tool = Some((idx, tool_call_id));
+                }
+            }
+            AgentEvent::ToolExecutionEnded {
+                tool_call_id,
+                tool_name,
+                output,
+                is_error,
+                duration_ms,
+            } => {
+                if let Some(idx) =
+                    update_tool_call_in_transcript(&mut sub.transcript, &tool_call_id, |call| {
+                        if let AssistantBlock::ToolCall {
+                            status,
+                            output: existing_output,
+                            is_error: existing_err,
+                            duration_ms: existing_dur,
+                            ..
+                        } = call
+                        {
+                            *status = if is_error {
+                                ToolCallStatus::Error
+                            } else {
+                                ToolCallStatus::Completed
+                            };
+                            *existing_output = output.clone();
+                            *existing_err = is_error;
+                            *existing_dur = duration_ms;
+                        }
+                    })
+                {
+                    effect.sync_focused_tool = Some((idx, tool_call_id.clone()));
+                }
+                if !is_error && is_file_modifying_tool(&tool_name) {
+                    let mut paths = sub
+                        .tool_repo_paths
+                        .get(&tool_call_id)
+                        .cloned()
+                        .unwrap_or_default();
+                    if paths.is_empty() {
+                        paths = tool_call_repo_paths_in_transcript(&sub.transcript, &tool_call_id);
+                    }
+                    if !paths.is_empty() {
+                        effect.sync_paths = paths
+                            .into_iter()
+                            .map(|p| PathBuf::from(p.trim_start_matches("./")))
+                            .collect();
+                    }
+                    effect.needs_rescan = should_rescan_after_tool(&tool_name);
+                }
+            }
+            AgentEvent::PlanUpdated(entries) => {
+                sub.plan_entries = entries;
+                effect.notify_workspace = true;
+            }
+            AgentEvent::UsageUpdated(usage) => {
+                sub.usage = Some(merge_agent_usage(sub.usage.as_ref(), usage));
+                effect.notify_workspace = true;
+            }
+            AgentEvent::SessionInfoChanged { name, .. } => {
+                if let Some(name) = name {
+                    sub.info.title = Some(name);
+                    activity_changed = true;
+                    effect.notify_workspace = true;
+                }
+            }
+            AgentEvent::PromptRejected { message, error } => {
+                sub.prompt_in_flight = false;
+                sub.last_error = Some(error.clone());
+                effect.prompt_rejected = Some((message, error));
+                effect.notify_workspace = true;
+            }
+            AgentEvent::AgentSettled { aborted } => {
+                sub.prompt_in_flight = false;
+                sub.abort_in_flight = false;
+                sub.run_state = AgentRunState::Idle;
+                sub.latest_activity = None;
+                activity_changed = true;
+                effect.settled_focused = Some(aborted);
+                effect.streaming_changed = Some(sub.is_active());
+                effect.notify_workspace = true;
+            }
+            AgentEvent::Error(err) => {
+                sub.last_error = Some(err);
+                effect.notify_workspace = true;
+            }
+            _ => {}
+        }
+    }
+
+    if activity_changed {
+        effect.sync_parent_item =
+            sync_parent_inline_card(subagents, root_transcript, root_session_id, session_id);
+    }
+    effect
 }
 
 fn first_user_prompt_title(transcript: &[TranscriptItem]) -> Option<String> {

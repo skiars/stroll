@@ -769,7 +769,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.agent_panel.read_only_session.is_some() {
+        if self.agent_panel.is_composer_read_only() {
             self.agent_panel.completion = None;
             cx.notify();
             return;
@@ -911,7 +911,14 @@ impl Workspace {
         cx: &Context<Self>,
         colors: Palette,
     ) -> AnyElement {
-        let streaming = self.agent_panel.is_streaming_or_active();
+        let focused_sub = self.agent_panel.focused_subagent();
+        let in_subagent = focused_sub.is_some();
+        let streaming = focused_sub
+            .map(|sub| sub.is_active())
+            .unwrap_or_else(|| self.agent_panel.is_streaming_or_active());
+        let can_abort = focused_sub
+            .map(|sub| sub.info.capabilities.can_cancel)
+            .unwrap_or(true);
         let has_selection = self.active_editor_has_selection(cx);
         let completion_candidates = self
             .agent_panel
@@ -956,24 +963,30 @@ impl Workspace {
             .map(|m| m.name.clone())
             .unwrap_or_else(|| t!("agent.mode").into_owned());
 
-        let can_select_mode = !self.agent_panel.modes.is_empty();
-        let can_select_model = self.agent_panel.capabilities.supports_model_selection
+        let can_select_mode = !in_subagent && !self.agent_panel.modes.is_empty();
+        let can_select_model = !in_subagent
+            && self.agent_panel.capabilities.supports_model_selection
             && !self.agent_panel.models.is_empty();
-        let can_select_thinking = self.agent_panel.capabilities.supports_thinking_level
+        let can_select_thinking = !in_subagent
+            && self.agent_panel.capabilities.supports_thinking_level
             && (!self.agent_panel.thinking_levels.is_empty()
                 || !self.agent_panel.thinking_level_choices.is_empty());
-        let visible_config_options: Vec<_> = self
-            .agent_panel
-            .config_options
-            .iter()
-            .filter(|opt| !opt.options.is_empty())
-            .cloned()
-            .collect();
+        let visible_config_options: Vec<_> = if in_subagent {
+            Vec::new()
+        } else {
+            self.agent_panel
+                .config_options
+                .iter()
+                .filter(|opt| !opt.options.is_empty())
+                .cloned()
+                .collect()
+        };
         let has_acp_pickers = can_select_mode || !visible_config_options.is_empty();
         let workspace = cx.weak_entity();
-        let has_queue = !self.agent_panel.steering_queue.is_empty()
-            || !self.agent_panel.follow_up_queue.is_empty()
-            || !self.agent_panel.local_queued_prompts.is_empty();
+        let has_queue = !in_subagent
+            && (!self.agent_panel.steering_queue.is_empty()
+                || !self.agent_panel.follow_up_queue.is_empty()
+                || !self.agent_panel.local_queued_prompts.is_empty());
 
         let body_size = cx.theme().font_size;
         let meta_size = (body_size - px(1.)).max(px(11.));
@@ -1119,31 +1132,49 @@ impl Workspace {
             .value()
             .trim()
             .is_empty();
-        let is_read_only = self.agent_panel.read_only_session.is_some();
-        let is_session_unavailable = matches!(
-            self.agent_panel.run_state,
-            AgentRunState::Failed(_) | AgentRunState::Closed
-        );
-        let can_send = has_prompt_text || !self.agent_panel.attachments.is_empty();
-        let can_compact = !is_read_only
+        let is_read_only = self.agent_panel.is_composer_read_only();
+        let is_session_unavailable = !in_subagent
+            && matches!(
+                self.agent_panel.run_state,
+                AgentRunState::Failed(_) | AgentRunState::Closed
+            );
+        let can_send =
+            !is_read_only && (has_prompt_text || !self.agent_panel.attachments.is_empty());
+        let can_compact = !in_subagent
+            && !is_read_only
             && !is_session_unavailable
             && !streaming
             && self.agent_panel.capabilities.supports_compaction
             && !self.agent_panel.transcript.is_empty();
-        let is_editing = self.agent_panel.pending_edit.is_some();
-        let applying_edit = self
-            .agent_panel
-            .pending_edit
-            .as_ref()
-            .is_some_and(|e| e.submitting.is_some());
-        let abort_in_flight = self.agent_panel.abort_in_flight;
+        let is_editing = !in_subagent && self.agent_panel.pending_edit.is_some();
+        let applying_edit = !in_subagent
+            && self
+                .agent_panel
+                .pending_edit
+                .as_ref()
+                .is_some_and(|e| e.submitting.is_some());
+        let abort_in_flight = focused_sub
+            .map(|sub| sub.abort_in_flight)
+            .unwrap_or(self.agent_panel.abort_in_flight);
         let is_focused = self
             .agent_panel
             .composer_input
             .read(cx)
             .focus_handle(cx)
             .is_focused(window);
-        let usage_info = self.agent_panel.usage.as_ref().and_then(|u| {
+        let active_usage = focused_sub
+            .map(|sub| sub.usage.as_ref())
+            .unwrap_or(self.agent_panel.usage.as_ref());
+        let model_context_window = focused_sub
+            .and_then(|sub| sub.info.model.as_ref().and_then(|m| m.context_window))
+            .or_else(|| {
+                self.agent_panel
+                    .snapshot
+                    .model
+                    .as_ref()
+                    .and_then(|m| m.context_window)
+            });
+        let usage_info = active_usage.and_then(|u| {
             let total = if u.total_tokens > 0 {
                 u.total_tokens
             } else {
@@ -1153,16 +1184,7 @@ impl Workspace {
             if total == 0 && used_tokens == 0 {
                 return None;
             }
-            let window_tokens = u
-                .context_window
-                .or_else(|| {
-                    self.agent_panel
-                        .snapshot
-                        .model
-                        .as_ref()
-                        .and_then(|m| m.context_window)
-                })
-                .filter(|w| *w > 0);
+            let window_tokens = u.context_window.or(model_context_window).filter(|w| *w > 0);
             let percent = u
                 .context_percent
                 .or_else(|| window_tokens.map(|w| (used_tokens as f64 / w as f64) * 100.0));
@@ -1245,7 +1267,7 @@ impl Workspace {
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
                     if !window.default_prevented() {
-                        if this.agent_panel.read_only_session.is_none()
+                        if !this.agent_panel.is_composer_read_only()
                             && !this
                                 .agent_panel
                                 .composer_input
@@ -1283,7 +1305,7 @@ impl Workspace {
                     }
                     match key {
                         "tab" | "enter" if !mods.modified() => {
-                            if this.agent_panel.read_only_session.is_some() {
+                            if this.agent_panel.is_composer_read_only() {
                                 return;
                             }
                             window.prevent_default();
@@ -1319,12 +1341,17 @@ impl Workspace {
                 }
 
                 if key == "enter" && mods.alt && !mods.shift && !mods.control && !mods.platform {
-                    if this.agent_panel.read_only_session.is_some() {
+                    if this.agent_panel.is_composer_read_only() {
                         return;
                     }
                     window.prevent_default();
                     cx.stop_propagation();
-                    let delivery = if this.agent_panel.is_streaming_or_active() {
+                    let delivery = if this
+                        .agent_panel
+                        .focused_subagent()
+                        .map(|sub| sub.is_active())
+                        .unwrap_or_else(|| this.agent_panel.is_streaming_or_active())
+                    {
                         DeliveryMode::FollowUp
                     } else {
                         DeliveryMode::Normal
@@ -1360,7 +1387,7 @@ impl Workspace {
             .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
                 if !this.agent_panel.file_picker_open
                     && this.agent_panel.completion.is_some()
-                    && this.agent_panel.read_only_session.is_none()
+                    && !this.agent_panel.is_composer_read_only()
                 {
                     window.prevent_default();
                     cx.stop_propagation();
@@ -1372,7 +1399,7 @@ impl Workspace {
                     && !action.secondary
                     && !action.shift
                     && this.agent_panel.completion.is_some()
-                    && this.agent_panel.read_only_session.is_none()
+                    && !this.agent_panel.is_composer_read_only()
                 {
                     window.prevent_default();
                     cx.stop_propagation();
@@ -1868,7 +1895,7 @@ impl Workspace {
                                             .focus_handle(cx),
                                     )
                                     .on_open_change(cx.listener(|this, &open, window, cx| {
-                                        if open && this.agent_panel.read_only_session.is_some() {
+                                        if open && this.agent_panel.is_composer_read_only() {
                                             return;
                                         }
                                         this.set_agent_file_picker_open(open, window, cx);
@@ -2296,9 +2323,10 @@ impl Workspace {
                             })
                             .when(streaming, |row| {
                                 let supports_steering =
-                                    self.agent_panel.capabilities.supports_steering;
+                                    !in_subagent && self.agent_panel.capabilities.supports_steering;
                                 row.when(
-                                    can_send
+                                    !in_subagent
+                                        && can_send
                                         && supports_steering
                                         && self.agent_panel.capabilities.supports_follow_up,
                                     |r| {
@@ -2319,7 +2347,7 @@ impl Workspace {
                                         )
                                     },
                                 )
-                                .when(can_send && supports_steering, |r| {
+                                .when(!in_subagent && can_send && supports_steering, |r| {
                                     r.child(
                                         action_button("agent-steer-button")
                                             .debug_selector(|| "agent-steer-button".into())
@@ -2336,7 +2364,7 @@ impl Workspace {
                                             })),
                                     )
                                 })
-                                .when(can_send && !supports_steering, |r| {
+                                .when(!in_subagent && can_send && !supports_steering, |r| {
                                     r.child(
                                         action_button("agent-queue-button")
                                             .debug_selector(|| "agent-queue-button".into())
@@ -2353,29 +2381,31 @@ impl Workspace {
                                             })),
                                     )
                                 })
-                                .child(
-                                    action_button("agent-stop-button")
-                                        .debug_selector(|| "agent-stop-button".into())
-                                        .danger()
-                                        .xsmall()
-                                        .size(px(22.))
-                                        .rounded(px(6.))
-                                        .disabled(abort_in_flight)
-                                        .when(abort_in_flight, |btn| {
-                                            btn.icon(
-                                                Spinner::new()
-                                                    .with_size(gpui_component::Size::XSmall),
-                                            )
-                                            .tooltip(t!("agent.stopping"))
-                                        })
-                                        .when(!abort_in_flight, |btn| {
-                                            btn.icon(Icon::new(IconName::Square).size(px(10.)))
-                                                .tooltip(t!("agent.abort"))
-                                        })
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.abort_agent_run(window, cx);
-                                        })),
-                                )
+                                .when(can_abort, |row| {
+                                    row.child(
+                                        action_button("agent-stop-button")
+                                            .debug_selector(|| "agent-stop-button".into())
+                                            .danger()
+                                            .xsmall()
+                                            .size(px(22.))
+                                            .rounded(px(6.))
+                                            .disabled(abort_in_flight)
+                                            .when(abort_in_flight, |btn| {
+                                                btn.icon(
+                                                    Spinner::new()
+                                                        .with_size(gpui_component::Size::XSmall),
+                                                )
+                                                .tooltip(t!("agent.stopping"))
+                                            })
+                                            .when(!abort_in_flight, |btn| {
+                                                btn.icon(Icon::new(IconName::Square).size(px(10.)))
+                                                    .tooltip(t!("agent.abort"))
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.abort_agent_run(window, cx);
+                                            })),
+                                    )
+                                })
                             })
                             .when(!streaming, |row| {
                                 row.child(

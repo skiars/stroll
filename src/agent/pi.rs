@@ -526,6 +526,8 @@ impl PiSession {
             | AgentCommand::DeleteSession { .. }
             | AgentCommand::CloseSession { .. }
             | AgentCommand::ReadSession { .. }
+            | AgentCommand::CancelSubagent { .. }
+            | AgentCommand::PromptSubagent { .. }
             | AgentCommand::SetMode { .. }
             | AgentCommand::SetConfigOption { .. }
             | AgentCommand::ForkSession

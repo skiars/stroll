@@ -17,7 +17,7 @@ use rust_i18n::t;
 use crate::{
     agent::protocol::{
         AgentRunState, InteractionRequest, InteractionResponse, PermissionOptionKind,
-        WidgetPlacement,
+        SubagentState, WidgetPlacement,
     },
     session::{RightInspectorLayout, RightInspectorTab},
     workspace::{
@@ -95,8 +95,12 @@ impl Workspace {
                 )
             });
         let composer = self.render_agent_composer(window, cx, colors);
+        let subagent_breadcrumb = self.render_agent_subagent_breadcrumb(cx, colors);
         let error_banner = self.render_agent_error_banner(cx, colors);
-        let readonly_banner = self.render_agent_read_only_banner(cx, colors);
+        let readonly_banner = self
+            .render_agent_subagent_readonly_banner(cx, colors)
+            .or_else(|| self.render_agent_read_only_banner(cx, colors));
+        let subagents_strip = self.render_agent_subagents_strip(cx, colors);
         let plan_strip = self.render_agent_plan_strip(cx, colors);
         let interaction = self.render_agent_interaction_bar(window, cx, colors);
         let status_strip = self.render_agent_extension_statuses(cx, colors);
@@ -164,12 +168,14 @@ impl Workspace {
                     }))
             })
             .child(header)
+            .when_some(subagent_breadcrumb, |panel, bar| panel.child(bar))
             .child(body)
             .when_some(status_strip, |panel, strip| panel.child(strip))
             .when_some(above_widgets, |panel, w| panel.child(w))
             .when_some(error_banner, |panel, banner| panel.child(banner))
             .when_some(readonly_banner, |panel, banner| panel.child(banner))
             .when_some(run_status_banner, |panel, banner| panel.child(banner))
+            .when_some(subagents_strip, |panel, strip| panel.child(strip))
             .when_some(plan_strip, |panel, strip| panel.child(strip))
             .when_some(interaction, |panel, bar| panel.child(bar))
             .child(composer)
@@ -639,6 +645,49 @@ impl Workspace {
     }
 
     fn render_agent_body(&self, cx: &Context<Self>, colors: Palette) -> AnyElement {
+        if let Some(sub) = self.agent_panel.focused_subagent() {
+            if sub.transcript.is_empty() {
+                let active = sub.is_active();
+                let meta_size = (cx.theme().font_size - px(1.)).max(px(11.));
+                return v_flex()
+                    .id("agent-subagent-empty")
+                    .debug_selector(|| "agent-subagent-empty".into())
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .p_4()
+                    .child(if active {
+                        Spinner::new()
+                            .with_size(gpui_component::Size::Small)
+                            .color(colors.accent)
+                            .into_any_element()
+                    } else {
+                        icon(IconName::Bot, colors.muted, 18.).into_any_element()
+                    })
+                    .child(
+                        div()
+                            .text_size(meta_size)
+                            .text_color(colors.muted)
+                            .child(if active {
+                                t!("agent.subagent_empty_running")
+                            } else {
+                                t!("agent.subagent_empty_idle")
+                            }),
+                    )
+                    .into_any_element();
+            }
+
+            return self
+                .agent_panel
+                .transcript_view
+                .clone()
+                .cached(div().flex_1().min_h_0().min_w_0().w_full().style().clone())
+                .into_any_element();
+        }
+
         if let Some(diagnostic) = self.render_agent_diagnostic_card(cx, colors) {
             return v_flex()
                 .id("agent-transcript-area")
@@ -1387,14 +1436,457 @@ impl Workspace {
         )
     }
 
+    fn render_agent_subagent_breadcrumb(
+        &self,
+        cx: &Context<Self>,
+        colors: Palette,
+    ) -> Option<AnyElement> {
+        let sub = self.agent_panel.focused_subagent()?;
+        let chain = self.subagent_breadcrumb_chain();
+        let parent_target = chain
+            .len()
+            .checked_sub(2)
+            .and_then(|idx| chain.get(idx))
+            .and_then(|(id, _)| id.clone());
+        let active = sub.is_active();
+        let can_cancel = sub.info.capabilities.can_cancel;
+        let abort_in_flight = sub.abort_in_flight;
+        let sub_id = sub.info.session_id.clone();
+
+        let meta_size = (cx.theme().font_size - px(1.)).max(px(11.));
+        let micro_size = (cx.theme().font_size - px(1.5)).max(px(10.5));
+        let (status_label, status_color) = match &sub.info.state {
+            SubagentState::Running => (t!("agent.subagent_status_running"), colors.accent),
+            SubagentState::RequiresAction => {
+                (t!("agent.subagent_status_requires_action"), colors.warning)
+            }
+            SubagentState::Idle {
+                stop_reason: Some(reason),
+                ..
+            } if reason == "cancelled" => (t!("agent.subagent_status_cancelled"), colors.muted),
+            SubagentState::Idle {
+                error_message: Some(_),
+                ..
+            } => (t!("agent.subagent_status_idle"), colors.danger),
+            SubagentState::Idle { .. } | SubagentState::Unknown => {
+                (t!("agent.subagent_status_idle"), colors.muted)
+            }
+        };
+
+        let last_idx = chain.len().saturating_sub(1);
+
+        Some(
+            h_flex()
+                .id("agent-subagent-breadcrumb")
+                .debug_selector(|| "agent-subagent-breadcrumb".into())
+                .w_full()
+                .min_w_0()
+                .px_2p5()
+                .py_1()
+                .gap_1p5()
+                .items_center()
+                .flex_shrink_0()
+                .bg(colors.soft.opacity(0.45))
+                .border_b_1()
+                .border_color(colors.border.opacity(0.75))
+                .child(
+                    compact_icon_button(
+                        "agent-subagent-back",
+                        IconName::ArrowLeft,
+                        t!("agent.subagent_back"),
+                    )
+                    .debug_selector(|| "agent-subagent-back".into())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.exit_subagent_view(parent_target.clone(), window, cx);
+                    })),
+                )
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .items_center()
+                        .overflow_hidden()
+                        .children(chain.into_iter().enumerate().map(
+                            |(idx, (target_id, label))| {
+                                let is_current = idx == last_idx;
+                                let sep = (idx > 0)
+                                    .then(|| icon(IconName::ChevronRight, colors.muted, 11.));
+                                h_flex()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .items_center()
+                                    .when_some(sep, |row, s| row.child(s))
+                                    .child(if is_current {
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(meta_size)
+                                            .font_semibold()
+                                            .text_color(colors.ink)
+                                            .child(label)
+                                            .into_any_element()
+                                    } else {
+                                        let click_target = target_id.clone();
+                                        let selector = format!(
+                                            "agent-breadcrumb-item:{}",
+                                            target_id.as_deref().unwrap_or("root")
+                                        );
+                                        div()
+                                            .id(SharedString::from(selector.clone()))
+                                            .debug_selector(move || selector.clone())
+                                            .min_w_0()
+                                            .max_w(px(140.))
+                                            .truncate()
+                                            .px_1()
+                                            .rounded(px(4.))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(colors.hover))
+                                            .text_size(meta_size)
+                                            .text_color(colors.muted)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.exit_subagent_view(
+                                                    click_target.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(label)
+                                            .into_any_element()
+                                    })
+                            },
+                        )),
+                )
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .gap_1()
+                        .items_center()
+                        .when(
+                            active && matches!(sub.info.state, SubagentState::Running),
+                            |row| row.child(Spinner::new().with_size(gpui_component::Size::XSmall)),
+                        )
+                        .child(
+                            div()
+                                .text_size(micro_size)
+                                .text_color(status_color)
+                                .child(status_label),
+                        ),
+                )
+                .when(can_cancel && active, |row| {
+                    let cancel_sid = sub_id.clone();
+                    row.child(
+                        action_button("agent-subagent-header-cancel")
+                            .debug_selector(|| "agent-subagent-header-cancel".into())
+                            .danger()
+                            .xsmall()
+                            .h(px(20.))
+                            .disabled(abort_in_flight)
+                            .label(t!("agent.subagent_cancel"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.cancel_subagent(cancel_sid.clone(), cx);
+                            })),
+                    )
+                })
+                .into_any_element(),
+        )
+    }
+
+    fn render_agent_subagent_readonly_banner(
+        &self,
+        cx: &Context<Self>,
+        colors: Palette,
+    ) -> Option<AnyElement> {
+        let sub = self.agent_panel.focused_subagent()?;
+        if sub.info.capabilities.can_prompt {
+            return None;
+        }
+        let meta_size = (cx.theme().font_size - px(1.)).max(px(11.));
+        let active = sub.is_active();
+        let can_cancel = sub.info.capabilities.can_cancel;
+        let abort_in_flight = sub.abort_in_flight;
+        let cancel_sid = sub.info.session_id.clone();
+
+        Some(
+            h_flex()
+                .id("agent-subagent-readonly-banner")
+                .debug_selector(|| "agent-subagent-readonly-banner".into())
+                .mx_2()
+                .mb_1p5()
+                .px_2p5()
+                .py_1p5()
+                .gap_2()
+                .items_center()
+                .flex_shrink_0()
+                .rounded(px(8.))
+                .bg(colors.soft.opacity(0.6))
+                .border_1()
+                .border_color(colors.border)
+                .child(icon(IconName::Bot, colors.muted, 13.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(meta_size)
+                        .text_color(colors.muted)
+                        .child(t!("agent.subagent_readonly_banner")),
+                )
+                .when(can_cancel && active, |row| {
+                    row.child(
+                        action_button("agent-subagent-banner-cancel")
+                            .debug_selector(|| "agent-subagent-banner-cancel".into())
+                            .danger()
+                            .xsmall()
+                            .h(px(22.))
+                            .disabled(abort_in_flight)
+                            .label(t!("agent.subagent_cancel"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.cancel_subagent(cancel_sid.clone(), cx);
+                            })),
+                    )
+                })
+                .child(
+                    action_button("agent-subagent-return-main")
+                        .debug_selector(|| "agent-subagent-return-main".into())
+                        .secondary()
+                        .xsmall()
+                        .h(px(22.))
+                        .label(t!("agent.subagent_return_main"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.exit_subagent_view(None, window, cx);
+                        })),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_agent_subagents_strip(
+        &self,
+        cx: &Context<Self>,
+        colors: Palette,
+    ) -> Option<AnyElement> {
+        let focused_sid = self.agent_panel.focused_subagent_id.as_deref();
+        let root_sid = self.agent_panel.snapshot.session_id.as_deref();
+
+        let children: Vec<_> = self
+            .agent_panel
+            .subagent_order
+            .iter()
+            .filter_map(|sid| self.agent_panel.subagents.get(sid))
+            .filter(|sub| match focused_sid {
+                Some(parent_id) => sub.info.parent_session_id == parent_id,
+                None => {
+                    sub.info.parent_session_id.is_empty()
+                        || root_sid.is_some_and(|r| sub.info.parent_session_id == r)
+                        || !self
+                            .agent_panel
+                            .subagents
+                            .contains_key(&sub.info.parent_session_id)
+                }
+            })
+            .collect();
+
+        if children.is_empty() {
+            return None;
+        }
+
+        let total = children.len();
+        let running = children.iter().filter(|s| s.is_active()).count();
+        let collapsed = self.agent_panel.subagents_strip_collapsed;
+        let meta_size = (cx.theme().font_size - px(1.)).max(px(11.));
+        let micro_size = (cx.theme().font_size - px(1.5)).max(px(10.5));
+        let header_label = if running > 0 {
+            t!(
+                "agent.subagents_strip_running",
+                running = running,
+                total = total
+            )
+        } else {
+            t!("agent.subagents_strip_count", total = total)
+        };
+
+        Some(
+            v_flex()
+                .id("agent-subagents-strip")
+                .debug_selector(|| "agent-subagents-strip".into())
+                .mx_2()
+                .mb_1p5()
+                .rounded(px(8.))
+                .bg(colors.soft.opacity(0.5))
+                .border_1()
+                .border_color(colors.border.opacity(0.4))
+                .flex_shrink_0()
+                .child(
+                    h_flex()
+                        .id("agent-subagents-toggle")
+                        .debug_selector(|| "agent-subagents-toggle".into())
+                        .px_2p5()
+                        .py_1()
+                        .gap_1p5()
+                        .items_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(colors.hover))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.agent_panel.subagents_strip_collapsed =
+                                !this.agent_panel.subagents_strip_collapsed;
+                            cx.notify();
+                        }))
+                        .child(icon(
+                            if collapsed {
+                                IconName::ChevronRight
+                            } else {
+                                IconName::ChevronDown
+                            },
+                            colors.muted,
+                            11.,
+                        ))
+                        .child(icon(IconName::Bot, colors.accent, 12.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(meta_size)
+                                .font_medium()
+                                .text_color(colors.ink)
+                                .child(header_label),
+                        ),
+                )
+                .when(!collapsed, |strip| {
+                    strip.child(
+                        v_flex()
+                            .id("agent-subagents-entries")
+                            .debug_selector(|| "agent-subagents-entries".into())
+                            .max_h(px(140.))
+                            .overflow_y_scroll()
+                            .px_2p5()
+                            .pb_1p5()
+                            .gap_1()
+                            .children(children.into_iter().map(|sub| {
+                                let sid = sub.info.session_id.clone();
+                                let row_selector = format!("agent-subagent-strip-row:{sid}");
+                                let cancel_selector = format!("agent-subagent-strip-cancel:{sid}");
+                                let click_sid = sid.clone();
+                                let cancel_sid = sid.clone();
+                                let active = sub.is_active();
+                                let can_cancel = sub.info.capabilities.can_cancel;
+                                let abort_in_flight = sub.abort_in_flight;
+                                let status_icon = match &sub.info.state {
+                                    SubagentState::Running => Spinner::new()
+                                        .with_size(gpui_component::Size::XSmall)
+                                        .into_any_element(),
+                                    SubagentState::RequiresAction => {
+                                        icon(IconName::CircleAlert, colors.warning, 12.)
+                                            .into_any_element()
+                                    }
+                                    SubagentState::Idle {
+                                        error_message: Some(_),
+                                        ..
+                                    } => icon(IconName::TriangleAlert, colors.danger, 12.)
+                                        .into_any_element(),
+                                    SubagentState::Idle {
+                                        stop_reason: Some(reason),
+                                        ..
+                                    } if reason == "cancelled" => {
+                                        icon(IconName::X, colors.muted, 12.).into_any_element()
+                                    }
+                                    SubagentState::Idle { .. } => {
+                                        icon(IconName::Check, colors.accent, 12.).into_any_element()
+                                    }
+                                    SubagentState::Unknown => {
+                                        icon(IconName::Bot, colors.muted, 12.).into_any_element()
+                                    }
+                                };
+                                let subtitle = match &sub.info.state {
+                                    SubagentState::Idle {
+                                        error_message: Some(err),
+                                        ..
+                                    } => Some(err.as_str()),
+                                    _ => sub.latest_activity.as_deref(),
+                                };
+
+                                h_flex()
+                                    .id(SharedString::from(row_selector.clone()))
+                                    .debug_selector(move || row_selector.clone())
+                                    .w_full()
+                                    .min_w_0()
+                                    .px_2()
+                                    .py_1()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .rounded(px(6.))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(colors.hover))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.focus_subagent(click_sid.clone(), window, cx);
+                                    }))
+                                    .child(status_icon)
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .max_w(px(170.))
+                                            .truncate()
+                                            .text_size(micro_size)
+                                            .font_medium()
+                                            .text_color(colors.ink)
+                                            .child(sub.display_title()),
+                                    )
+                                    .when_some(
+                                        subtitle.filter(|s| !s.trim().is_empty()),
+                                        |row, line| {
+                                            row.child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_size(micro_size)
+                                                    .text_color(colors.muted)
+                                                    .child(line.to_owned()),
+                                            )
+                                        },
+                                    )
+                                    .when(can_cancel && active, |row| {
+                                        row.child(
+                                            compact_icon_button(
+                                                SharedString::from(cancel_selector.clone()),
+                                                IconName::Square,
+                                                t!("agent.subagent_cancel"),
+                                            )
+                                            .debug_selector(move || cancel_selector.clone())
+                                            .size(px(18.))
+                                            .disabled(abort_in_flight)
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
+                                            .on_click(
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.cancel_subagent(cancel_sid.clone(), cx);
+                                                }),
+                                            ),
+                                        )
+                                    })
+                                    .child(icon(IconName::ChevronRight, colors.muted, 11.))
+                            })),
+                    )
+                })
+                .into_any_element(),
+        )
+    }
+
     fn render_agent_plan_strip(&self, cx: &Context<Self>, colors: Palette) -> Option<AnyElement> {
-        let entries = &self.agent_panel.plan_entries;
+        let focused_sid = self.agent_panel.focused_subagent_id.clone();
+        let (entries, collapsed) = match self.agent_panel.focused_subagent() {
+            Some(sub) => (&sub.plan_entries, sub.plan_collapsed),
+            None => (
+                &self.agent_panel.plan_entries,
+                self.agent_panel.plan_collapsed,
+            ),
+        };
         if entries.is_empty() {
             return None;
         }
         let completed = entries.iter().filter(|e| e.status == "completed").count();
         let total = entries.len();
-        let collapsed = self.agent_panel.plan_collapsed;
         let meta_size = (cx.theme().font_size - px(1.)).max(px(11.));
         let micro_size = (cx.theme().font_size - px(1.5)).max(px(10.5));
 
@@ -1419,8 +1911,14 @@ impl Workspace {
                         .items_center()
                         .cursor_pointer()
                         .hover(|s| s.bg(colors.hover))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.agent_panel.plan_collapsed = !this.agent_panel.plan_collapsed;
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(sid) = focused_sid.as_deref() {
+                                if let Some(sub) = this.agent_panel.subagents.get_mut(sid) {
+                                    sub.plan_collapsed = !sub.plan_collapsed;
+                                }
+                            } else {
+                                this.agent_panel.plan_collapsed = !this.agent_panel.plan_collapsed;
+                            }
                             cx.notify();
                         }))
                         .child(icon(
@@ -1841,6 +2339,8 @@ impl Workspace {
             }
             InteractionRequest::Permission {
                 id,
+                source_session_id,
+                source_session_title,
                 title,
                 detail,
                 locations,
@@ -1924,6 +2424,70 @@ impl Workspace {
                             .items_center()
                             .justify_between()
                             .gap_1p5()
+                            .when_some(source_session_id.as_ref(), |hdr, sub_id| {
+                                let sub_label = source_session_title
+                                    .as_deref()
+                                    .filter(|s| !s.trim().is_empty())
+                                    .map(ToOwned::to_owned)
+                                    .or_else(|| {
+                                        self.agent_panel
+                                            .subagents
+                                            .get(sub_id)
+                                            .map(|sub| sub.display_title())
+                                    })
+                                    .unwrap_or_else(|| sub_id.clone());
+                                let already_focused =
+                                    self.agent_panel.focused_subagent_id.as_deref()
+                                        == Some(sub_id.as_str());
+                                let view_sid = sub_id.clone();
+                                let view_selector =
+                                    format!("agent-permission-view-subagent:{sub_id}");
+                                hdr.child(
+                                    h_flex()
+                                        .flex_shrink_0()
+                                        .gap_1()
+                                        .items_center()
+                                        .px_1p5()
+                                        .py(px(1.))
+                                        .rounded(px(4.))
+                                        .bg(colors.accent.opacity(0.14))
+                                        .child(
+                                            div()
+                                                .max_w(px(140.))
+                                                .truncate()
+                                                .text_size(
+                                                    (cx.theme().font_size - px(2.)).max(px(10.)),
+                                                )
+                                                .font_medium()
+                                                .text_color(colors.accent)
+                                                .child(t!(
+                                                    "agent.subagent_permission_badge",
+                                                    title = sub_label
+                                                )),
+                                        )
+                                        .when(!already_focused, |badge| {
+                                            badge.child(
+                                                action_button(SharedString::from(
+                                                    view_selector.clone(),
+                                                ))
+                                                .debug_selector(move || view_selector.clone())
+                                                .ghost()
+                                                .xsmall()
+                                                .h(px(18.))
+                                                .label(t!("agent.subagent_permission_view"))
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.focus_subagent(
+                                                            view_sid.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                )),
+                                            )
+                                        }),
+                                )
+                            })
                             .child(
                                 div()
                                     .flex_1()

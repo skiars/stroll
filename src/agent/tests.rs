@@ -468,6 +468,7 @@ mod desktop_tests {
                             compaction: json!({}),
                             notices: json!({}),
                         }),
+                        subagents: Some(json!({})),
                     },
                     client_info: None,
                 })
@@ -3094,6 +3095,7 @@ for raw in sys.stdin.buffer:
                 detail,
                 locations,
                 options,
+                ..
             }) => {
                 assert_eq!(title, "Run cargo test");
                 assert_eq!(detail.as_deref(), Some("cargo test --lib"));
@@ -6542,5 +6544,566 @@ for raw in sys.stdin.buffer:
             })
             .count();
         assert_eq!(get_state_count_after, 2);
+    }
+
+    #[test]
+    fn acp_subagent_lifecycle_patch_routing_permissions_cancel_and_capability_prompt() {
+        use crate::agent::protocol::{
+            AssistantBlock, DeliveryMode, InteractionRequest, InteractionResponse, SubagentState,
+            TranscriptItem,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let log_path = dir.path().join("subagent-acp-log.jsonl");
+        let script_path = write_python_script(
+            dir.path(),
+            "mock_acp_subagent.py",
+            r#"#!/usr/bin/env python3
+import json
+import os
+import sys
+
+log_path = os.environ["MOCK_SUB_LOG"]
+
+def log(obj):
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(obj) + "\n")
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+prompt_req_id = None
+
+for raw in sys.stdin.buffer:
+    line = raw.decode("utf-8").rstrip("\r\n")
+    if not line:
+        continue
+    msg = json.loads(line)
+    log(msg)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {},
+                "authMethods": [],
+            },
+        })
+    elif method == "session/new":
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": "root-1"}})
+    elif method == "session/prompt":
+        params = msg.get("params") or {}
+        sid = params.get("sessionId")
+        if sid == "root-1":
+            prompt_req_id = req_id
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "root-1",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "Delegating task"},
+                    },
+                },
+            })
+            # Initial subagent announcement
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "root-1",
+                    "update": {
+                        "sessionUpdate": "subagent_update",
+                        "sessionId": "sub-1",
+                        "title": "Explorer",
+                        "description": "Search repo",
+                        "capabilities": {"cancel": True},
+                        "state": {"state": "running"},
+                    },
+                },
+            })
+            # Partial patch preserving title/description + nested child + child tool/message/permission
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "root-1",
+                    "update": {
+                        "sessionUpdate": "subagent_update",
+                        "sessionId": "sub-1",
+                        "state": {"state": "requires_action"},
+                    },
+                },
+            })
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "sub-1",
+                    "update": {
+                        "sessionUpdate": "subagent_update",
+                        "sessionId": "sub-2",
+                        "title": "Deep Worker",
+                        "capabilities": {"cancel": True, "prompt": True},
+                        "state": {"state": "running"},
+                    },
+                },
+            })
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "sub-1",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "Inspecting module"},
+                    },
+                },
+            })
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "sub-1",
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "tc-sub-1",
+                        "title": "Delegate",
+                        "status": "completed",
+                        "content": [{"type": "session", "sessionId": "sub-2"}],
+                    },
+                },
+            })
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "sub-1",
+                    "update": {
+                        "sessionUpdate": "session_message",
+                        "messageId": "sm-1",
+                        "senderSessionId": "root-1",
+                        "recipientSessionId": "sub-1",
+                        "content": {"type": "text", "text": "Focus on auth"},
+                    },
+                },
+            })
+            emit({
+                "jsonrpc": "2.0",
+                "id": 9001,
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": "sub-1",
+                    "toolCall": {"title": "Run check"},
+                    "options": [{"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"}],
+                },
+            })
+        elif sid == "sub-2":
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "sub-2",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "Direct prompt ack"},
+                    },
+                },
+            })
+            emit({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {"stopReason": "end_turn"},
+            })
+    elif method is None and req_id == 9001:
+        # Permission response received; null-clear description on sub-1 and finish root prompt
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "root-1",
+                "update": {
+                    "sessionUpdate": "subagent_update",
+                    "sessionId": "sub-1",
+                    "description": None,
+                    "state": {"state": "idle", "stopReason": "end_turn"},
+                },
+            },
+        })
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "root-1",
+                "update": {
+                    "sessionUpdate": "subagent_update",
+                    "sessionId": "sub-2",
+                    "state": {"state": "idle", "stopReason": "end_turn"},
+                },
+            },
+        })
+        if prompt_req_id is not None:
+            emit({
+                "jsonrpc": "2.0",
+                "id": prompt_req_id,
+                "result": {"stopReason": "end_turn"},
+            })
+"#,
+        );
+
+        let mut env = BTreeMap::new();
+        env.insert(
+            "MOCK_SUB_LOG".into(),
+            log_path.to_string_lossy().into_owned(),
+        );
+        let driver = AgentEndpoint::Local
+            .start_driver(AgentLaunch {
+                repository: repo.clone(),
+                cwd: repo,
+                profile: AgentProfile {
+                    id: "acp-subagent".into(),
+                    label: "ACP Subagent".into(),
+                    protocol: AgentProtocol::Acp,
+                    command: script_path.to_string_lossy().into_owned(),
+                    args: Vec::new(),
+                    env,
+                },
+                session_path: None,
+            })
+            .unwrap();
+        let events = driver.events();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready { .. } => Some(()),
+            _ => None,
+        });
+
+        driver
+            .send(AgentCommand::Prompt {
+                text: "Investigate".into(),
+                images: Vec::new(),
+                delivery: DeliveryMode::Normal,
+            })
+            .unwrap();
+
+        let mut saw_requires_action_preserved_title = false;
+        let mut saw_nested_sub2 = false;
+        let mut saw_session_tool_content = false;
+        let mut saw_session_message = false;
+        let mut perm_req_id = None;
+
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::SubagentUpdated(info) => {
+                if info.session_id == "sub-1"
+                    && matches!(info.state, SubagentState::RequiresAction)
+                    && info.title.as_deref() == Some("Explorer")
+                    && info.description.as_deref() == Some("Search repo")
+                    && info.capabilities.can_cancel
+                    && !info.capabilities.can_prompt
+                {
+                    saw_requires_action_preserved_title = true;
+                }
+                if info.session_id == "sub-2" && info.parent_session_id == "sub-1" {
+                    saw_nested_sub2 = true;
+                }
+                None
+            }
+            AgentEvent::SubagentEvent { session_id, event } if session_id == "sub-1" => {
+                match event.as_ref() {
+                    AgentEvent::MessageUpdated { blocks, .. }
+                    | AgentEvent::MessageStarted {
+                        item: TranscriptItem::Assistant { blocks, .. },
+                    } => {
+                        for b in blocks {
+                            if let AssistantBlock::ToolCall {
+                                output: Some(out), ..
+                            } = b
+                                && out.contains("sub-2")
+                            {
+                                saw_session_tool_content = true;
+                            }
+                        }
+                    }
+                    AgentEvent::MessageStarted {
+                        item: TranscriptItem::SessionMessage { text, .. },
+                    } if text == "Focus on auth" => {
+                        saw_session_message = true;
+                    }
+                    _ => {}
+                }
+                None
+            }
+            AgentEvent::InteractionRequested(InteractionRequest::Permission {
+                id,
+                source_session_id,
+                source_session_title,
+                ..
+            }) => {
+                assert_eq!(source_session_id.as_deref(), Some("sub-1"));
+                assert_eq!(source_session_title.as_deref(), Some("Explorer"));
+                perm_req_id = Some(id.clone());
+                Some(())
+            }
+            _ => None,
+        });
+
+        assert!(saw_requires_action_preserved_title);
+        assert!(saw_nested_sub2);
+        assert!(saw_session_tool_content);
+        assert!(saw_session_message);
+
+        driver
+            .send(AgentCommand::RespondInteraction(
+                InteractionResponse::Value {
+                    id: perm_req_id.unwrap(),
+                    value: "allow_once".into(),
+                },
+            ))
+            .unwrap();
+
+        let mut saw_cleared_description = false;
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::SubagentUpdated(info)
+                if info.session_id == "sub-1"
+                    && matches!(info.state, SubagentState::Idle { .. })
+                    && info.description.is_none() =>
+            {
+                saw_cleared_description = true;
+                None
+            }
+            AgentEvent::AgentSettled { .. } => Some(()),
+            _ => None,
+        });
+        assert!(saw_cleared_description);
+
+        // Capability gating: sub-1 does NOT support prompt -> PromptRejected locally without RPC
+        driver
+            .send(AgentCommand::PromptSubagent {
+                session_id: "sub-1".into(),
+                text: "blocked".into(),
+                images: Vec::new(),
+            })
+            .unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::SubagentEvent { session_id, event }
+                if session_id == "sub-1"
+                    && matches!(event.as_ref(), AgentEvent::PromptRejected { .. }) =>
+            {
+                Some(())
+            }
+            _ => None,
+        });
+
+        // CancelSubagent sends session/cancel with child sessionId
+        driver
+            .send(AgentCommand::CancelSubagent {
+                session_id: "sub-1".into(),
+            })
+            .unwrap();
+
+        // Phase 2: sub-2 supports prompt -> dispatches session/prompt to sub-2
+        driver
+            .send(AgentCommand::PromptSubagent {
+                session_id: "sub-2".into(),
+                text: "direct msg".into(),
+                images: Vec::new(),
+            })
+            .unwrap();
+        let mut saw_sub2_text = false;
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::SubagentEvent { session_id, event } if session_id == "sub-2" => {
+                match event.as_ref() {
+                    AgentEvent::MessageEnded {
+                        item: TranscriptItem::Assistant { blocks, .. },
+                    } => {
+                        if blocks.iter().any(|b| matches!(b, AssistantBlock::Text { text } if text.contains("Direct prompt ack"))) {
+                            saw_sub2_text = true;
+                        }
+                    }
+                    AgentEvent::AgentSettled { .. } => return Some(()),
+                    _ => {}
+                }
+                None
+            }
+            _ => None,
+        });
+        assert!(saw_sub2_text);
+
+        // Verify logged RPCs
+        let logged: Vec<Value> = fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let init = logged
+            .iter()
+            .find(|v| v.get("method").and_then(Value::as_str) == Some("initialize"))
+            .unwrap();
+        assert_eq!(
+            init.pointer("/params/clientCapabilities/subagents"),
+            Some(&json!({}))
+        );
+        assert!(logged.iter().any(|v| {
+            v.get("method").and_then(Value::as_str) == Some("session/cancel")
+                && v.pointer("/params/sessionId").and_then(Value::as_str) == Some("sub-1")
+        }));
+        assert!(!logged.iter().any(|v| {
+            v.get("method").and_then(Value::as_str) == Some("session/prompt")
+                && v.pointer("/params/sessionId").and_then(Value::as_str) == Some("sub-1")
+        }));
+        assert!(logged.iter().any(|v| {
+            v.get("method").and_then(Value::as_str) == Some("session/prompt")
+                && v.pointer("/params/sessionId").and_then(Value::as_str) == Some("sub-2")
+        }));
+    }
+
+    #[test]
+    fn acp_session_load_replays_recursive_subagents() {
+        use crate::agent::protocol::{AssistantBlock, SubagentState, TranscriptItem};
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let script_path = write_python_script(
+            dir.path(),
+            "mock_acp_subagent_load.py",
+            r#"#!/usr/bin/env python3
+import json
+import sys
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin.buffer:
+    line = raw.decode("utf-8").rstrip("\r\n")
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {"loadSession": True},
+                "authMethods": [],
+            },
+        })
+    elif method == "session/load":
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "root-load",
+                "update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "Load root"}},
+            },
+        })
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "root-load",
+                "update": {
+                    "sessionUpdate": "subagent_update",
+                    "sessionId": "sub-load-1",
+                    "title": "Child One",
+                    "state": {"state": "idle", "stopReason": "end_turn"},
+                },
+            },
+        })
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sub-load-1",
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Child reply"}},
+            },
+        })
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sub-load-1",
+                "update": {
+                    "sessionUpdate": "subagent_update",
+                    "sessionId": "sub-load-2",
+                    "title": "Grandchild Two",
+                    "state": {"state": "idle", "stopReason": "end_turn"},
+                },
+            },
+        })
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sub-load-2",
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Grandchild reply"}},
+            },
+        })
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": "root-load"}})
+"#,
+        );
+
+        let driver = AgentEndpoint::Local
+            .start_driver(AgentLaunch {
+                repository: repo.clone(),
+                cwd: repo,
+                profile: AgentProfile {
+                    id: "acp-load-sub".into(),
+                    label: "ACP Load Sub".into(),
+                    protocol: AgentProtocol::Acp,
+                    command: script_path.to_string_lossy().into_owned(),
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                },
+                session_path: Some(PathBuf::from("root-load")),
+            })
+            .unwrap();
+        let events = driver.events();
+        let mut saw_ready = false;
+        let mut loaded = Vec::new();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready { .. } => {
+                saw_ready = true;
+                None
+            }
+            AgentEvent::SubagentHistoryLoaded { info, messages, .. } => {
+                loaded.push((info.clone(), messages.clone()));
+                (saw_ready && loaded.len() >= 2).then_some(())
+            }
+            _ => None,
+        });
+
+        let sub1 = loaded
+            .iter()
+            .find(|(i, _)| i.session_id == "sub-load-1")
+            .unwrap();
+        assert_eq!(sub1.0.parent_session_id, "root-load");
+        assert!(matches!(sub1.0.state, SubagentState::Idle { .. }));
+        assert!(sub1.1.iter().any(|item| matches!(
+            item,
+            TranscriptItem::Assistant { blocks, .. }
+            if blocks.iter().any(|b| matches!(b, AssistantBlock::Text { text } if text.contains("Child reply")))
+        )));
+
+        let sub2 = loaded
+            .iter()
+            .find(|(i, _)| i.session_id == "sub-load-2")
+            .unwrap();
+        assert_eq!(sub2.0.parent_session_id, "sub-load-1");
+        assert!(sub2.1.iter().any(|item| matches!(
+            item,
+            TranscriptItem::Assistant { blocks, .. }
+            if blocks.iter().any(|b| matches!(b, AssistantBlock::Text { text } if text.contains("Grandchild reply")))
+        )));
     }
 }

@@ -7677,6 +7677,8 @@ fn agent_panel_interaction_queue_and_no_editor_focus_theft() -> Result<()> {
                 kind: PermissionOptionKind::RejectOnce,
             },
         ],
+        source_session_id: None,
+        source_session_title: None,
     };
     driver.emit(AgentEvent::InteractionRequested(make_perm(
         "perm-1",
@@ -11287,6 +11289,8 @@ fn agent_panel_vim_focus_browse_interactions_popups_and_isolation() -> Result<()
                     kind: PermissionOptionKind::RejectOnce,
                 },
             ],
+            source_session_id: None,
+            source_session_title: None,
         },
     ));
     wait(visual, "permission interaction visible", |visual| {
@@ -14870,6 +14874,8 @@ fn agent_panel_interaction_requested_does_not_steal_focus_from_completion_or_men
                         label: "Allow".into(),
                         kind: PermissionOptionKind::AllowOnce,
                     }],
+                    source_session_id: None,
+                    source_session_title: None,
                 }),
                 window,
                 cx,
@@ -14927,6 +14933,8 @@ fn agent_panel_interaction_requested_does_not_steal_focus_from_completion_or_men
                         label: "Allow".into(),
                         kind: PermissionOptionKind::AllowOnce,
                     }],
+                    source_session_id: None,
+                    source_session_title: None,
                 }),
                 window,
                 cx,
@@ -15214,6 +15222,423 @@ fn agent_panel_composer_markdown_assist_word_jump_and_history_option_a() -> Resu
                 .cursor(),
             wrapped_draft.len()
         );
+    });
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_subagent_strip_cards_drilldown_permission_cancel_and_gating() -> Result<()> {
+    use crate::agent::protocol::{
+        AgentSessionSnapshot, InteractionRequest, InteractionResponse, PermissionOption,
+        PermissionOptionKind, SubagentCapabilities, SubagentInfo, SubagentState,
+    };
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(root.join("src/lib.rs"), "pub fn answer() -> i32 { 42 }\n")?;
+    init_git_repo(&root)?;
+
+    let (app, workspace, handle) = setup_workspace(
+        &root,
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"acp\"\n[agent.profiles.acp]\nlabel = \"ACP\"\nprotocol = \"acp\"\ncommand = \"acp\"\n",
+        Some("src/lib.rs"),
+    )?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+    let (driver, _, _) = attach_mock_acp_agent(visual, &workspace, &root);
+
+    driver.emit(AgentEvent::Ready {
+        state: AgentSessionSnapshot {
+            session_id: Some("root-1".into()),
+            ..AgentSessionSnapshot::default()
+        },
+        models: Vec::new(),
+        thinking_levels: Vec::new(),
+        messages: Vec::new(),
+    });
+    wait(visual, "root acp ready", |v| {
+        v.update(|_, cx| {
+            workspace
+                .read(cx)
+                .agent_panel
+                .snapshot
+                .session_id
+                .as_deref()
+                == Some("root-1")
+        })
+    })?;
+
+    // 1. Root streams a turn and spawns read-only subagent sub-ro -> renders strip (A) + inline card (B)
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.apply_agent_event(
+                AgentEvent::RunStateChanged(AgentRunState::Streaming),
+                window,
+                cx,
+            );
+            this.apply_agent_event(
+                AgentEvent::MessageStarted {
+                    item: TranscriptItem::User {
+                        id: "u1".into(),
+                        text: "Inspect auth".into(),
+                        timestamp_ms: None,
+                    },
+                },
+                window,
+                cx,
+            );
+            this.apply_agent_event(
+                AgentEvent::MessageStarted {
+                    item: TranscriptItem::Assistant {
+                        id: "a1".into(),
+                        blocks: vec![AssistantBlock::Text {
+                            text: "Delegating inspection.".into(),
+                        }],
+                        model: None,
+                        provider: None,
+                        usage: None,
+                        stop_reason: None,
+                        error_message: None,
+                        streaming: true,
+                        timestamp_ms: None,
+                    },
+                },
+                window,
+                cx,
+            );
+            this.apply_agent_event(
+                AgentEvent::MessageUpdated {
+                    id: "a1".into(),
+                    blocks: vec![
+                        AssistantBlock::Text {
+                            text: "Delegating inspection.".into(),
+                        },
+                        AssistantBlock::Subagent {
+                            session_id: "sub-ro".into(),
+                            title: "Explorer".into(),
+                            description: Some("Read-only search".into()),
+                            state: SubagentState::Running,
+                            can_cancel: true,
+                            latest_activity: None,
+                        },
+                    ],
+                    usage: None,
+                },
+                window,
+                cx,
+            );
+            this.apply_agent_event(
+                AgentEvent::SubagentUpdated(SubagentInfo {
+                    session_id: "sub-ro".into(),
+                    parent_session_id: "root-1".into(),
+                    title: Some("Explorer".into()),
+                    description: Some("Read-only search".into()),
+                    cwd: None,
+                    state: SubagentState::Running,
+                    capabilities: SubagentCapabilities {
+                        can_cancel: true,
+                        can_prompt: false,
+                    },
+                    model: None,
+                    thinking_level: None,
+                }),
+                window,
+                cx,
+            );
+            this.apply_agent_event(
+                AgentEvent::SubagentEvent {
+                    session_id: "sub-ro".into(),
+                    event: Box::new(AgentEvent::MessageStarted {
+                        item: TranscriptItem::Assistant {
+                            id: "sa1".into(),
+                            blocks: vec![AssistantBlock::ToolCall {
+                                id: "stc1".into(),
+                                name: "read".into(),
+                                arguments: serde_json::json!({"path": "src/lib.rs"}),
+                                arguments_raw: String::new(),
+                                status: ToolCallStatus::Completed,
+                                partial_output: None,
+                                output: Some("ok".into()),
+                                is_error: false,
+                                duration_ms: Some(2),
+                                repo_paths: vec!["src/lib.rs".into()],
+                            }],
+                            model: None,
+                            provider: None,
+                            usage: None,
+                            stop_reason: None,
+                            error_message: None,
+                            streaming: false,
+                            timestamp_ms: None,
+                        },
+                    }),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    frame(visual);
+
+    assert!(
+        visual.debug_bounds("agent-subagents-strip").is_some(),
+        "Scheme A subagent strip should render"
+    );
+    assert!(
+        visual
+            .debug_bounds("agent-subagent-strip-row:sub-ro")
+            .is_some(),
+        "Scheme A subagent strip row should render"
+    );
+    assert!(
+        visual.debug_bounds("agent-subagent-card:sub-ro").is_some(),
+        "Scheme B inline subagent card should render"
+    );
+
+    // 2. Child permission shows attribution badge + View button; clicking View drills into sub-ro
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.apply_agent_event(
+                AgentEvent::InteractionRequested(InteractionRequest::Permission {
+                    id: "perm-sub-1".into(),
+                    source_session_id: Some("sub-ro".into()),
+                    source_session_title: Some("Explorer".into()),
+                    title: "Run check".into(),
+                    detail: Some("cargo check".into()),
+                    locations: Vec::new(),
+                    options: vec![PermissionOption {
+                        id: "allow_once".into(),
+                        label: "Allow once".into(),
+                        kind: PermissionOptionKind::AllowOnce,
+                    }],
+                }),
+                window,
+                cx,
+            );
+        });
+    });
+    frame(visual);
+
+    let view_btn = visual
+        .debug_bounds("agent-permission-view-subagent:sub-ro")
+        .expect("subagent permission View button should render");
+    visual.simulate_click(view_btn.center(), Modifiers::none());
+    frame(visual);
+
+    visual.update(|_, cx| {
+        let ws = workspace.read(cx);
+        assert_eq!(
+            ws.agent_panel.focused_subagent_id.as_deref(),
+            Some("sub-ro")
+        );
+        assert!(ws.agent_panel.is_composer_read_only());
+    });
+    assert!(
+        visual.debug_bounds("agent-subagent-breadcrumb").is_some(),
+        "Subagent breadcrumb should render when drilled down"
+    );
+    assert!(
+        visual
+            .debug_bounds("agent-subagent-readonly-banner")
+            .is_some(),
+        "Read-only banner should render for non-promptable subagent"
+    );
+    assert!(
+        visual.debug_bounds("agent-tool-card:stc1").is_some(),
+        "Subagent tool call should render inside drilled-down transcript view"
+    );
+
+    // Approve child permission while focused on subagent
+    let allow_btn = visual
+        .debug_bounds("agent-interaction-option:0")
+        .expect("permission Allow button should render");
+    visual.simulate_click(allow_btn.center(), Modifiers::none());
+    frame(visual);
+    assert!(driver.take_commands().iter().any(|cmd| matches!(
+        cmd,
+        AgentCommand::RespondInteraction(InteractionResponse::Value { id, value })
+            if id == "perm-sub-1" && value == "allow_once"
+    )));
+
+    // Cancel running subagent from header cancel button
+    let cancel_btn = visual
+        .debug_bounds("agent-subagent-header-cancel")
+        .expect("subagent header cancel button should render");
+    visual.simulate_click(cancel_btn.center(), Modifiers::none());
+    frame(visual);
+    assert!(driver.take_commands().iter().any(|cmd| matches!(
+        cmd,
+        AgentCommand::CancelSubagent { session_id } if session_id == "sub-ro"
+    )));
+
+    // Navigate back to parent via breadcrumb back button
+    let back_btn = visual
+        .debug_bounds("agent-subagent-back")
+        .expect("breadcrumb back button should render");
+    visual.simulate_click(back_btn.center(), Modifiers::none());
+    frame(visual);
+    visual.update(|_, cx| {
+        let ws = workspace.read(cx);
+        assert!(ws.agent_panel.focused_subagent_id.is_none());
+        assert!(!ws.agent_panel.is_composer_read_only());
+    });
+    assert!(visual.debug_bounds("agent-subagent-card:sub-ro").is_some());
+
+    // 3. Phase 2: promptable idle subagent allows composer input and dispatches PromptSubagent
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.apply_agent_event(
+                AgentEvent::SubagentUpdated(SubagentInfo {
+                    session_id: "sub-rw".into(),
+                    parent_session_id: "root-1".into(),
+                    title: Some("Worker".into()),
+                    description: None,
+                    cwd: None,
+                    state: SubagentState::Idle {
+                        stop_reason: Some("end_turn".into()),
+                        error_message: None,
+                    },
+                    capabilities: SubagentCapabilities {
+                        can_cancel: true,
+                        can_prompt: true,
+                    },
+                    model: None,
+                    thinking_level: None,
+                }),
+                window,
+                cx,
+            );
+        });
+    });
+    frame(visual);
+
+    let rw_row = visual
+        .debug_bounds("agent-subagent-strip-row:sub-rw")
+        .expect("promptable subagent strip row should render");
+    visual.simulate_click(rw_row.center(), Modifiers::none());
+    frame(visual);
+
+    assert!(
+        visual
+            .debug_bounds("agent-subagent-readonly-banner")
+            .is_none()
+    );
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            assert!(!this.agent_panel.is_composer_read_only());
+            this.agent_panel.composer_input.update(cx, |input, cx| {
+                input.set_value("please continue", window, cx);
+            });
+        });
+    });
+    frame(visual);
+
+    let send_btn = visual
+        .debug_bounds("agent-send-button")
+        .expect("send button should render");
+    visual.simulate_click(send_btn.center(), Modifiers::none());
+    frame(visual);
+    assert!(driver.take_commands().iter().any(|cmd| matches!(
+        cmd,
+        AgentCommand::PromptSubagent { session_id, text, .. }
+            if session_id == "sub-rw" && text == "please continue"
+    )));
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_subagents_preserved_across_session_stash_and_restore() -> Result<()> {
+    use crate::agent::protocol::{
+        AgentSessionSnapshot, SubagentCapabilities, SubagentInfo, SubagentState,
+    };
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(root.join("src/lib.rs"), "pub fn answer() -> i32 { 42 }\n")?;
+    init_git_repo(&root)?;
+
+    let (app, workspace, handle) = setup_workspace(
+        &root,
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"acp\"\n[agent.profiles.acp]\nlabel = \"ACP\"\nprotocol = \"acp\"\ncommand = \"acp\"\n",
+        Some("src/lib.rs"),
+    )?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+    let (driver, _, _) = attach_mock_acp_agent(visual, &workspace, &root);
+
+    driver.emit(AgentEvent::Ready {
+        state: AgentSessionSnapshot {
+            session_id: Some("root-stash-1".into()),
+            ..AgentSessionSnapshot::default()
+        },
+        models: Vec::new(),
+        thinking_levels: Vec::new(),
+        messages: Vec::new(),
+    });
+    wait(visual, "root-stash-1 ready", |v| {
+        v.update(|_, cx| {
+            workspace
+                .read(cx)
+                .agent_panel
+                .snapshot
+                .session_id
+                .as_deref()
+                == Some("root-stash-1")
+        })
+    })?;
+
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.apply_agent_event(
+                AgentEvent::SubagentUpdated(SubagentInfo {
+                    session_id: "sub-stash".into(),
+                    parent_session_id: "root-stash-1".into(),
+                    title: Some("Saved Worker".into()),
+                    description: None,
+                    cwd: None,
+                    state: SubagentState::Running,
+                    capabilities: SubagentCapabilities {
+                        can_cancel: true,
+                        can_prompt: false,
+                    },
+                    model: None,
+                    thinking_level: None,
+                }),
+                window,
+                cx,
+            );
+            this.focus_subagent("sub-stash".into(), window, cx);
+        });
+    });
+    frame(visual);
+
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            let handle_id = this.agent_panel.active_handle.as_ref().unwrap().id;
+            this.stash_active_session(cx);
+            {
+                let bg = this
+                    .agent_panel
+                    .background_sessions
+                    .get(&handle_id)
+                    .expect("stashed session");
+                assert_eq!(bg.subagents.len(), 1);
+                assert_eq!(bg.focused_subagent_id.as_deref(), Some("sub-stash"));
+            }
+            assert!(this.agent_panel.subagents.is_empty());
+            assert!(this.agent_panel.focused_subagent_id.is_none());
+
+            this.restore_background_session(handle_id, window, cx);
+            assert_eq!(this.agent_panel.subagents.len(), 1);
+            assert_eq!(
+                this.agent_panel.focused_subagent_id.as_deref(),
+                Some("sub-stash")
+            );
+        });
     });
 
     Ok(())
