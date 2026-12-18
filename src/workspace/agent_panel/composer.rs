@@ -12,7 +12,8 @@ use gpui_component::{
     button::ButtonVariants as _,
     h_flex,
     input::{
-        Enter as InputEnter, Escape as InputEscape, IndentInline, Input, MoveDown, MoveUp, Textarea,
+        Enter as InputEnter, Escape as InputEscape, IndentInline, Input, MoveDown, MoveUp, Outdent,
+        Textarea,
     },
     menu::{DropdownMenu as _, PopupMenuItem},
     popover::{Popover, PopoverState},
@@ -1380,6 +1381,17 @@ impl Workspace {
             }))
             .capture_action(cx.listener(|this, _: &InputEscape, window, cx| {
                 if !this.agent_panel.file_picker_open
+                    && !this.agent_panel.composer_input.read(cx).is_composing()
+                    && this.composer_handles_escape()
+                {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    this.handle_composer_escape(window, cx);
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &Outdent, window, cx| {
+                if cfg!(not(target_os = "macos"))
+                    && !this.agent_panel.file_picker_open
                     && !this.agent_panel.composer_input.read(cx).is_composing()
                     && this.composer_handles_escape()
                 {

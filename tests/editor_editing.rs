@@ -1812,3 +1812,342 @@ fn render_whitespace_modes_filter_spaces_tabs_inlays_and_selections() {
         );
     });
 }
+
+fn with_textarea(
+    build: impl FnOnce(&mut Window, &mut Context<TextareaState>) -> TextareaState + 'static,
+    test: impl FnOnce(&mut VisualTestContext, &Entity<TextareaState>),
+) {
+    struct TextareaView {
+        textarea: Entity<TextareaState>,
+    }
+
+    impl Render for TextareaView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
+            Textarea::new(&self.textarea).size_full()
+        }
+    }
+
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        gpui_platform::current_platform(true).text_system(),
+    );
+    let mut textarea = None;
+    let (_, visual) = app.add_window_view(|window, cx| {
+        gpui_component::init(cx);
+        let state = cx.new(|cx| build(window, cx));
+        textarea = Some(state.clone());
+        let root = cx.new(|_| TextareaView { textarea: state });
+        Root::new(root, window, cx)
+    });
+    let textarea = textarea.unwrap();
+    visual.simulate_resize(size(px(220.), px(320.)));
+    visual.update(|window, cx| textarea.update(cx, |state, cx| state.focus(window, cx)));
+    draw(visual);
+    test(visual, &textarea);
+}
+
+#[test]
+fn cjk_and_punctuation_word_navigation_and_double_click_selection() {
+    let sample =
+        "今天天气很好，我们去写代码。\n修复bug问题，支持Ctrl+左/右键\n12.34 beta_gamma.delta";
+    let (word_left, word_right, word_del_prev, word_del_next) = if cfg!(target_os = "macos") {
+        ("alt-left", "alt-right", "alt-backspace", "alt-delete")
+    } else {
+        ("ctrl-left", "ctrl-right", "ctrl-backspace", "ctrl-delete")
+    };
+
+    with_editor(sample, false, false, false, |visual, editor| {
+        select(visual, editor, 0..0);
+        let mut stops = vec![0];
+        for _ in 0..24 {
+            visual.simulate_keystrokes(word_right);
+            let cur = visual.update(|_, cx| editor.read(cx).cursor());
+            stops.push(cur);
+            if cur == sample.len() {
+                break;
+            }
+        }
+        let expected_stops = vec![
+            0,
+            "今天天气很好".len(),
+            "今天天气很好，".len(),
+            "今天天气很好，我们去写代码".len(),
+            "今天天气很好，我们去写代码。".len(),
+            "今天天气很好，我们去写代码。\n".len(),
+            "今天天气很好，我们去写代码。\n修复".len(),
+            "今天天气很好，我们去写代码。\n修复bug".len(),
+            "今天天气很好，我们去写代码。\n修复bug问题".len(),
+            "今天天气很好，我们去写代码。\n修复bug问题，".len(),
+            "今天天气很好，我们去写代码。\n修复bug问题，支持".len(),
+            "今天天气很好，我们去写代码。\n修复bug问题，支持Ctrl".len(),
+            "今天天气很好，我们去写代码。\n修复bug问题，支持Ctrl+".len(),
+            "今天天气很好，我们去写代码。\n修复bug问题，支持Ctrl+左".len(),
+            "今天天气很好，我们去写代码。\n修复bug问题，支持Ctrl+左/".len(),
+            "今天天气很好，我们去写代码。\n修复bug问题，支持Ctrl+左/右键".len(),
+            "今天天气很好，我们去写代码。\n修复bug问题，支持Ctrl+左/右键\n".len(),
+            "今天天气很好，我们去写代码。\n修复bug问题，支持Ctrl+左/右键\n12.34".len(),
+        ];
+        assert_eq!(&stops[..expected_stops.len()], expected_stops.as_slice());
+
+        // Stepping back across a newline only crosses the newline, then steps clause by clause.
+        let line2_start = "今天天气很好，我们去写代码。\n".len();
+        select(visual, editor, line2_start..line2_start);
+        visual.simulate_keystrokes(word_left);
+        assert_eq!(
+            visual.update(|_, cx| editor.read(cx).cursor()),
+            "今天天气很好，我们去写代码。".len()
+        );
+        visual.simulate_keystrokes(word_left);
+        assert_eq!(
+            visual.update(|_, cx| editor.read(cx).cursor()),
+            "今天天气很好，我们去写代码".len()
+        );
+        visual.simulate_keystrokes(word_left);
+        assert_eq!(
+            visual.update(|_, cx| editor.read(cx).cursor()),
+            "今天天气很好，".len()
+        );
+        visual.simulate_keystrokes(word_left);
+        assert_eq!(
+            visual.update(|_, cx| editor.read(cx).cursor()),
+            "今天天气很好".len()
+        );
+        visual.simulate_keystrokes(word_left);
+        assert_eq!(visual.update(|_, cx| editor.read(cx).cursor()), 0);
+
+        // Double-clicking a Chinese character selects the whole contiguous Han run.
+        let han_pos = visual.update(|_, cx| {
+            editor
+                .read(cx)
+                .range_to_bounds(&(3..6))
+                .expect("bounds for 天")
+                .center()
+        });
+        visual.update(|window, cx| {
+            window.dispatch_event(
+                gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: han_pos,
+                    modifiers: Modifiers::none(),
+                    click_count: 2,
+                    first_mouse: false,
+                }),
+                cx,
+            );
+        });
+        visual.simulate_mouse_up(han_pos, MouseButton::Left, Modifiers::none());
+        assert_eq!(
+            visual.update(|_, cx| editor.read(cx).selected_range()),
+            0.."今天天气很好".len()
+        );
+    });
+
+    // Verify the exact same word jumping and deletion inside TextareaState.
+    with_textarea(
+        |window, cx| TextareaState::new(window, cx).default_value("今天天气很好，我们去写代码。"),
+        |visual, textarea| {
+            let end = "今天天气很好，我们去写代码。".len();
+            visual.update(|_, cx| {
+                textarea.update(cx, |state, cx| state.set_selected_range(end..end, cx));
+            });
+            visual.simulate_keystrokes(word_del_prev);
+            assert_eq!(
+                visual.update(|_, cx| textarea.read(cx).value().to_string()),
+                "今天天气很好，我们去写代码"
+            );
+            visual.simulate_keystrokes(word_del_prev);
+            assert_eq!(
+                visual.update(|_, cx| textarea.read(cx).value().to_string()),
+                "今天天气很好，"
+            );
+            visual.update(|_, cx| {
+                textarea.update(cx, |state, cx| state.set_selected_range(0..0, cx));
+            });
+            visual.simulate_keystrokes(word_del_next);
+            assert_eq!(
+                visual.update(|_, cx| textarea.read(cx).value().to_string()),
+                "，"
+            );
+        },
+    );
+}
+
+#[test]
+fn textarea_editing_parity_newline_edit_and_line_commands() {
+    // 1. Up/Down reach document edges, and soft-wrap Home/End steps visual row then logical row.
+    let long_first = "alpha bravo charlie delta echo foxtrot golf hotel india juliet";
+    let doc = format!("{long_first}\nsecond");
+    with_textarea(
+        move |window, cx| TextareaState::new(window, cx).default_value(doc),
+        |visual, textarea| {
+            let end_of_first = long_first.len();
+            visual.update(|_, cx| {
+                textarea.update(cx, |state, cx| {
+                    state.set_selected_range(end_of_first..end_of_first, cx);
+                });
+            });
+            draw(visual);
+            assert!(!visual.update(|_, cx| textarea.read(cx).is_on_first_visual_row()));
+
+            // First Home moves to visual row start (not 0), second Home moves to 0.
+            visual.simulate_keystrokes("home");
+            let visual_start = visual.update(|_, cx| textarea.read(cx).cursor());
+            assert!(visual_start > 0 && visual_start < end_of_first);
+            visual.simulate_keystrokes("home");
+            assert_eq!(visual.update(|_, cx| textarea.read(cx).cursor()), 0);
+
+            // Pressing Up on row 0 keeps 0; from mid-first-row moves to 0.
+            visual.update(|_, cx| {
+                textarea.update(cx, |state, cx| state.set_selected_range(5..5, cx));
+            });
+            visual.simulate_keystrokes("up");
+            assert_eq!(visual.update(|_, cx| textarea.read(cx).cursor()), 0);
+
+            // Pressing Down on the last visual row moves to document end.
+            let second_start = end_of_first + 1;
+            visual.update(|_, cx| {
+                textarea.update(cx, |state, cx| {
+                    state.set_selected_range(second_start + 2..second_start + 2, cx);
+                });
+            });
+            draw(visual);
+            assert!(visual.update(|_, cx| textarea.read(cx).is_on_last_visual_row()));
+            visual.simulate_keystrokes("down");
+            assert_eq!(
+                visual.update(|_, cx| textarea.read(cx).cursor()),
+                end_of_first + 1 + "second".len()
+            );
+        },
+    );
+
+    // 2. AutoGrow indent/outdent, soft-tab Backspace, whitespace-line Ctrl+Backspace,
+    //    submit_on_enter + Shift+Enter newline_edit_handler, and opt-in line_commands.
+    with_textarea(
+        |window, cx| {
+            let mut state = TextareaState::new(window, cx)
+                .auto_grow(1, 6)
+                .submit_on_enter(true)
+                .line_commands()
+                .default_value("- item");
+            state.set_newline_edit_handler(|text, offset| {
+                let point = text.offset_to_point(offset);
+                let line = text.slice_line(point.row).to_string();
+                if let Some(rest) = line.strip_prefix("  - ") {
+                    if rest.trim().is_empty() {
+                        let start = offset - point.column;
+                        return Some(gpui_base::input::NewlineEdit {
+                            continuation: String::new(),
+                            empty_marker: Some(start..start + line.len()),
+                        });
+                    }
+                    return Some(gpui_base::input::NewlineEdit {
+                        continuation: "  - ".into(),
+                        empty_marker: None,
+                    });
+                }
+                if let Some(rest) = line.strip_prefix("- ") {
+                    if rest.trim().is_empty() {
+                        let start = offset - point.column;
+                        return Some(gpui_base::input::NewlineEdit {
+                            continuation: String::new(),
+                            empty_marker: Some(start..start + line.len()),
+                        });
+                    }
+                    return Some(gpui_base::input::NewlineEdit {
+                        continuation: "- ".into(),
+                        empty_marker: None,
+                    });
+                }
+                None
+            });
+            state
+        },
+        |visual, textarea| {
+            let end = "- item".len();
+            visual.update(|_, cx| {
+                textarea.update(cx, |state, cx| state.set_selected_range(end..end, cx));
+            });
+            // Shift+Enter triggers newline_edit_handler when submit_on_enter is true.
+            visual.simulate_keystrokes("shift-enter");
+            assert_eq!(
+                visual.update(|_, cx| textarea.read(cx).value().to_string()),
+                "- item\n- "
+            );
+            // Tab on empty marker `- |` indents the whole line to `  - |`.
+            visual.simulate_keystrokes("tab");
+            assert_eq!(
+                visual.update(|_, cx| textarea.read(cx).value().to_string()),
+                "- item\n  - "
+            );
+            // Shift+Tab outdents back to `- |`.
+            visual.simulate_keystrokes("shift-tab");
+            assert_eq!(
+                visual.update(|_, cx| textarea.read(cx).value().to_string()),
+                "- item\n- "
+            );
+            // Shift+Enter again on empty marker clears the marker.
+            visual.simulate_keystrokes("shift-enter");
+            assert_eq!(
+                visual.update(|_, cx| textarea.read(cx).value().to_string()),
+                "- item\n"
+            );
+
+            // AutoGrow Tab/Backspace soft-tab & whitespace-line Ctrl+Backspace.
+            visual.simulate_keystrokes("tab");
+            assert_eq!(
+                visual.update(|_, cx| textarea.read(cx).value().to_string()),
+                "- item\n  "
+            );
+            visual.simulate_keystrokes("backspace");
+            assert_eq!(
+                visual.update(|_, cx| textarea.read(cx).value().to_string()),
+                "- item\n"
+            );
+            visual.simulate_keystrokes("tab");
+            let del_prev_word = if cfg!(target_os = "macos") {
+                "alt-backspace"
+            } else {
+                "ctrl-backspace"
+            };
+            visual.simulate_keystrokes(del_prev_word);
+            assert_eq!(
+                visual.update(|_, cx| textarea.read(cx).value().to_string()),
+                "- item"
+            );
+
+            // Opt-in line_commands: Alt+Up moves current line up, Ctrl/Cmd+Shift+K deletes line.
+            visual.update(|window, cx| {
+                textarea.update(cx, |state, cx| {
+                    state.set_value("first\nsecond", window, cx);
+                    state.set_selected_range(8..8, cx);
+                });
+            });
+            draw(visual);
+            visual.simulate_keystrokes("alt-up");
+            assert_eq!(
+                visual.update(|_, cx| textarea.read(cx).value().to_string()),
+                "second\nfirst"
+            );
+            visual.simulate_keystrokes(if cfg!(target_os = "macos") {
+                "cmd-shift-k"
+            } else {
+                "ctrl-shift-k"
+            });
+            assert_eq!(
+                visual.update(|_, cx| textarea.read(cx).value().to_string()),
+                "first"
+            );
+            // Textarea stays single-cursor even with line_commands enabled.
+            visual.simulate_keystrokes(if cfg!(target_os = "macos") {
+                "cmd-d"
+            } else {
+                "ctrl-d"
+            });
+            assert_eq!(
+                visual.update(|_, cx| textarea.read(cx).selection_endpoints().count()),
+                1
+            );
+        },
+    );
+}

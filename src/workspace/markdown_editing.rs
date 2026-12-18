@@ -13,7 +13,8 @@ use tree_sitter::{Node, ParseOptions, ParseState, Parser, Tree};
 
 const HORIZONTAL_SPACE: [char; 2] = [' ', '\t'];
 
-pub(super) fn newline_edit_handler() -> Option<impl Fn(&Rope, usize) -> Option<NewlineEdit>> {
+pub(in crate::workspace) fn newline_edit_handler()
+-> Option<impl Fn(&Rope, usize) -> Option<NewlineEdit>> {
     let grammar = LanguageRegistry::singleton()
         .language("markdown")?
         .language?;
@@ -55,11 +56,11 @@ fn newline_edit(parser: &mut Parser, text: &Rope, offset: usize) -> Option<Newli
     let line = text.slice_line(point.row);
     let line_end =
         line.len() - usize::from(line.get_byte(line.len().saturating_sub(1)) == Some(b'\r'));
-    if point.column != line_end {
+    if point.column > line_end {
         return None;
     }
     let line = line.slice(..line_end).to_string();
-    let start = offset - line_end;
+    let start = offset - point.column;
     let first = line
         .trim_start_matches(HORIZONTAL_SPACE)
         .as_bytes()
@@ -83,7 +84,7 @@ fn newline_edit(parser: &mut Parser, text: &Rope, offset: usize) -> Option<Newli
                 if let Some(marker) = ancestor.named_child(0)
                     && marker.kind().starts_with("list_marker_")
                     && marker.start_byte() >= start
-                    && marker.end_byte() <= offset
+                    && marker.end_byte() <= start + line_end
                 {
                     list_markers.push(marker);
                 }
@@ -107,10 +108,19 @@ fn newline_edit(parser: &mut Parser, text: &Rope, offset: usize) -> Option<Newli
         {
             let marker = list_markers.next()?;
             let end = marker.end_byte() - start;
+            let symbol_len = line[marker_start..end]
+                .trim_end_matches(HORIZONTAL_SPACE)
+                .len();
+            let min_list_col = (marker_start + symbol_len + 1).min(end);
             let (item_end, continued) = list_prefix(&line, marker_start, end, marker);
+            let min_col = if item_end > end {
+                item_end
+            } else {
+                min_list_col
+            };
             prefix.push_str(whitespace);
             let continuation = format!("{prefix}{continued}");
-            last = Some((marker_start, item_end, continuation));
+            last = Some((marker_start, item_end, min_col, continuation));
             // On a line such as "- > text", the new quote line is indented
             // under the existing list item.
             prefix.extend(
@@ -129,18 +139,20 @@ fn newline_edit(parser: &mut Parser, text: &Rope, offset: usize) -> Option<Newli
             } else {
                 prefix.clone()
             };
-            last = Some((marker_start, end, continuation));
+            last = Some((marker_start, end, end, continuation));
             cursor = end;
         } else {
             break;
         }
     }
 
-    let (marker_start, prefix_end, continuation) = last?;
-    let empty_marker = line[prefix_end..]
-        .trim_matches(HORIZONTAL_SPACE)
-        .is_empty()
-        .then_some(start + marker_start..offset);
+    let (marker_start, prefix_end, min_empty_col, continuation) = last?;
+    let is_empty = line[prefix_end..].trim_matches(HORIZONTAL_SPACE).is_empty();
+    let required_col = if is_empty { min_empty_col } else { prefix_end };
+    if point.column < required_col {
+        return None;
+    }
+    let empty_marker = is_empty.then_some(start + marker_start..start + line_end);
     Some(NewlineEdit {
         continuation,
         empty_marker,
@@ -187,5 +199,52 @@ fn list_prefix(line: &str, start: usize, end: usize, marker: Node<'_>) -> (usize
         (end + 3 + whitespace, continued)
     } else {
         (end, continued)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::newline_edit_handler;
+    use gpui_component::input::Rope;
+
+    #[test]
+    fn markdown_newline_edit_supports_mid_line_split_lists_quotes_and_exits() {
+        let handler = newline_edit_handler().expect("markdown grammar");
+
+        // End of line list item.
+        let rope = Rope::from_str("- alpha");
+        let edit = handler(&rope, rope.len()).unwrap();
+        assert_eq!(edit.continuation, "- ");
+        assert_eq!(edit.empty_marker, None);
+
+        // Mid-line split in list item.
+        let rope = Rope::from_str("- foobar");
+        let edit = handler(&rope, 5).unwrap();
+        assert_eq!(edit.continuation, "- ");
+        assert_eq!(edit.empty_marker, None);
+
+        // Cursor before prefix end does not split marker.
+        assert!(handler(&rope, 1).is_none());
+
+        // Ordered list increment.
+        let rope = Rope::from_str("09. item");
+        let edit = handler(&rope, 4).unwrap();
+        assert_eq!(edit.continuation, "10. ");
+        assert_eq!(edit.empty_marker, None);
+
+        // Task list & nested blockquote.
+        let rope = Rope::from_str("> - [x] done");
+        let edit = handler(&rope, rope.len()).unwrap();
+        assert_eq!(edit.continuation, "> - [ ] ");
+        assert_eq!(edit.empty_marker, None);
+
+        // Empty marker reports full marker range even when caret is right after prefix.
+        let rope = Rope::from_str("-   ");
+        let edit = handler(&rope, 2).unwrap();
+        assert_eq!(edit.empty_marker, Some(0..4));
+
+        // Fenced code block does not continue list markers.
+        let rope = Rope::from_str("```\n- code\n```");
+        assert!(handler(&rope, "```\n- code".len()).is_none());
     }
 }

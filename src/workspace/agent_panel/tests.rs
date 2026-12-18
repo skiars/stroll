@@ -14951,3 +14951,270 @@ fn agent_panel_interaction_requested_does_not_steal_focus_from_completion_or_men
 
     Ok(())
 }
+
+#[test]
+fn agent_panel_composer_markdown_assist_word_jump_and_history_option_a() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(root.join("src"))?;
+    init_git_repo(&root)?;
+    fs::write(root.join("src/lib.rs"), "pub fn one() {}\n")?;
+
+    let (app, workspace, handle) =
+        setup_workspace(&root, "[lsp]\nenabled = false\n", Some("src/lib.rs"))?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    visual.update(|window, cx| window.dispatch_action(Box::new(ToggleAgentPanel), cx));
+    wait(visual, "agent panel opened", |visual| {
+        visual.debug_bounds("agent-composer-textarea").is_some()
+    })?;
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.focus_agent_composer(window, cx);
+        });
+    });
+    frame(visual);
+
+    // 1. Markdown list continuation via Shift+Enter, mid-line split, Tab list indent,
+    //    empty-marker exit, and Alt+Up line movement.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.composer_input.update(cx, |input, cx| {
+                input.set_value("- foobar", window, cx);
+                input.set_selected_range(5..5, cx);
+            });
+        });
+    });
+    frame(visual);
+    visual.simulate_keystrokes("shift-enter");
+    frame(visual);
+    visual.update(|_, cx| {
+        assert_eq!(
+            workspace
+                .read(cx)
+                .agent_panel
+                .composer_input
+                .read(cx)
+                .value()
+                .as_str(),
+            "- foo\n- bar"
+        );
+    });
+
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.composer_input.update(cx, |input, cx| {
+                input.set_value("- first", window, cx);
+                input.set_selected_range(7..7, cx);
+            });
+        });
+    });
+    frame(visual);
+    visual.simulate_keystrokes("shift-enter");
+    frame(visual);
+    visual.simulate_keystrokes("tab");
+    frame(visual);
+    visual.update(|_, cx| {
+        assert_eq!(
+            workspace
+                .read(cx)
+                .agent_panel
+                .composer_input
+                .read(cx)
+                .value()
+                .as_str(),
+            "- first\n  - "
+        );
+    });
+    visual.simulate_keystrokes("shift-tab");
+    frame(visual);
+    visual.update(|_, cx| {
+        assert_eq!(
+            workspace
+                .read(cx)
+                .agent_panel
+                .composer_input
+                .read(cx)
+                .value()
+                .as_str(),
+            "- first\n- "
+        );
+    });
+    visual.simulate_keystrokes("shift-enter");
+    frame(visual);
+    visual.update(|_, cx| {
+        assert_eq!(
+            workspace
+                .read(cx)
+                .agent_panel
+                .composer_input
+                .read(cx)
+                .value()
+                .as_str(),
+            "- first\n"
+        );
+    });
+
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.composer_input.update(cx, |input, cx| {
+                input.set_value("line a\nline b", window, cx);
+                input.set_selected_range(10..10, cx);
+            });
+        });
+    });
+    frame(visual);
+    visual.simulate_keystrokes("alt-up");
+    frame(visual);
+    visual.update(|_, cx| {
+        assert_eq!(
+            workspace
+                .read(cx)
+                .agent_panel
+                .composer_input
+                .read(cx)
+                .value()
+                .as_str(),
+            "line b\nline a"
+        );
+    });
+
+    // 2. Chinese + punctuation word jumping inside Agent Composer.
+    let cn = "今天天气很好，我们去写代码。";
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.composer_input.update(cx, |input, cx| {
+                input.set_value(cn, window, cx);
+                input.set_selected_range(0..0, cx);
+            });
+        });
+    });
+    frame(visual);
+    let word_right = if cfg!(target_os = "macos") {
+        "alt-right"
+    } else {
+        "ctrl-right"
+    };
+    visual.simulate_keystrokes(word_right);
+    frame(visual);
+    visual.update(|_, cx| {
+        assert_eq!(
+            workspace
+                .read(cx)
+                .agent_panel
+                .composer_input
+                .read(cx)
+                .cursor(),
+            "今天天气很好".len()
+        );
+    });
+
+    // 3. Prompt history Option A with wrapped draft & Down-to-end.
+    let wrapped_draft =
+        "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike";
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.prompt_history = vec!["older prompt".into(), "latest prompt".into()];
+            this.agent_panel.prompt_history_cursor = None;
+            this.agent_panel.prompt_history_draft.clear();
+            this.agent_panel.composer_input.update(cx, |input, cx| {
+                input.set_value(wrapped_draft, window, cx);
+                let end = wrapped_draft.len();
+                input.set_selected_range(end..end, cx);
+            });
+        });
+    });
+    frame(visual);
+    assert!(visual.update(|_, cx| {
+        !workspace
+            .read(cx)
+            .agent_panel
+            .composer_input
+            .read(cx)
+            .is_on_first_visual_row()
+    }));
+
+    // Up from second visual row moves up to visual row 0 without recalling history yet.
+    visual.simulate_keystrokes("up");
+    frame(visual);
+    visual.update(|_, cx| {
+        let ws = workspace.read(cx);
+        assert!(ws.agent_panel.prompt_history_cursor.is_none());
+        assert_eq!(
+            ws.agent_panel.composer_input.read(cx).value().as_str(),
+            wrapped_draft
+        );
+        assert!(
+            ws.agent_panel
+                .composer_input
+                .read(cx)
+                .is_on_first_visual_row()
+        );
+        assert!(ws.agent_panel.composer_input.read(cx).cursor() > 0);
+    });
+
+    // Up on visual row 0 with cursor > 0 moves to offset 0 first (Option A).
+    visual.simulate_keystrokes("up");
+    frame(visual);
+    visual.update(|_, cx| {
+        let ws = workspace.read(cx);
+        assert!(ws.agent_panel.prompt_history_cursor.is_none());
+        assert_eq!(ws.agent_panel.composer_input.read(cx).cursor(), 0);
+    });
+
+    // Up at offset 0 recalls latest prompt; Up again recalls older prompt.
+    visual.simulate_keystrokes("up");
+    frame(visual);
+    visual.update(|_, cx| {
+        let ws = workspace.read(cx);
+        assert_eq!(ws.agent_panel.prompt_history_cursor, Some(1));
+        assert_eq!(
+            ws.agent_panel.composer_input.read(cx).value().as_str(),
+            "latest prompt"
+        );
+    });
+    visual.simulate_keystrokes("up");
+    frame(visual);
+    visual.update(|_, cx| {
+        let ws = workspace.read(cx);
+        assert_eq!(ws.agent_panel.prompt_history_cursor, Some(0));
+        assert_eq!(
+            ws.agent_panel.composer_input.read(cx).value().as_str(),
+            "older prompt"
+        );
+    });
+
+    // Down steps forward back to draft; then Down on last row moves to end of draft.
+    visual.simulate_keystrokes("down down");
+    frame(visual);
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            assert!(this.agent_panel.prompt_history_cursor.is_none());
+            assert_eq!(
+                this.agent_panel.composer_input.read(cx).value().as_str(),
+                wrapped_draft
+            );
+            this.agent_panel.composer_input.update(cx, |input, cx| {
+                input.set_selected_range(wrapped_draft.len() - 3..wrapped_draft.len() - 3, cx);
+            });
+            let _ = window;
+        });
+    });
+    frame(visual);
+    visual.simulate_keystrokes("down");
+    frame(visual);
+    visual.update(|_, cx| {
+        assert_eq!(
+            workspace
+                .read(cx)
+                .agent_panel
+                .composer_input
+                .read(cx)
+                .cursor(),
+            wrapped_draft.len()
+        );
+    });
+
+    Ok(())
+}

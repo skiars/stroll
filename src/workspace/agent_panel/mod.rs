@@ -602,10 +602,15 @@ impl AgentPanelState {
         let session_rename_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(t!("agent.rename_placeholder")));
         let composer_input = cx.new(|cx| {
-            TextareaState::new(window, cx)
+            let mut state = TextareaState::new(window, cx)
                 .auto_grow(1, 6)
                 .submit_on_enter(true)
-                .placeholder(t!("agent.composer_placeholder"))
+                .line_commands()
+                .placeholder(t!("agent.composer_placeholder"));
+            if let Some(handler) = crate::workspace::markdown_editing::newline_edit_handler() {
+                state.set_newline_edit_handler(handler);
+            }
+            state
         });
 
         let filter_sub = cx.subscribe(&session_filter, |this, _, event: &InputEvent, cx| {
@@ -3258,18 +3263,30 @@ impl Workspace {
             return false;
         }
 
-        let (value, cursor) = {
+        let (value, cursor, has_selection, on_first_visual_row, on_last_visual_row) = {
             let input = self.agent_panel.composer_input.read(cx);
             let value = input.value().to_string();
             let cursor = input.cursor().min(value.len());
-            (value, cursor)
+            let selected = input.selected_range();
+            (
+                value,
+                cursor,
+                !selected.is_empty(),
+                input.is_on_first_visual_row(),
+                input.is_on_last_visual_row(),
+            )
         };
         if older {
-            if value[..cursor].contains('\n') {
+            if !on_first_visual_row {
                 return false;
             }
-        } else if self.agent_panel.prompt_history_cursor.is_none() || value[cursor..].contains('\n')
-        {
+            if self.agent_panel.prompt_history_cursor.is_none()
+                && !value.is_empty()
+                && (cursor > 0 || has_selection)
+            {
+                return false;
+            }
+        } else if self.agent_panel.prompt_history_cursor.is_none() || !on_last_visual_row {
             return false;
         }
 

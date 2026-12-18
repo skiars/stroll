@@ -1,52 +1,6 @@
 use std::ops::Range;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CharType {
-    /// a-z, A-Z, 0-9, _
-    Word,
-    /// '\t', ' ', '\u{00A0}' etc.
-    Whitespace,
-    /// \n, \r
-    Newline,
-    /// . , ; : ( ) [ ] { } ... or CJK characters: `汉`, `🎉` etc.
-    Other,
-}
-
-/// Implementation based on <https://github.com/zed-industries/zed/blob/main/crates/gpui/src/text_system/line_wrapper.rs>
-fn is_word_char(c: char) -> bool {
-    matches!(c, '_')
-        // ASCII alphanumeric characters, for English, numbers: `Hello123`, etc.
-        || c.is_ascii_alphanumeric()
-        // Latin script in Unicode for French, German, Spanish, etc.
-        || matches!(c, '\u{00C0}'..='\u{00FF}')
-        || matches!(c, '\u{0100}'..='\u{017F}')
-        || matches!(c, '\u{0180}'..='\u{024F}')
-        // Cyrillic for Russian, Ukrainian, etc.
-        || matches!(c, '\u{0400}'..='\u{04FF}')
-        // Vietnamese
-        || matches!(c, '\u{1E00}'..='\u{1EFF}')
-        || matches!(c, '\u{0300}'..='\u{036F}')
-}
-
-impl From<char> for CharType {
-    fn from(c: char) -> Self {
-        match c {
-            c if is_word_char(c) => CharType::Word,
-            c if c == '\n' || c == '\r' => CharType::Newline,
-            c if c.is_whitespace() => CharType::Whitespace,
-            _ => CharType::Other,
-        }
-    }
-}
-
-impl CharType {
-    fn is_connectable(self, c: char) -> bool {
-        matches!(
-            (self, CharType::from(c)),
-            (CharType::Word, CharType::Word) | (CharType::Whitespace, CharType::Whitespace)
-        )
-    }
-}
+use crate::text_boundary::word_range_from_chars as boundary_word_range_from_chars;
 
 pub(crate) fn word_range_from_chars(
     offset: usize,
@@ -54,27 +8,7 @@ pub(crate) fn word_range_from_chars(
     prev_chars: impl Iterator<Item = char>,
     next_chars: impl Iterator<Item = char>,
 ) -> Range<usize> {
-    let char_type = CharType::from(c);
-    let mut start = offset;
-    let mut end = offset + c.len_utf8();
-
-    for prev in prev_chars.take(128) {
-        if char_type.is_connectable(prev) {
-            start -= prev.len_utf8();
-        } else {
-            break;
-        }
-    }
-
-    for next in next_chars.take(128) {
-        if char_type.is_connectable(next) {
-            end += next.len_utf8();
-        } else {
-            break;
-        }
-    }
-
-    start..end
+    boundary_word_range_from_chars(offset, c, prev_chars, next_chars)
 }
 
 pub(crate) fn word_range_at(text: &str, offset: usize) -> Option<Range<usize>> {
@@ -112,44 +46,52 @@ fn clip_offset(text: &str, offset: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::text_boundary::WordCharClass;
 
     #[test]
-    fn test_char_type_from_char() {
-        assert_eq!(CharType::from('a'), CharType::Word);
-        assert_eq!(CharType::from('Z'), CharType::Word);
-        assert_eq!(CharType::from('0'), CharType::Word);
-        assert_eq!(CharType::from('_'), CharType::Word);
-        assert_eq!(CharType::from('.'), CharType::Other);
-        assert_eq!(CharType::from(','), CharType::Other);
-        assert_eq!(CharType::from(';'), CharType::Other);
-        assert_eq!(CharType::from('!'), CharType::Other);
-        assert_eq!(CharType::from('?'), CharType::Other);
-        assert_eq!(CharType::from('['), CharType::Other);
-        assert_eq!(CharType::from('{'), CharType::Other);
-        assert_eq!(CharType::from(' '), CharType::Whitespace);
-        assert_eq!(CharType::from('\t'), CharType::Whitespace);
-        assert_eq!(CharType::from('\u{00A0}'), CharType::Whitespace);
-        assert_eq!(CharType::from('\n'), CharType::Newline);
-        assert_eq!(CharType::from('\r'), CharType::Newline);
-        assert_eq!(CharType::from('汉'), CharType::Other);
-        assert_eq!(CharType::from('é'), CharType::Word);
-        assert_eq!(CharType::from('ä'), CharType::Word);
-        assert_eq!(CharType::from('ö'), CharType::Word);
-        assert_eq!(CharType::from('ü'), CharType::Word);
-        assert_eq!(CharType::from('д'), CharType::Word);
+    fn test_word_char_class_from_char() {
+        assert_eq!(WordCharClass::from('a'), WordCharClass::LatinWord);
+        assert_eq!(WordCharClass::from('Z'), WordCharClass::LatinWord);
+        assert_eq!(WordCharClass::from('0'), WordCharClass::LatinWord);
+        assert_eq!(WordCharClass::from('_'), WordCharClass::LatinWord);
+        assert_eq!(WordCharClass::from('.'), WordCharClass::Punctuation);
+        assert_eq!(WordCharClass::from(','), WordCharClass::Punctuation);
+        assert_eq!(WordCharClass::from(';'), WordCharClass::Punctuation);
+        assert_eq!(WordCharClass::from('!'), WordCharClass::Punctuation);
+        assert_eq!(WordCharClass::from('?'), WordCharClass::Punctuation);
+        assert_eq!(WordCharClass::from('['), WordCharClass::Punctuation);
+        assert_eq!(WordCharClass::from('{'), WordCharClass::Punctuation);
+        assert_eq!(WordCharClass::from('，'), WordCharClass::Punctuation);
+        assert_eq!(WordCharClass::from('。'), WordCharClass::Punctuation);
+        assert_eq!(WordCharClass::from(' '), WordCharClass::Whitespace);
+        assert_eq!(WordCharClass::from('\t'), WordCharClass::Whitespace);
+        assert_eq!(WordCharClass::from('\u{00A0}'), WordCharClass::Whitespace);
+        assert_eq!(WordCharClass::from('\u{3000}'), WordCharClass::Whitespace);
+        assert_eq!(WordCharClass::from('\n'), WordCharClass::Newline);
+        assert_eq!(WordCharClass::from('\r'), WordCharClass::Newline);
+        assert_eq!(WordCharClass::from('汉'), WordCharClass::CjkHan);
+        assert_eq!(WordCharClass::from('あ'), WordCharClass::CjkKana);
+        assert_eq!(WordCharClass::from('ア'), WordCharClass::CjkKana);
+        assert_eq!(WordCharClass::from('한'), WordCharClass::Hangul);
+        assert_eq!(WordCharClass::from('é'), WordCharClass::LatinWord);
+        assert_eq!(WordCharClass::from('ä'), WordCharClass::LatinWord);
+        assert_eq!(WordCharClass::from('ö'), WordCharClass::LatinWord);
+        assert_eq!(WordCharClass::from('ü'), WordCharClass::LatinWord);
+        assert_eq!(WordCharClass::from('д'), WordCharClass::LatinWord);
     }
 
     #[test]
     fn test_word_range_at() {
-        let text =
-            "test text\nabcde 中文🎉 test\nhello[()]\ntest_connector ____\nRope\nrök\ngrande île";
+        let text = "test text\nabcde 中文🎉 test\nhello[()]\ntest_connector ____\nRope\nrök\ngrande île\n今天天气很好，我们去写代码。\n修复bug问题";
+        let mixed_offset = text.find("修复bug问题").unwrap();
+        let cn_offset = text.find("今天天气很好，我们去写代码。").unwrap();
         let tests = [
             (0, Some("test")),
             (4, Some(" ")),
             (10, Some("abcde")),
             (15, Some(" ")),
-            (16, Some("中")),
-            (19, Some("文")),
+            (16, Some("中文")),
+            (19, Some("中文")),
             (22, Some("🎉")),
             (27, Some("test")),
             (37, Some("[")),
@@ -162,6 +104,12 @@ mod tests {
             (62, Some("Rope")),
             (67, Some("rök")),
             (79, Some("île")),
+            (cn_offset, Some("今天天气很好")),
+            (cn_offset + "今天天气很好".len(), Some("，")),
+            (cn_offset + "今天天气很好，".len(), Some("我们去写代码")),
+            (mixed_offset, Some("修复")),
+            (mixed_offset + "修复".len(), Some("bug")),
+            (mixed_offset + "修复bug".len(), Some("问题")),
         ];
 
         for (offset, expected) in tests {

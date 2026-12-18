@@ -85,8 +85,8 @@ impl TextSelector {
         };
 
         let end = offset + char.len_utf8();
-        let prev_chars = text.chars_at(offset).reversed().take(128);
-        let next_chars = text.chars_at(end).take(128);
+        let prev_chars = text.chars_at(offset).reversed();
+        let next_chars = text.chars_at(end);
         Some(word_range_from_chars(offset, char, prev_chars, next_chars))
     }
 }
@@ -109,6 +109,10 @@ mod tests {
             Rope
             rök
             grande île
+            今天天气很好，我们去写代码。
+            修复bug问题
+            こんにちはカタカナ
+            한국어 테스트
             "#
         });
 
@@ -118,8 +122,8 @@ mod tests {
             (1, 0, Some("abcde")),
             (1, 4, Some("abcde")),
             (1, 5, Some(" ")),
-            (1, 6, Some("中")),
-            (1, 9, Some("文")),
+            (1, 6, Some("中文")),
+            (1, 9, Some("中文")),
             (1, 13, Some("🎉")),
             (1, 20, Some("test")),
             (2, 5, Some("[")),
@@ -132,6 +136,16 @@ mod tests {
             (4, 0, Some("Rope")),
             (5, 0, Some("rök")),
             (6, 8, Some("île")),
+            (7, 0, Some("今天天气很好")),
+            (7, "今天天气很好".len(), Some("，")),
+            (7, "今天天气很好，".len(), Some("我们去写代码")),
+            (8, 0, Some("修复")),
+            (8, "修复".len(), Some("bug")),
+            (8, "修复bug".len(), Some("问题")),
+            (9, 0, Some("こんにちは")),
+            (9, "こんにちは".len(), Some("カタカナ")),
+            (10, 0, Some("한국어")),
+            (10, "한국어 ".len(), Some("테스트")),
         ];
 
         for (line, column, expected) in tests {

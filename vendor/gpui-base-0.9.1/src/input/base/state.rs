@@ -2,6 +2,7 @@
 //!
 //! Based on the `Input` example from the `gpui` crate.
 //! https://github.com/zed-industries/zed/blob/main/crates/gpui/examples/input.rs
+use crate::text_boundary::WordCharClass;
 use gpui::TextAlign;
 use gpui::{
     Action, App, AppContext, Bounds, ClipboardItem, Context, Edges, Entity, EntityInputHandler,
@@ -19,7 +20,7 @@ use std::cell::Cell;
 use std::ops::Range;
 use std::rc::Rc;
 use sum_tree::Bias;
-use unicode_segmentation::*;
+use unicode_segmentation::{GraphemeCursor, GraphemeIncomplete};
 
 use super::{
     DiagnosticSet, DisplayMap, FoldPlaceholderRenderer, InlayHint, InputContextMenuCapabilities,
@@ -1097,6 +1098,43 @@ impl<M: InputModeKind> InputBaseState<M> {
     #[inline]
     pub fn is_code_editor(&self) -> bool {
         M::CODE_EDITOR
+    }
+
+    /// Whether the active cursor sits on the first visual row.
+    pub fn is_on_first_visual_row(&self) -> bool {
+        if self.is_single_line() {
+            return true;
+        }
+        let cursor = self.cursor();
+        if self.last_layout.is_some() {
+            let point = self
+                .display_map
+                .offset_to_wrap_display_point_with_affinity(cursor, self.cursor_line_end_affinity);
+            point.row == 0
+        } else {
+            !self.text.slice(0..cursor).chars().any(|c| c == '\n')
+        }
+    }
+
+    /// Whether the active cursor sits on the last visual row.
+    pub fn is_on_last_visual_row(&self) -> bool {
+        if self.is_single_line() {
+            return true;
+        }
+        let cursor = self.cursor();
+        if self.last_layout.is_some() {
+            let total_rows = self.display_map.wrap_row_count().max(1);
+            let point = self
+                .display_map
+                .offset_to_wrap_display_point_with_affinity(cursor, self.cursor_line_end_affinity);
+            point.row + 1 >= total_rows
+        } else {
+            !self
+                .text
+                .slice(cursor..self.text.len())
+                .chars()
+                .any(|c| c == '\n')
+        }
     }
 
     /// Whether the user is allowed to copy the selection out.
@@ -2337,7 +2375,63 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.select_all_cursors_to(|s, sel| s.next_end_of_word_at(sel.cursor_offset()), cx);
     }
 
-    /// Return the start offset of the previous word.
+    fn token_covering_or_ending_at(&self, offset: usize) -> Option<usize> {
+        self.token_spans()
+            .iter()
+            .find(|span| {
+                let range = span.range();
+                range.start < offset && offset <= range.end
+            })
+            .map(|span| span.range().start)
+    }
+
+    fn token_covering_or_starting_at(&self, offset: usize) -> Option<usize> {
+        self.token_spans()
+            .iter()
+            .find(|span| {
+                let range = span.range();
+                range.start <= offset && offset < range.end
+            })
+            .map(|span| span.range().end)
+    }
+
+    fn prev_token_end_before(&self, offset: usize) -> usize {
+        self.token_spans()
+            .iter()
+            .map(|span| span.range().end)
+            .filter(|&end| end <= offset)
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn next_token_start_after(&self, offset: usize) -> usize {
+        self.token_spans()
+            .iter()
+            .map(|span| span.range().start)
+            .find(|&start| start >= offset)
+            .unwrap_or(self.text.len())
+    }
+
+    fn word_char_class_at(&self, char_start: usize, ch: char) -> WordCharClass {
+        if ch == '.' {
+            let has_prev_digit = self
+                .text
+                .chars_at(char_start)
+                .reversed()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit());
+            let has_next_digit = self
+                .text
+                .chars_at(char_start + 1)
+                .next()
+                .is_some_and(|c| c.is_ascii_digit());
+            if has_prev_digit && has_next_digit {
+                return WordCharClass::LatinWord;
+            }
+        }
+        WordCharClass::from(ch)
+    }
+
     /// Return the previous start offset of the word before `offset`.
     pub(super) fn previous_start_of_word_at(&self, offset: usize) -> usize {
         if self.masked {
@@ -2347,21 +2441,73 @@ impl<M: InputModeKind> InputBaseState<M> {
             return 0;
         }
 
-        let offset = self.offset_from_utf16(self.offset_to_utf16(offset));
-        // FIXME: Avoid to_string
-        let left_part = self.text.slice(0..offset).to_string();
+        let offset = self.grapheme_boundary(offset.min(self.text.len()), Bias::Left);
+        if offset == 0 {
+            return 0;
+        }
+        if let Some(token_start) = self.token_covering_or_ending_at(offset) {
+            return self.grapheme_boundary(token_start, Bias::Left);
+        }
 
-        let target = UnicodeSegmentation::split_word_bound_indices(left_part.as_str())
-            .rfind(|(_, s)| !s.trim_start().is_empty())
-            .map(|(i, word)| {
-                let member_start = self
-                    .member_access_dots(word)
-                    .next_back()
-                    .map_or(0, |dot| dot + 1);
-                i + member_start
-            })
-            .unwrap_or(0);
-        self.grapheme_boundary(target, Bias::Left)
+        if let Some(prev_ch) = self.text.chars_at(offset).reversed().next() {
+            if prev_ch == '\n' {
+                let mut target = offset - 1;
+                if target > 0 && self.text.chars_at(target).reversed().next() == Some('\r') {
+                    target -= 1;
+                }
+                return target;
+            }
+            if prev_ch == '\r' {
+                return offset - 1;
+            }
+        }
+
+        let min_offset = self.prev_token_end_before(offset);
+        let mut pos = offset;
+        for ch in self.text.chars_at(offset).reversed() {
+            let next_pos = pos - ch.len_utf8();
+            if next_pos < min_offset || WordCharClass::from(ch) != WordCharClass::Whitespace {
+                break;
+            }
+            pos = next_pos;
+        }
+
+        if pos == 0 {
+            return 0;
+        }
+        if let Some(prev_ch) = self.text.chars_at(pos).reversed().next()
+            && WordCharClass::from(prev_ch) == WordCharClass::Newline
+        {
+            return pos;
+        }
+        if let Some(token_start) = self.token_covering_or_ending_at(pos) {
+            return self.grapheme_boundary(token_start, Bias::Left);
+        }
+
+        let min_offset = self.prev_token_end_before(pos);
+        let mut iter = self.text.chars_at(pos).reversed();
+        let Some(first_ch) = iter.next() else {
+            return 0;
+        };
+        let first_start = pos - first_ch.len_utf8();
+        if first_start < min_offset {
+            return pos;
+        }
+        let target_class = self.word_char_class_at(first_start, first_ch);
+        pos = first_start;
+
+        for ch in iter {
+            let next_pos = pos - ch.len_utf8();
+            if next_pos < min_offset {
+                break;
+            }
+            if self.word_char_class_at(next_pos, ch) != target_class {
+                break;
+            }
+            pos = next_pos;
+        }
+
+        self.grapheme_boundary(pos, Bias::Left)
     }
 
     /// Return the next end offset of the word after `offset`.
@@ -2371,28 +2517,74 @@ impl<M: InputModeKind> InputBaseState<M> {
             return self.text.len();
         }
 
-        let offset = self.offset_from_utf16(self.offset_to_utf16(offset));
-        let right_part = self.text.slice(offset..self.text.len()).to_string();
+        let len = self.text.len();
+        let offset = self.grapheme_boundary(offset.min(len), Bias::Left);
+        if offset >= len {
+            return len;
+        }
+        if let Some(token_end) = self.token_covering_or_starting_at(offset) {
+            return self.grapheme_boundary(token_end, Bias::Right);
+        }
 
-        let target = UnicodeSegmentation::split_word_bound_indices(right_part.as_str())
-            .find(|(_, s)| !s.trim_start().is_empty())
-            .map(|(i, word)| {
-                offset + i + self.member_access_dots(word).next().unwrap_or(word.len())
-            })
-            .unwrap_or(self.text.len());
-        self.grapheme_boundary(target, Bias::Right)
-    }
+        if let Some(next_ch) = self.text.chars_at(offset).next() {
+            if next_ch == '\r' {
+                let mut target = offset + 1;
+                if target < len && self.text.chars_at(target).next() == Some('\n') {
+                    target += 1;
+                }
+                return target;
+            }
+            if next_ch == '\n' {
+                return offset + 1;
+            }
+        }
 
-    /// UAX word segments can contain dots in both identifiers and decimal numbers.
-    /// Retain decimal segments and put a boundary before member names in code.
-    fn member_access_dots<'a>(&self, word: &'a str) -> impl DoubleEndedIterator<Item = usize> + 'a {
-        let code_editor = self.is_code_editor();
-        word.match_indices('.').filter_map(move |(dot, _)| {
-            (code_editor
-                && dot > 0
-                && word[dot + 1..].starts_with(|ch: char| ch.is_alphabetic() || ch == '_'))
-            .then_some(dot)
-        })
+        let max_offset = self.next_token_start_after(offset);
+        let mut pos = offset;
+        for ch in self.text.chars_at(offset) {
+            let next_pos = pos + ch.len_utf8();
+            if next_pos > max_offset || WordCharClass::from(ch) != WordCharClass::Whitespace {
+                break;
+            }
+            pos = next_pos;
+        }
+
+        if pos >= len {
+            return len;
+        }
+        if let Some(next_ch) = self.text.chars_at(pos).next()
+            && WordCharClass::from(next_ch) == WordCharClass::Newline
+        {
+            return pos;
+        }
+        if let Some(token_end) = self.token_covering_or_starting_at(pos) {
+            return self.grapheme_boundary(token_end, Bias::Right);
+        }
+
+        let max_offset = self.next_token_start_after(pos);
+        let mut iter = self.text.chars_at(pos);
+        let Some(first_ch) = iter.next() else {
+            return len;
+        };
+        let first_end = pos + first_ch.len_utf8();
+        if first_end > max_offset {
+            return pos;
+        }
+        let target_class = self.word_char_class_at(pos, first_ch);
+        pos = first_end;
+
+        for ch in iter {
+            let next_pos = pos + ch.len_utf8();
+            if next_pos > max_offset {
+                break;
+            }
+            if self.word_char_class_at(pos, ch) != target_class {
+                break;
+            }
+            pos = next_pos;
+        }
+
+        self.grapheme_boundary(pos, Bias::Right)
     }
 
     /// Get start of line byte offset for the given `offset`.
@@ -2407,7 +2599,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         let row = self.text.offset_to_point(offset).row;
         let logical_start = self.text.line_start_offset(row);
 
-        if self.soft_wrap && self.is_code_editor() {
+        if self.soft_wrap && self.is_multi_line() {
             let wrap_point = self
                 .display_map
                 .offset_to_wrap_display_point_with_affinity(offset, line_end_affinity);
@@ -2437,7 +2629,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         let logical_start = self.text.line_start_offset(row);
         let logical_end = self.text.line_end_offset(row);
 
-        if self.soft_wrap && self.is_code_editor() {
+        if self.soft_wrap && self.is_multi_line() {
             // Use the row the caret is drawn on: at a wrap boundary the raw offset would name
             // the next row, and a second End press would keep walking down instead of falling
             // through to the logical line end.
@@ -2860,10 +3052,10 @@ impl<M: InputModeKind> InputBaseState<M> {
     }
 
     /// Compute the soft-tab backspace deletion range before `offset` when inside
-    /// leading indentation of a code editor configured with space indentation.
+    /// leading indentation of a multi-line input configured with space indentation.
     pub fn soft_tab_backspace_range(&self, offset: usize) -> Option<Range<usize>> {
         let tab = self.mode.tab_size();
-        if !self.is_code_editor() || tab.hard_tabs || tab.tab_size <= 1 {
+        if !self.is_multi_line() || self.find_field || tab.hard_tabs || tab.tab_size <= 1 {
             return None;
         }
         if offset > self.text.len() || !self.text.is_char_boundary(offset) {
@@ -3078,7 +3270,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         let mut soft_tab_ranges: Vec<(usize, Range<usize>)> = Vec::new();
         let mut all_soft_tab = false;
         let mut any_multi_space = false;
-        if self.is_code_editor() {
+        if self.is_multi_line() && !self.find_field {
             let collapsed: Vec<usize> = self
                 .selections
                 .iter()
@@ -3194,7 +3386,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             true,
             EditIntent::Atomic,
             |s, offset| {
-                if s.is_code_editor() {
+                if s.is_multi_line() && !s.find_field {
                     let row = s.text.offset_to_point(offset).row;
                     let start = s.text.line_start_offset(row);
                     let end = s.line_content_end(row);
@@ -3229,7 +3421,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         if self.source_editor.is_some()
             || self.ime_marked_range.is_some()
             || !self.is_editable()
-            || !self.mode.is_smart_indent()
+            || (self.is_code_editor() && !self.mode.is_smart_indent())
         {
             return None;
         }
@@ -3300,6 +3492,13 @@ impl<M: InputModeKind> InputBaseState<M> {
                 !self.submit_on_enter || action.shift
             };
 
+        let trigger_newline_edit = !action.secondary
+            && if self.submit_on_enter {
+                action.shift
+            } else {
+                !action.shift
+            };
+
         if insert_newline {
             if !self.selections.is_single() {
                 // Insert a newline (with per-line indent, Markdown continuation, or bracket split) at every cursor.
@@ -3313,9 +3512,7 @@ impl<M: InputModeKind> InputBaseState<M> {
 
                 for sel in &selections {
                     if self.is_code_editor() && sel.is_empty() {
-                        if !action.shift
-                            && !action.secondary
-                            && let Some(edit) = self.newline_edit_at(sel.start)
+                        if trigger_newline_edit && let Some(edit) = self.newline_edit_at(sel.start)
                         {
                             if let Some(marker) = edit.empty_marker
                                 && !edits
@@ -3386,8 +3583,7 @@ impl<M: InputModeKind> InputBaseState<M> {
                     cx,
                 );
                 self.pause_blink_cursor(cx);
-            } else if !action.shift
-                && !action.secondary
+            } else if trigger_newline_edit
                 && self.active_selection().is_empty()
                 && let Some(edit) = self.newline_edit_at(self.cursor())
             {
@@ -8149,8 +8345,12 @@ impl<M: InputModeKind> Render for InputBaseState<M> {
         // `Self` is concrete enough to name its own entity type.
         M::register_actions(element, &entity, window)
             .when(self.line_commands && self.is_editable(), |this| {
-                this.key_context("Input mode=editor LineCommands")
-                    .on_action(window.listener_for(&entity, InputBaseState::edit_lines))
+                this.key_context(if M::CODE_EDITOR {
+                    "Input mode=editor LineCommands"
+                } else {
+                    "Input LineCommands"
+                })
+                .on_action(window.listener_for(&entity, InputBaseState::edit_lines))
             })
             .test_support()
             .track_focus(&self.focus_handle)
@@ -16599,6 +16799,22 @@ impl<M: crate::input::MultiLineMode> InputBaseState<M> {
         cx.notify();
     }
 
+    /// Provide a synchronous edit for the primary newline action (`Enter`, or `Shift+Enter`
+    /// when `submit_on_enter` is enabled) at a single caret. The edit uses pre-edit byte
+    /// offsets and places the caret after the replacement.
+    pub fn set_newline_edit_handler(
+        &mut self,
+        handler: impl Fn(&Rope, usize) -> Option<NewlineEdit> + 'static,
+    ) {
+        self.newline_edit_handler = Some(Box::new(handler));
+    }
+
+    /// Enable keyboard commands for deleting, duplicating, moving, and commenting lines.
+    pub fn line_commands(mut self) -> Self {
+        self.line_commands = true;
+        self
+    }
+
     /// Set the soft wrap mode, default is true.
     #[doc(hidden)]
     pub fn soft_wrap(mut self, wrap: bool) -> Self {
@@ -16713,15 +16929,6 @@ impl InputBaseState<crate::input::TextareaMode> {
 
 /// Methods that only a source-code editor offers.
 impl InputBaseState<crate::input::EditorMode> {
-    /// Provide a synchronous edit for plain Enter at a single caret. The edit
-    /// uses pre-edit byte offsets and places the caret after the replacement.
-    pub fn set_newline_edit_handler(
-        &mut self,
-        handler: impl Fn(&Rope, usize) -> Option<NewlineEdit> + 'static,
-    ) {
-        self.newline_edit_handler = Some(Box::new(handler));
-    }
-
     /// Install a callback for the logical lines laid out in the viewport and their revision.
     /// The callback runs during layout while the editor state is borrowed.
     pub fn set_viewport_observer(&mut self, observer: impl Fn(&[usize], u64, &App) + 'static) {
@@ -16838,12 +17045,6 @@ impl InputBaseState<crate::input::EditorMode> {
     /// Enable whole-line copy, cut, and paste when the editable editor has no selection.
     pub fn line_clipboard(mut self) -> Self {
         self.line_clipboard = true;
-        self
-    }
-
-    /// Enable keyboard commands for deleting, duplicating, moving and commenting source lines.
-    pub fn line_commands(mut self) -> Self {
-        self.line_commands = true;
         self
     }
 

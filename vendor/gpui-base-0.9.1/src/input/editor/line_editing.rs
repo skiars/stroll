@@ -86,7 +86,11 @@ impl<M: InputModeKind> InputBaseState<M> {
             Operation::Move(direction) => self.move_lines(&runs, direction, window, cx),
             Operation::ToggleComment => self.toggle_line_comments(&runs, window, cx),
         }
-        self.reveal_after_interactive_edit(revision);
+        if self.is_code_editor() {
+            self.reveal_after_interactive_edit(revision);
+        } else if self.document_revision != revision {
+            self.scroll_to(self.cursor(), None, cx);
+        }
     }
 
     pub(super) fn selected_line_runs(&self) -> Vec<Range<usize>> {
@@ -280,6 +284,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         cx: &mut Context<Self>,
     ) {
         let Some(config) = self.mode.language_config() else {
+            cx.propagate();
             return;
         };
         let Some(marker) = &config.line_comment else {

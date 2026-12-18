@@ -61,7 +61,9 @@ impl LayoutMode {
     pub(super) fn is_indentable(&self) -> bool {
         matches!(
             self,
-            LayoutMode::PlainText { .. } | LayoutMode::CodeEditor { .. }
+            LayoutMode::PlainText { .. }
+                | LayoutMode::AutoGrow { .. }
+                | LayoutMode::CodeEditor { .. }
         )
     }
 
@@ -185,6 +187,18 @@ impl<M: InputModeKind> InputBaseState<M> {
             || M::accept_inline_completion(self, window, cx)
         {
             self.reveal_after_interactive_edit(revision);
+            return;
+        }
+        if self.is_editable()
+            && self.is_multi_line()
+            && self.mode.is_indentable()
+            && self.selections.is_single()
+            && self.active_selection().is_empty()
+            && self
+                .newline_edit_at(self.cursor())
+                .is_some_and(|edit| edit.empty_marker.is_some())
+        {
+            self.indent(true, window, cx);
             return;
         }
         self.indent(false, window, cx);

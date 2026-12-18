@@ -316,7 +316,7 @@ impl<M: InputModeKind> InputBaseState<M> {
                 };
                 let anchor =
                     anchor.or_else(|| s.preferred_column_for_with_affinity(effective, affinity));
-                let (offset, affinity) = if collapse && s.is_code_editor() {
+                let (offset, affinity) = if collapse {
                     s.vertical_target_or_document_edge(effective, anchor, affinity, move_lines)
                 } else {
                     s.vertical_target(effective, anchor, affinity, move_lines)
