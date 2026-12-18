@@ -1701,12 +1701,7 @@ fn agent_panel_at_completion_enter_accepts_and_next_enter_sends() -> Result<()> 
             && visual.update(|_, cx| {
                 let ws = workspace.read(cx);
                 ws.agent_panel.composer_input.read(cx).value().as_str() == "check src/lib.rs "
-                    && ws
-                        .agent_panel
-                        .attachments
-                        .contains(&super::ContextAttachment::File {
-                            path: "src/lib.rs".into(),
-                        })
+                    && ws.agent_panel.attachments.is_empty()
                     && ws.agent_panel.transcript.is_empty()
             })
     })?;
@@ -1726,7 +1721,7 @@ fn agent_panel_at_completion_enter_accepts_and_next_enter_sends() -> Result<()> 
             })
     })?;
 
-    // Type `alp` and accept `src/alpha.rs ` with Enter -> removes `@`, adds chip, inserts path without sending
+    // Type `alp` and accept `src/alpha.rs ` with Enter -> removes `@`, inserts path without adding chip or sending
     visual.simulate_input("alp");
     wait(visual, "second at completion open", |visual| {
         visual.debug_bounds("agent-at-completion-popup").is_some()
@@ -1741,12 +1736,7 @@ fn agent_panel_at_completion_enter_accepts_and_next_enter_sends() -> Result<()> 
                     let ws = workspace.read(cx);
                     ws.agent_panel.composer_input.read(cx).value().as_str()
                         == "check src/lib.rs src/alpha.rs "
-                        && ws
-                            .agent_panel
-                            .attachments
-                            .contains(&super::ContextAttachment::File {
-                                path: "src/alpha.rs".into(),
-                            })
+                        && ws.agent_panel.attachments.is_empty()
                         && ws.agent_panel.transcript.is_empty()
                 })
         },
@@ -8089,12 +8079,7 @@ fn agent_panel_preserves_draft_on_starting_and_rejected_prompt_plus_ui_polish() 
                     let ws = workspace.read(cx);
                     ws.agent_panel.composer_input.read(cx).value().as_str()
                         == "src/workspace/agent_panel/mod.rs "
-                        && ws
-                            .agent_panel
-                            .attachments
-                            .contains(&super::ContextAttachment::File {
-                                path: "src/workspace/agent_panel/mod.rs".into(),
-                            })
+                        && ws.agent_panel.attachments.is_empty()
                 })
         },
     )?;
@@ -9533,7 +9518,7 @@ fn agent_panel_at_completion_cjk_email_dir_and_blur() -> Result<()> {
         })
     })?;
 
-    // CJK prefix without space triggers `@` completion; accepting removes `@` and adds file chip.
+    // CJK prefix without space triggers `@` completion; accepting replaces `@` with path text without adding chip.
     visual.simulate_input("帮我看看@alp");
     wait(visual, "CJK @ completion popup open", |visual| {
         visual.debug_bounds("agent-at-completion-popup").is_some()
@@ -9544,12 +9529,7 @@ fn agent_panel_at_completion_cjk_email_dir_and_blur() -> Result<()> {
             && visual.update(|_, cx| {
                 let ws = workspace.read(cx);
                 ws.agent_panel.composer_input.read(cx).value().as_str() == "帮我看看src/alpha.rs "
-                    && ws
-                        .agent_panel
-                        .attachments
-                        .contains(&super::ContextAttachment::File {
-                            path: "src/alpha.rs".into(),
-                        })
+                    && ws.agent_panel.attachments.is_empty()
             })
     })?;
 
@@ -9650,7 +9630,7 @@ fn agent_panel_drag_and_drop_tree_tab_and_external_paths() -> Result<()> {
 
     let agent_center = visual.debug_bounds("agent-panel").unwrap().center();
 
-    // 1. Real mouse drag from file tree row -> Agent panel inserts path + adds File chip.
+    // 1. Real mouse drag from file tree row -> Agent panel inserts path without adding File chip.
     let tree_center = visual
         .debug_bounds("workspace-tree-row:README.md")
         .unwrap()
@@ -9686,16 +9666,11 @@ fn agent_panel_drag_and_drop_tree_tab_and_external_paths() -> Result<()> {
                 .read(cx)
                 .value()
                 .contains("README.md ")
-                && ws
-                    .agent_panel
-                    .attachments
-                    .contains(&super::ContextAttachment::File {
-                        path: "README.md".into(),
-                    })
+                && ws.agent_panel.attachments.is_empty()
         })
     })?;
 
-    // 2. Real mouse drag from editor tab -> Agent panel inserts path + adds File chip.
+    // 2. Real mouse drag from editor tab -> Agent panel inserts path without adding File chip.
     let tab_center = visual
         .debug_bounds("select-tab:src/lib.rs")
         .unwrap()
@@ -9731,16 +9706,13 @@ fn agent_panel_drag_and_drop_tree_tab_and_external_paths() -> Result<()> {
                 .read(cx)
                 .value()
                 .contains("src/lib.rs ")
-                && ws
-                    .agent_panel
-                    .attachments
-                    .contains(&super::ContextAttachment::File {
-                        path: "src/lib.rs".into(),
-                    })
+                && ws.agent_panel.attachments.is_empty()
         })
     })?;
 
-    // 3. ExternalPaths drop on agent-panel must add chip & text, and NOT bubble to file_drop_area.
+    // 3. ExternalPaths drop on local agent-panel inserts paths (including local images) without chips, and does NOT bubble to file_drop_area.
+    let ext_png_display =
+        crate::paths::display(&crate::repository::canonical_local_file(&ext_png)?);
     let open_files_before = visual.update(|_, cx| workspace.read(cx).files.len());
     let paths = ExternalPaths(vec![root.join("src/alpha.rs"), ext_png.clone()].into());
     visual.simulate_event(FileDropEvent::Entered {
@@ -9756,22 +9728,10 @@ fn agent_panel_drag_and_drop_tree_tab_and_external_paths() -> Result<()> {
         |visual| {
             visual.update(|window, cx| {
                 let ws = workspace.read(cx);
-                ws.agent_panel
-                    .composer_input
-                    .read(cx)
-                    .value()
-                    .contains("src/alpha.rs ")
-                    && ws
-                        .agent_panel
-                        .attachments
-                        .contains(&super::ContextAttachment::File {
-                            path: "src/alpha.rs".into(),
-                        })
-                    && ws
-                        .agent_panel
-                        .attachments
-                        .iter()
-                        .any(|att| matches!(att, super::ContextAttachment::Image { .. }))
+                let value = ws.agent_panel.composer_input.read(cx).value();
+                value.contains("src/alpha.rs ")
+                    && value.contains(&format!("{ext_png_display} "))
+                    && ws.agent_panel.attachments.is_empty()
                     && ws.agent_panel_focused(window, cx)
             })
         },
@@ -9910,12 +9870,7 @@ fn agent_panel_docs_view_panel_and_docs_tree_drag() -> Result<()> {
                     .read(cx)
                     .value()
                     .contains("README.md ")
-                && ws
-                    .agent_panel
-                    .attachments
-                    .contains(&super::ContextAttachment::File {
-                        path: "README.md".into(),
-                    })
+                && ws.agent_panel.attachments.is_empty()
         })
     })?;
 
@@ -10071,12 +10026,7 @@ fn agent_panel_git_view_panel_tree_drag_and_vim_navigation() -> Result<()> {
                     .read(cx)
                     .value()
                     .contains("src/lib.rs ")
-                && ws
-                    .agent_panel
-                    .attachments
-                    .contains(&super::ContextAttachment::File {
-                        path: "src/lib.rs".into(),
-                    })
+                && ws.agent_panel.attachments.is_empty()
         })
     })?;
 
@@ -10122,12 +10072,7 @@ fn agent_panel_git_view_panel_tree_drag_and_vim_navigation() -> Result<()> {
                         .read(cx)
                         .value()
                         .contains("src/ ")
-                    && ws
-                        .agent_panel
-                        .attachments
-                        .contains(&super::ContextAttachment::File {
-                            path: "src/".into(),
-                        })
+                    && ws.agent_panel.attachments.is_empty()
             })
         },
     )?;

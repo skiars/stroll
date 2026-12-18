@@ -1689,7 +1689,7 @@ impl Workspace {
         {
             display.push('/');
         }
-        self.attach_and_insert_agent_path(display, window, cx);
+        self.insert_agent_path(display, window, cx);
     }
 
     pub(super) fn drop_tab_path_in_agent(
@@ -1706,7 +1706,7 @@ impl Workspace {
             return;
         };
         let display = self.agent_display_path(path);
-        self.attach_and_insert_agent_path(display, window, cx);
+        self.insert_agent_path(display, window, cx);
     }
 
     pub(in crate::workspace) fn agent_composer_accepts_image_paste(
@@ -1789,6 +1789,7 @@ impl Workspace {
             return;
         }
         let repo = self.repository.clone();
+        let is_remote = repo.as_ref().is_some_and(|repo| repo.ssh.is_some());
         let mut seen = std::collections::BTreeSet::new();
         for original in paths.paths() {
             let resolved = match &repo {
@@ -1798,7 +1799,8 @@ impl Workspace {
                 _ => crate::repository::canonical_local_file(original),
             };
             let path = resolved.unwrap_or_else(|_| crate::paths::simplified(original));
-            if path.is_absolute()
+            if is_remote
+                && path.is_absolute()
                 && crate::image_viewer::is_image(original)
                 && let Some(fmt) = crate::image_viewer::format(original)
                 && fmt != gpui::ImageFormat::Svg
@@ -1826,12 +1828,12 @@ impl Workspace {
                 display.push('/');
             }
             if seen.insert(display.clone()) {
-                self.attach_and_insert_agent_path(display, window, cx);
+                self.insert_agent_path(display, window, cx);
             }
         }
     }
 
-    pub(super) fn attach_and_insert_agent_path(
+    pub(super) fn insert_agent_path(
         &mut self,
         path: String,
         window: &mut Window,
@@ -1840,10 +1842,6 @@ impl Workspace {
         let path = path.trim().trim_start_matches("./").to_owned();
         if path.is_empty() {
             return;
-        }
-        let attachment = ContextAttachment::File { path: path.clone() };
-        if !self.agent_panel.attachments.contains(&attachment) {
-            self.agent_panel.attachments.push(attachment);
         }
         let (value, range) = {
             let state = self.agent_panel.composer_input.read(cx);

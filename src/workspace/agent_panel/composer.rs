@@ -818,10 +818,6 @@ impl Workspace {
 
         let insertion = match chosen {
             CompletionCandidate::File { path, .. } => {
-                let attachment = ContextAttachment::File { path: path.clone() };
-                if !self.agent_panel.attachments.contains(&attachment) {
-                    self.agent_panel.attachments.push(attachment);
-                }
                 if current[end..]
                     .chars()
                     .next()
