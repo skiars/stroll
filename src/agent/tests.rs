@@ -5628,4 +5628,919 @@ for raw in sys.stdin.buffer:
                 .is_none()
         );
     }
+
+    #[test]
+    fn acp_process_pool_multiplexes_across_cwds_and_isolates_sessions() {
+        use crate::agent::acp::AcpEndpointKey;
+        use crate::remote::SshTarget;
+
+        // Verify AcpEndpointKey distinguishes distinct SSH destinations.
+        let local_key = AcpEndpointKey::from_endpoint(&AgentEndpoint::Local);
+        assert_eq!(local_key, AcpEndpointKey::Local);
+        let target_a = SshTarget {
+            host: "alice@example.com".into(),
+            port: None,
+            path: PathBuf::from("/repo-a"),
+        };
+        let target_b = SshTarget {
+            host: "bob@example.com".into(),
+            port: None,
+            path: PathBuf::from("/repo-a"),
+        };
+        let target_c = SshTarget {
+            host: "alice@example.com".into(),
+            port: Some(2222),
+            path: PathBuf::from("/repo-a"),
+        };
+        assert_ne!(
+            AcpEndpointKey::Remote {
+                user: Some("alice".into()),
+                host: "example.com".into(),
+                port: None,
+            },
+            AcpEndpointKey::Remote {
+                user: Some("bob".into()),
+                host: "example.com".into(),
+                port: None,
+            }
+        );
+        assert_ne!(
+            AcpEndpointKey::Remote {
+                user: Some("alice".into()),
+                host: "example.com".into(),
+                port: None,
+            },
+            AcpEndpointKey::Remote {
+                user: Some("alice".into()),
+                host: "example.com".into(),
+                port: Some(2222),
+            }
+        );
+        assert_eq!(target_a.host, "alice@example.com");
+        assert_eq!(target_b.host, "bob@example.com");
+        assert_eq!(target_c.port, Some(2222));
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo_a = dir.path().join("repo-a");
+        let repo_b = dir.path().join("repo-b");
+        fs::create_dir_all(&repo_a).unwrap();
+        fs::create_dir_all(&repo_b).unwrap();
+        let log_path = dir.path().join("pool-log.jsonl");
+        let pid_path = dir.path().join("pool-pids.txt");
+
+        let script_path = write_python_script(
+            dir.path(),
+            "mock_acp_pool.py",
+            r#"#!/usr/bin/env python3
+import json
+import os
+import sys
+
+log_path = os.environ["MOCK_POOL_LOG"]
+pid_path = os.environ["MOCK_POOL_PIDS"]
+
+with open(pid_path, "a", encoding="utf-8") as f:
+    f.write(f"{os.getpid()}\n")
+
+def log(msg):
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(msg) + "\n")
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+session_seq = 0
+sessions = {}
+
+for raw in sys.stdin.buffer:
+    line = raw.decode("utf-8").rstrip("\r\n")
+    if not line:
+        continue
+    msg = json.loads(line)
+    log(msg)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+
+    if method == "initialize":
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {
+                    "loadSession": True,
+                    "sessionCapabilities": {"list": {}, "close": {}},
+                },
+                "authMethods": [],
+            },
+        })
+    elif method == "session/new":
+        session_seq += 1
+        sid = f"pool-sess-{session_seq}"
+        cwd = params.get("cwd", "")
+        sessions[sid] = cwd
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": sid}})
+    elif method == "session/list":
+        cwd = params.get("cwd", "")
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "sessions": [
+                    {
+                        "sessionId": f"listed-{os.path.basename(cwd)}",
+                        "cwd": cwd,
+                        "title": f"Session for {os.path.basename(cwd)}",
+                        "updatedAt": "2026-01-01T10:00:00Z",
+                    }
+                ]
+            },
+        })
+    elif method == "session/prompt":
+        sid = params.get("sessionId")
+        cwd = sessions.get(sid, "")
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": f"reply:{sid}:{os.path.basename(cwd)}"},
+                },
+            },
+        })
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+    elif method == "session/close":
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {}})
+"#,
+        );
+
+        let mut env = BTreeMap::new();
+        env.insert(
+            "MOCK_POOL_LOG".into(),
+            log_path.to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "MOCK_POOL_PIDS".into(),
+            pid_path.to_string_lossy().into_owned(),
+        );
+        let profile = AgentProfile {
+            id: "acp-pool".into(),
+            label: "ACP Pool".into(),
+            protocol: AgentProtocol::Acp,
+            command: script_path.to_string_lossy().into_owned(),
+            args: Vec::new(),
+            env,
+        };
+
+        let hub = ProjectAgentHub::new();
+        let handle_a = hub
+            .start_session(
+                repo_a.clone(),
+                AgentEndpoint::Local,
+                AgentLaunch {
+                    repository: repo_a.clone(),
+                    cwd: repo_a.clone(),
+                    profile: profile.clone(),
+                    session_path: None,
+                },
+            )
+            .unwrap();
+        let handle_b = hub
+            .start_session(
+                repo_b.clone(),
+                AgentEndpoint::Local,
+                AgentLaunch {
+                    repository: repo_b.clone(),
+                    cwd: repo_b.clone(),
+                    profile,
+                    session_path: None,
+                },
+            )
+            .unwrap();
+
+        let events_a = handle_a.driver.events();
+        let events_b = handle_b.driver.events();
+
+        let sid_a = recv_until(&events_a, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready { state, .. } => state.session_id.clone(),
+            _ => None,
+        });
+        recv_until(&events_a, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::ForkMessagesUpdated(_) => Some(()),
+            _ => None,
+        });
+        let sid_b = recv_until(&events_b, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready { state, .. } => state.session_id.clone(),
+            _ => None,
+        });
+        recv_until(&events_b, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::ForkMessagesUpdated(_) => Some(()),
+            _ => None,
+        });
+        assert_ne!(sid_a, sid_b);
+
+        // Prompts route session/update exclusively to the matching slot.
+        handle_a
+            .driver
+            .send(AgentCommand::Prompt {
+                text: "hi a".into(),
+                delivery: DeliveryMode::Normal,
+                images: Vec::new(),
+            })
+            .unwrap();
+        let reply_a = recv_until(&events_a, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::MessageEnded {
+                item: TranscriptItem::Assistant { blocks, .. },
+            } => blocks.iter().find_map(|b| match b {
+                AssistantBlock::Text { text } => Some(text.clone()),
+                _ => None,
+            }),
+            _ => None,
+        });
+        assert_eq!(reply_a, format!("reply:{sid_a}:repo-a"));
+        assert!(
+            events_b.try_recv().is_err(),
+            "slot B must not receive slot A updates"
+        );
+
+        // ListSessions isolates cwd per slot.
+        handle_a.driver.send(AgentCommand::ListSessions).unwrap();
+        handle_b.driver.send(AgentCommand::ListSessions).unwrap();
+        let list_a = recv_until(&events_a, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::SessionsListed { sessions, .. } => Some(sessions.clone()),
+            _ => None,
+        });
+        let list_b = recv_until(&events_b, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::SessionsListed { sessions, .. } => Some(sessions.clone()),
+            _ => None,
+        });
+        assert_eq!(list_a[0].id, "listed-repo-a");
+        assert_eq!(list_b[0].id, "listed-repo-b");
+
+        // Shutting down slot A keeps the shared host warm for slot B.
+        handle_a.driver.send(AgentCommand::Shutdown).unwrap();
+        drop(handle_a);
+
+        handle_b
+            .driver
+            .send(AgentCommand::Prompt {
+                text: "hi b".into(),
+                delivery: DeliveryMode::Normal,
+                images: Vec::new(),
+            })
+            .unwrap();
+        let reply_b = recv_until(&events_b, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::MessageEnded {
+                item: TranscriptItem::Assistant { blocks, .. },
+            } => blocks.iter().find_map(|b| match b {
+                AssistantBlock::Text { text } => Some(text.clone()),
+                _ => None,
+            }),
+            _ => None,
+        });
+        assert_eq!(reply_b, format!("reply:{sid_b}:repo-b"));
+
+        // Verify only one OS process was spawned and initialize ran once.
+        let pids: Vec<String> = fs::read_to_string(&pid_path)
+            .unwrap()
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert_eq!(
+            pids.len(),
+            1,
+            "expected exactly 1 pooled ACP process: {pids:?}"
+        );
+
+        hub.shutdown_pooled_processes();
+
+        let logged: Vec<Value> = fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .collect();
+        let init_count = logged
+            .iter()
+            .filter(|v| v.get("method").and_then(Value::as_str) == Some("initialize"))
+            .count();
+        assert_eq!(init_count, 1);
+        let closed_sids: Vec<&str> = logged
+            .iter()
+            .filter(|v| v.get("method").and_then(Value::as_str) == Some("session/close"))
+            .filter_map(|v| v["params"]["sessionId"].as_str())
+            .collect();
+        assert!(closed_sids.contains(&sid_a.as_str()), "{closed_sids:?}");
+        assert!(closed_sids.contains(&sid_b.as_str()), "{closed_sids:?}");
+    }
+
+    #[test]
+    fn acp_standalone_close_session_then_shutdown_delivers_close_rpc() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let log_path = dir.path().join("close-shutdown-log.jsonl");
+        let script_path = write_python_script(
+            dir.path(),
+            "mock_acp_close_race.py",
+            r#"#!/usr/bin/env python3
+import json
+import os
+import sys
+
+log_path = os.environ["MOCK_ACP_LOG"]
+
+def log(msg):
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(msg) + "\n")
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin.buffer:
+    line = raw.decode("utf-8").rstrip("\r\n")
+    if not line:
+        continue
+    msg = json.loads(line)
+    log(msg)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {"sessionCapabilities": {"close": {}}},
+                "authMethods": [],
+            },
+        })
+    elif method == "session/new":
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": "standalone-s1"}})
+    elif method == "session/close":
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {}})
+"#,
+        );
+
+        let mut env = BTreeMap::new();
+        env.insert(
+            "MOCK_ACP_LOG".into(),
+            log_path.to_string_lossy().into_owned(),
+        );
+        let driver = AgentEndpoint::Local
+            .start_driver(AgentLaunch {
+                repository: repo.clone(),
+                cwd: repo,
+                profile: AgentProfile {
+                    id: "acp-close-race".into(),
+                    label: "ACP Close Race".into(),
+                    protocol: AgentProtocol::Acp,
+                    command: script_path.to_string_lossy().into_owned(),
+                    args: Vec::new(),
+                    env,
+                },
+                session_path: None,
+            })
+            .unwrap();
+        let events = driver.events();
+        let sid = recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready { state, .. } => state.session_id.clone(),
+            _ => None,
+        });
+
+        driver
+            .send(AgentCommand::CloseSession {
+                session_id: sid.clone(),
+            })
+            .unwrap();
+        driver.send(AgentCommand::Shutdown).unwrap();
+        drop(driver);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_close = false;
+        while Instant::now() < deadline {
+            let logged = fs::read_to_string(&log_path).unwrap_or_default();
+            if logged.lines().any(|line| {
+                serde_json::from_str::<Value>(line).is_ok_and(|v| {
+                    v.get("method").and_then(Value::as_str) == Some("session/close")
+                        && v["params"]["sessionId"].as_str() == Some(sid.as_str())
+                })
+            }) {
+                saw_close = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(saw_close, "expected session/close before standalone exit");
+    }
+
+    #[test]
+    fn acp_prompt_rejected_rolls_back_optimistic_user_message_and_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let script_path = write_python_script(
+            dir.path(),
+            "mock_acp_rollback.py",
+            r#"#!/usr/bin/env python3
+import json
+import sys
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin.buffer:
+    line = raw.decode("utf-8").rstrip("\r\n")
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"protocolVersion": 1, "agentCapabilities": {}, "authMethods": []},
+        })
+    elif method == "session/new":
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": "rb-s1"}})
+    elif method == "session/prompt":
+        prompt_blocks = params.get("prompt", [])
+        text = " ".join(b.get("text", "") for b in prompt_blocks if b.get("type") == "text")
+        if text == "fail-me":
+            emit({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": "Rejected turn"},
+            })
+        else:
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "rb-s1",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "Accepted"},
+                    },
+                },
+            })
+            emit({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+"#,
+        );
+
+        let driver = AgentEndpoint::Local
+            .start_driver(AgentLaunch {
+                repository: repo.clone(),
+                cwd: repo,
+                profile: AgentProfile {
+                    id: "acp-rb".into(),
+                    label: "ACP Rollback".into(),
+                    protocol: AgentProtocol::Acp,
+                    command: script_path.to_string_lossy().into_owned(),
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                },
+                session_path: None,
+            })
+            .unwrap();
+        let events = driver.events();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready { .. } => Some(()),
+            _ => None,
+        });
+
+        driver
+            .send(AgentCommand::Prompt {
+                text: "fail-me".into(),
+                delivery: DeliveryMode::Normal,
+                images: Vec::new(),
+            })
+            .unwrap();
+        let replaced_after_reject = recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::TranscriptReplaced(msgs) => Some(msgs.clone()),
+            _ => None,
+        });
+        assert!(
+            replaced_after_reject.is_empty(),
+            "rejected optimistic user item must emit TranscriptReplaced: {replaced_after_reject:?}"
+        );
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::PromptRejected { message, .. } if message == "fail-me" => Some(()),
+            _ => None,
+        });
+        let fork_msgs_after_reject = recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::ForkMessagesUpdated(msgs) => Some(msgs.clone()),
+            _ => None,
+        });
+        assert!(
+            fork_msgs_after_reject.is_empty(),
+            "rejected turn must be rolled back from user_turns: {fork_msgs_after_reject:?}"
+        );
+
+        driver.send(AgentCommand::RefreshState).unwrap();
+        let msgs_after_reject = recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready { messages, .. } => Some(messages.clone()),
+            _ => None,
+        });
+        assert!(
+            msgs_after_reject.is_empty(),
+            "rejected optimistic user item must be rolled back: {msgs_after_reject:?}"
+        );
+
+        driver
+            .send(AgentCommand::Prompt {
+                text: "succeed-me".into(),
+                delivery: DeliveryMode::Normal,
+                images: Vec::new(),
+            })
+            .unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::AgentSettled { .. } => Some(()),
+            _ => None,
+        });
+        driver.send(AgentCommand::RefreshState).unwrap();
+        let msgs_after_retry = recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready { messages, .. } => Some(messages.clone()),
+            _ => None,
+        });
+        assert_eq!(msgs_after_retry.len(), 2);
+        assert!(matches!(
+            &msgs_after_retry[0],
+            TranscriptItem::User { text, .. } if text == "succeed-me"
+        ));
+    }
+
+    #[test]
+    fn acp_unsupported_image_prompt_rejects_without_dropping_and_supported_image_marks_transcript()
+    {
+        use crate::agent::protocol::AgentImage;
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let log_path = dir.path().join("img-log.jsonl");
+        let script_path = write_python_script(
+            dir.path(),
+            "mock_acp_img.py",
+            r#"#!/usr/bin/env python3
+import json
+import os
+import sys
+
+log_path = os.environ["MOCK_IMG_LOG"]
+allow_img = os.environ.get("MOCK_ALLOW_IMAGE") == "1"
+
+def log(msg):
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(msg) + "\n")
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin.buffer:
+    line = raw.decode("utf-8").rstrip("\r\n")
+    if not line:
+        continue
+    msg = json.loads(line)
+    log(msg)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {
+                    "promptCapabilities": {"image": allow_img},
+                },
+                "authMethods": [],
+            },
+        })
+    elif method == "session/new":
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": "img-s1"}})
+    elif method == "session/prompt":
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+"#,
+        );
+
+        let mut env_no_img = BTreeMap::new();
+        env_no_img.insert(
+            "MOCK_IMG_LOG".into(),
+            log_path.to_string_lossy().into_owned(),
+        );
+        let driver = AgentEndpoint::Local
+            .start_driver(AgentLaunch {
+                repository: repo.clone(),
+                cwd: repo.clone(),
+                profile: AgentProfile {
+                    id: "acp-no-img".into(),
+                    label: "ACP No Img".into(),
+                    protocol: AgentProtocol::Acp,
+                    command: script_path.to_string_lossy().into_owned(),
+                    args: Vec::new(),
+                    env: env_no_img,
+                },
+                session_path: None,
+            })
+            .unwrap();
+        let events = driver.events();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready { .. } => Some(()),
+            _ => None,
+        });
+
+        driver
+            .send(AgentCommand::Prompt {
+                text: "describe this".into(),
+                delivery: DeliveryMode::Normal,
+                images: vec![AgentImage {
+                    data: "AAAA".into(),
+                    mime_type: "image/png".into(),
+                }],
+            })
+            .unwrap();
+        let rejected_err = recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::PromptRejected { message, error } if message == "describe this" => {
+                Some(error.clone())
+            }
+            _ => None,
+        });
+        assert!(rejected_err.contains("image"), "{rejected_err}");
+        let logged = fs::read_to_string(&log_path).unwrap();
+        assert!(!logged.contains("session/prompt"), "{logged}");
+        drop(driver);
+
+        // Supported image prompt shows marker in optimistic user transcript item.
+        let mut env_img = BTreeMap::new();
+        env_img.insert(
+            "MOCK_IMG_LOG".into(),
+            log_path.to_string_lossy().into_owned(),
+        );
+        env_img.insert("MOCK_ALLOW_IMAGE".into(), "1".into());
+        let driver2 = AgentEndpoint::Local
+            .start_driver(AgentLaunch {
+                repository: repo.clone(),
+                cwd: repo,
+                profile: AgentProfile {
+                    id: "acp-img".into(),
+                    label: "ACP Img".into(),
+                    protocol: AgentProtocol::Acp,
+                    command: script_path.to_string_lossy().into_owned(),
+                    args: Vec::new(),
+                    env: env_img,
+                },
+                session_path: None,
+            })
+            .unwrap();
+        let events2 = driver2.events();
+        recv_until(&events2, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready { .. } => Some(()),
+            _ => None,
+        });
+        driver2
+            .send(AgentCommand::Prompt {
+                text: String::new(),
+                delivery: DeliveryMode::Normal,
+                images: vec![AgentImage {
+                    data: "AAAA".into(),
+                    mime_type: "image/png".into(),
+                }],
+            })
+            .unwrap();
+        let started_text = recv_until(&events2, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::MessageStarted {
+                item: TranscriptItem::User { text, .. },
+            } => Some(text.clone()),
+            _ => None,
+        });
+        assert!(started_text.contains("image"), "{started_text}");
+    }
+
+    #[test]
+    fn acp_list_sessions_more_empty_cursor_or_unsupported_emits_append_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let script_path = write_python_script(
+            dir.path(),
+            "mock_acp_no_list.py",
+            r#"#!/usr/bin/env python3
+import json
+import os
+import sys
+
+allow_list = os.environ.get("MOCK_ALLOW_LIST") == "1"
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin.buffer:
+    line = raw.decode("utf-8").rstrip("\r\n")
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        caps = {"sessionCapabilities": {"list": {}}} if allow_list else {}
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"protocolVersion": 1, "agentCapabilities": caps, "authMethods": []},
+        })
+    elif method == "session/new":
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": "list-s1"}})
+"#,
+        );
+
+        let driver = AgentEndpoint::Local
+            .start_driver(AgentLaunch {
+                repository: repo.clone(),
+                cwd: repo.clone(),
+                profile: AgentProfile {
+                    id: "acp-no-list".into(),
+                    label: "ACP No List".into(),
+                    protocol: AgentProtocol::Acp,
+                    command: script_path.to_string_lossy().into_owned(),
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                },
+                session_path: None,
+            })
+            .unwrap();
+        let events = driver.events();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready { .. } => Some(()),
+            _ => None,
+        });
+        driver
+            .send(AgentCommand::ListSessionsMore {
+                cursor: "cursor-1".into(),
+            })
+            .unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::SessionsListed {
+                sessions,
+                next_cursor: None,
+                append: true,
+            } if sessions.is_empty() => Some(()),
+            _ => None,
+        });
+        drop(driver);
+
+        let mut env = BTreeMap::new();
+        env.insert("MOCK_ALLOW_LIST".into(), "1".into());
+        let driver2 = AgentEndpoint::Local
+            .start_driver(AgentLaunch {
+                repository: repo.clone(),
+                cwd: repo,
+                profile: AgentProfile {
+                    id: "acp-empty-cursor".into(),
+                    label: "ACP Empty Cursor".into(),
+                    protocol: AgentProtocol::Acp,
+                    command: script_path.to_string_lossy().into_owned(),
+                    args: Vec::new(),
+                    env,
+                },
+                session_path: None,
+            })
+            .unwrap();
+        let events2 = driver2.events();
+        recv_until(&events2, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready { .. } => Some(()),
+            _ => None,
+        });
+        driver2
+            .send(AgentCommand::ListSessionsMore {
+                cursor: "   ".into(),
+            })
+            .unwrap();
+        recv_until(&events2, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::SessionsListed {
+                sessions,
+                next_cursor: None,
+                append: true,
+            } if sessions.is_empty() => Some(()),
+            _ => None,
+        });
+    }
+
+    #[test]
+    fn pi_refresh_state_during_startup_skips_duplicate_handshake() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let log_path = dir.path().join("pi-startup-refresh.jsonl");
+        let script_path = write_python_script(
+            dir.path(),
+            "mock_pi_startup_refresh.py",
+            r#"#!/usr/bin/env python3
+import json
+import os
+import sys
+import time
+
+log_path = os.environ["MOCK_PI_LOG"]
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin.buffer:
+    line = raw.decode("utf-8").rstrip("\r\n")
+    if not line:
+        continue
+    cmd = json.loads(line)
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(cmd) + "\n")
+    ctype = cmd.get("type")
+    cid = cmd.get("id")
+    if ctype == "get_state":
+        time.sleep(0.15)
+        emit({"id": cid, "type": "response", "command": "get_state", "success": True, "data": {"isStreaming": False, "isCompacting": False}})
+    elif ctype == "get_messages":
+        emit({"id": cid, "type": "response", "command": "get_messages", "success": True, "data": {"messages": []}})
+    elif ctype == "get_available_models":
+        emit({"id": cid, "type": "response", "command": "get_available_models", "success": True, "data": {"models": []}})
+    elif ctype == "get_available_thinking_levels":
+        emit({"id": cid, "type": "response", "command": "get_available_thinking_levels", "success": True, "data": {"levels": []}})
+    elif ctype == "get_session_stats":
+        emit({"id": cid, "type": "response", "command": "get_session_stats", "success": True, "data": {}})
+    elif ctype == "get_fork_messages":
+        emit({"id": cid, "type": "response", "command": "get_fork_messages", "success": True, "data": {"messages": []}})
+    elif ctype == "get_commands":
+        emit({"id": cid, "type": "response", "command": "get_commands", "success": True, "data": {"commands": []}})
+"#,
+        );
+
+        let mut env = BTreeMap::new();
+        env.insert(
+            "MOCK_PI_LOG".into(),
+            log_path.to_string_lossy().into_owned(),
+        );
+        let driver = AgentEndpoint::Local
+            .start_driver(AgentLaunch {
+                repository: repo.clone(),
+                cwd: repo,
+                profile: AgentProfile {
+                    id: "pi-refresh".into(),
+                    label: "Pi Refresh".into(),
+                    protocol: AgentProtocol::PiRpc,
+                    command: script_path.to_string_lossy().into_owned(),
+                    args: Vec::new(),
+                    env,
+                },
+                session_path: None,
+            })
+            .unwrap();
+        let events = driver.events();
+
+        // RefreshState while startup handshake is still in flight must be ignored.
+        driver.send(AgentCommand::RefreshState).unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready { .. } => Some(()),
+            _ => None,
+        });
+        // Give the script a brief moment in case a duplicate get_state was sent.
+        thread::sleep(Duration::from_millis(100));
+
+        let get_state_count = fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .filter(|l| {
+                serde_json::from_str::<Value>(l)
+                    .is_ok_and(|v| v.get("type").and_then(Value::as_str) == Some("get_state"))
+            })
+            .count();
+        assert_eq!(
+            get_state_count, 1,
+            "expected only 1 get_state during startup"
+        );
+
+        // Post-startup RefreshState still works normally.
+        driver.send(AgentCommand::RefreshState).unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::TranscriptReplaced(_) => Some(()),
+            _ => None,
+        });
+        let get_state_count_after = fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .filter(|l| {
+                serde_json::from_str::<Value>(l)
+                    .is_ok_and(|v| v.get("type").and_then(Value::as_str) == Some("get_state"))
+            })
+            .count();
+        assert_eq!(get_state_count_after, 2);
+    }
 }

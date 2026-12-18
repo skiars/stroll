@@ -189,6 +189,7 @@ struct PiSession {
     next_request_id: u64,
     next_message_seq: u64,
     startup: Option<StartupAccumulator>,
+    startup_refresh_in_flight: bool,
     is_streaming: bool,
     is_compacting: bool,
     streaming_assistant: Option<StreamingAssistant>,
@@ -212,6 +213,7 @@ impl PiSession {
                 remaining: STARTUP_COMMANDS,
                 ..Default::default()
             }),
+            startup_refresh_in_flight: true,
             is_streaming: false,
             is_compacting: false,
             streaming_assistant: None,
@@ -494,6 +496,9 @@ impl PiSession {
                 );
             }
             AgentCommand::RefreshState => {
+                if self.startup_refresh_in_flight {
+                    return;
+                }
                 self.send_rpc(PendingKind::RefreshState, json!({ "type": "get_state" }));
                 self.send_rpc(
                     PendingKind::RefreshMessages,
@@ -1052,6 +1057,7 @@ impl PiSession {
             return;
         }
         let startup = self.startup.take().unwrap();
+        self.startup_refresh_in_flight = false;
         let state = startup.state.unwrap_or_default();
         let run_state = run_state_from_flags(state.is_streaming, state.is_compacting);
         let usage = startup.usage;

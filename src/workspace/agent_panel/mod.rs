@@ -72,7 +72,37 @@ pub(super) const MAX_AGENT_LEAN_SPLIT: f32 = 0.75;
 
 const DIVIDER_HIT_PADDING: Pixels = px(5.);
 
-pub(crate) const MAX_IDLE_BACKGROUND_SESSIONS: usize = 4;
+#[derive(Default)]
+pub(in crate::workspace) struct AgentRuntime {
+    hub: ProjectAgentHub,
+    quit_hook_registered: bool,
+}
+
+impl Global for AgentRuntime {}
+
+impl AgentRuntime {
+    pub(in crate::workspace) fn ensure(cx: &mut App) {
+        if !cx.has_global::<Self>() {
+            cx.set_global(Self::default());
+        }
+        let need_hook = !cx.global::<Self>().quit_hook_registered;
+        if need_hook {
+            cx.global_mut::<Self>().quit_hook_registered = true;
+            cx.on_app_quit(|cx| {
+                if let Some(hub) = cx.try_global::<Self>().map(|runtime| runtime.hub.clone()) {
+                    hub.shutdown_pooled_processes();
+                }
+                async {}
+            })
+            .detach();
+        }
+    }
+
+    pub(in crate::workspace) fn hub(cx: &mut App) -> ProjectAgentHub {
+        Self::ensure(cx);
+        cx.global::<Self>().hub.clone()
+    }
+}
 
 const PREF_MODEL: u8 = 1 << 0;
 const PREF_THINKING: u8 = 1 << 1;
@@ -90,6 +120,7 @@ pub(crate) enum BackgroundSessionIndicator {
 
 #[derive(Clone, Debug)]
 pub(crate) struct IdleSwitchBackup {
+    pub(crate) capabilities: AgentCapabilities,
     pub(crate) run_state: AgentRunState,
     pub(crate) snapshot: AgentSessionSnapshot,
     pub(crate) transcript: Vec<TranscriptItem>,
@@ -124,7 +155,12 @@ pub(crate) struct BackgroundAgentSession {
     pub(crate) draft_attachments: Vec<ContextAttachment>,
     pub(crate) applied_prefs_mask: u8,
     pub(crate) abort_in_flight: bool,
+    pub(crate) prompt_in_flight: bool,
+    pub(crate) session_loading: bool,
     pub(crate) last_submitted_draft: Option<(String, Vec<ContextAttachment>)>,
+    pub(crate) pending_edit: Option<PendingMessageEdit>,
+    pub(crate) pending_edit_cleanup: Option<PendingEditCleanup>,
+    pub(crate) idle_switch_backup: Option<IdleSwitchBackup>,
     pub(crate) run_state: AgentRunState,
     pub(crate) capabilities: AgentCapabilities,
     pub(crate) snapshot: AgentSessionSnapshot,
@@ -145,6 +181,8 @@ pub(crate) struct BackgroundAgentSession {
     pub(crate) fork_messages: Vec<ForkMessage>,
     pub(crate) pending_interaction: Option<InteractionRequest>,
     pub(crate) pending_interaction_queue: VecDeque<InteractionRequest>,
+    pub(crate) interaction_deadline: Option<Instant>,
+    pub(crate) interaction_timeout_task: Task<()>,
     pub(crate) extension_statuses: BTreeMap<String, String>,
     pub(crate) extension_widgets: BTreeMap<String, ExtensionWidget>,
     pub(crate) last_error: Option<String>,
@@ -156,6 +194,7 @@ pub(crate) struct BackgroundAgentSession {
 impl BackgroundAgentSession {
     pub(crate) fn is_streaming_or_active(&self) -> bool {
         self.snapshot.is_streaming
+            || self.prompt_in_flight
             || matches!(
                 self.run_state,
                 AgentRunState::Streaming
@@ -411,6 +450,13 @@ pub(crate) struct ReadOnlyAgentSession {
     pub(crate) refreshing: bool,
 }
 
+/// Payload queued while waiting on `Fork` for an in-place message edit resubmit.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PendingEditSubmission {
+    pub(crate) text: String,
+    pub(crate) images: Vec<AgentImage>,
+}
+
 /// Deferred in-place message edit state (zero RPC on enter/cancel; fork+send+cleanup on submit).
 #[derive(Clone, Debug)]
 pub(crate) struct PendingMessageEdit {
@@ -420,7 +466,7 @@ pub(crate) struct PendingMessageEdit {
     pub(crate) original_session_name: Option<String>,
     pub(crate) previous_draft: String,
     pub(crate) previous_attachments: Vec<ContextAttachment>,
-    pub(crate) submitting: Option<String>,
+    pub(crate) submitting: Option<PendingEditSubmission>,
 }
 
 /// Deferred cleanup of the original session when an edit fork reports the new session key asynchronously.
@@ -457,6 +503,8 @@ pub(in crate::workspace) struct AgentPanelState {
     pub(crate) pending_interaction: Option<InteractionRequest>,
     pub(crate) pending_interaction_queue: VecDeque<InteractionRequest>,
     pub(crate) interaction_input: Option<Entity<InputState>>,
+    pub(crate) interaction_input_sub: Option<Subscription>,
+    pub(crate) interaction_deadline: Option<Instant>,
     pub(crate) interaction_focus: FocusHandle,
     pub(crate) panel_focus: FocusHandle,
     pub(crate) transcript_focus: FocusHandle,
@@ -522,6 +570,7 @@ pub(in crate::workspace) struct AgentPanelState {
     pub(crate) active_session_key: Option<PathBuf>,
     pub(crate) usage_popover_open: bool,
     pub(crate) abort_in_flight: bool,
+    pub(crate) prompt_in_flight: bool,
     pub(crate) applied_prefs_mask: u8,
     pub(crate) last_submitted_draft: Option<(String, Vec<ContextAttachment>)>,
     pub(crate) prompt_history: Vec<String>,
@@ -538,6 +587,7 @@ pub(in crate::workspace) struct AgentPanelState {
     skills_task: Task<()>,
     pending_delete_timer: Task<()>,
     read_only_load_task: Task<()>,
+    interaction_timeout_task: Task<()>,
     _subscriptions: Vec<Subscription>,
     #[cfg(test)]
     pub(crate) test_sessions_env: Option<HashMap<std::ffi::OsString, std::ffi::OsString>>,
@@ -636,7 +686,7 @@ impl AgentPanelState {
             cx.new(|cx| AgentTranscriptView::new(workspace_weak, transcript_list, cx));
 
         Self {
-            hub: ProjectAgentHub::new(),
+            hub: AgentRuntime::hub(cx),
             active_handle: None,
             run_state: AgentRunState::Idle,
             capabilities: AgentCapabilities::default(),
@@ -661,6 +711,8 @@ impl AgentPanelState {
             pending_interaction: None,
             pending_interaction_queue: VecDeque::new(),
             interaction_input: None,
+            interaction_input_sub: None,
+            interaction_deadline: None,
             interaction_focus: cx.focus_handle(),
             panel_focus: cx.focus_handle(),
             transcript_focus: cx.focus_handle(),
@@ -720,6 +772,7 @@ impl AgentPanelState {
             active_session_key: None,
             usage_popover_open: false,
             abort_in_flight: false,
+            prompt_in_flight: false,
             applied_prefs_mask: 0,
             last_submitted_draft: None,
             prompt_history: Vec::new(),
@@ -735,6 +788,7 @@ impl AgentPanelState {
             skills_task: Task::ready(()),
             pending_delete_timer: Task::ready(()),
             read_only_load_task: Task::ready(()),
+            interaction_timeout_task: Task::ready(()),
             _subscriptions: vec![filter_sub, file_filter_sub, rename_sub, composer_sub],
             #[cfg(test)]
             test_sessions_env: None,
@@ -743,12 +797,28 @@ impl AgentPanelState {
 
     pub(crate) fn is_streaming_or_active(&self) -> bool {
         self.snapshot.is_streaming
+            || self.prompt_in_flight
             || matches!(
                 self.run_state,
                 AgentRunState::Streaming
                     | AgentRunState::Compacting
                     | AgentRunState::Retrying { .. }
             )
+    }
+
+    pub(crate) fn has_active_or_unsent(&self, cx: &App) -> bool {
+        self.is_streaming_or_active()
+            || matches!(self.run_state, AgentRunState::Starting)
+            || self.session_loading
+            || self.pending_interaction.is_some()
+            || !self.pending_interaction_queue.is_empty()
+            || !self.local_queued_prompts.is_empty()
+            || self
+                .pending_edit
+                .as_ref()
+                .is_some_and(|e| e.submitting.is_some())
+            || !self.composer_input.read(cx).value().trim().is_empty()
+            || !self.attachments.is_empty()
     }
 
     pub(crate) fn needs_attention(&self) -> bool {
@@ -804,6 +874,9 @@ impl AgentPanelState {
         self.pending_interaction = None;
         self.pending_interaction_queue.clear();
         self.interaction_input = None;
+        self.interaction_input_sub = None;
+        self.interaction_deadline = None;
+        self.interaction_timeout_task = Task::ready(());
         self.extension_statuses.clear();
         self.extension_widgets.clear();
         self.last_error = None;
@@ -823,6 +896,7 @@ impl AgentPanelState {
         self.active_session_key = None;
         self.usage_popover_open = false;
         self.abort_in_flight = false;
+        self.prompt_in_flight = false;
         self.applied_prefs_mask = 0;
         self.last_submitted_draft = None;
         self.prompt_history.clear();
@@ -850,6 +924,19 @@ impl AgentPanelState {
         }
         self.prompt_history_cursor = None;
         self.prompt_history_draft.clear();
+    }
+}
+
+impl Drop for AgentPanelState {
+    fn drop(&mut self) {
+        if let Some(handle) = self.active_handle.take() {
+            _ = handle.driver.send(AgentCommand::Shutdown);
+            self.hub.remove(handle.id);
+        }
+        for (id, bg) in self.background_sessions.drain() {
+            _ = bg.handle.driver.send(AgentCommand::Shutdown);
+            self.hub.remove(id);
+        }
     }
 }
 
@@ -1662,7 +1749,10 @@ impl Workspace {
             self.agent_panel.worktree_roots_task = Task::ready(());
             self.agent_panel.repo_files_task = Task::ready(());
             self.agent_panel.skills_task = Task::ready(());
-            self.agent_panel.active_handle = None;
+            if let Some(handle) = self.agent_panel.active_handle.take() {
+                _ = handle.driver.send(AgentCommand::Shutdown);
+                self.agent_panel.hub.remove(handle.id);
+            }
             self.shutdown_all_background_sessions();
             self.agent_panel.reset_session_view_state(cx);
             self.agent_panel.probes.clear();
@@ -1699,15 +1789,25 @@ impl Workspace {
         let same_project = previous_common_dir == Some(project_key.as_path());
         let is_remote = repo.ssh.is_some();
 
-        if !same_project || self.agent_panel.probed_remote != Some(is_remote) {
-            self.agent_panel.event_task = Task::ready(());
+        if !same_project
+            || self
+                .agent_panel
+                .probed_remote
+                .is_some_and(|was_remote| was_remote != is_remote)
+        {
+            let had_active = self.agent_panel.active_handle.is_some();
             self.agent_panel.probe_task = Task::ready(());
             self.agent_panel.sessions_task = Task::ready(());
             self.agent_panel.worktree_roots_task = Task::ready(());
             self.agent_panel.repo_files_task = Task::ready(());
             self.agent_panel.skills_task = Task::ready(());
-            self.agent_panel.active_handle = None;
-            self.shutdown_all_background_sessions();
+            self.stash_active_session(cx);
+            if had_active {
+                self.agent_panel.attachments.clear();
+                self.agent_panel.composer_input.update(cx, |state, cx| {
+                    state.set_value("", window, cx);
+                });
+            }
             self.agent_panel.reset_session_view_state(cx);
             self.agent_panel.probes.clear();
             self.agent_panel.probe_error = None;
@@ -1734,31 +1834,10 @@ impl Workspace {
             self.agent_panel.remote_disconnected = false;
         }
 
-        if same_project {
-            // Reattach to existing hub session if it exists for this project.
-            if let Some(handle) = self
-                .agent_panel
-                .hub
-                .sessions_for_project(&project_key)
-                .into_iter()
-                .last()
-            {
-                let same_handle = self
-                    .agent_panel
-                    .active_handle
-                    .as_ref()
-                    .is_some_and(|current| current.id == handle.id);
-                if !same_handle {
-                    if self
-                        .agent_panel
-                        .background_sessions
-                        .contains_key(&handle.id)
-                    {
-                        self.restore_background_session(handle.id, window, cx);
-                    } else {
-                        self.attach_agent_handle(handle, window, cx);
-                    }
-                }
+        if same_project && self.agent_panel.active_handle.is_none() {
+            let active_profile_id = self.active_agent_profile().id;
+            if let Some(bg_id) = self.latest_background_session_for_profile(&active_profile_id) {
+                self.restore_background_session(bg_id, window, cx);
             }
         }
 
@@ -1774,6 +1853,104 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let profiles = self.config.current().agent.effective_profiles();
+        let acp_configs: Vec<_> = profiles
+            .iter()
+            .filter(|profile| profile.protocol == AgentProtocol::Acp)
+            .map(|profile| (&profile.command, &profile.args, &profile.env))
+            .collect();
+        self.agent_panel.hub.acp_pool().invalidate_matching(|key| {
+            !acp_configs.iter().any(|(cmd, args, env)| {
+                key.command == **cmd && key.args == **args && key.env == **env
+            })
+        });
+
+        let selected_deleted = self
+            .session
+            .agent_profile
+            .as_deref()
+            .is_some_and(|id| !profiles.iter().any(|profile| profile.id == id));
+        if selected_deleted {
+            let default_id = self.config.current().agent.default_profile().id;
+            let had_active = self.agent_panel.active_handle.is_some();
+            if let Some(current_profile_id) = self
+                .agent_panel
+                .active_handle
+                .as_ref()
+                .map(|handle| handle.profile.id.clone())
+                && let Some(key) = self.current_active_session_key()
+                && self.session.agent_last_sessions.get(&current_profile_id) != Some(&key)
+            {
+                self.session
+                    .agent_last_sessions
+                    .insert(current_profile_id, key);
+            }
+            if self
+                .agent_panel
+                .pending_edit
+                .as_ref()
+                .is_none_or(|e| e.submitting.is_none())
+            {
+                self.discard_pending_edit_preserving_original(None, window, cx);
+            }
+            self.stash_active_session(cx);
+            self.agent_panel.read_only_session = None;
+            self.agent_panel.read_only_load_task = Task::ready(());
+            self.session.agent_profile = Some(default_id.clone());
+            self.agent_panel.sessions.clear();
+            self.agent_panel.sessions_next_cursor = None;
+            self.agent_panel.sessions_loading_more = false;
+            self.agent_panel.sessions_last_fetched = None;
+            self.agent_panel.sessions_error = None;
+            self.window_session.session_revision += 1;
+            if let Some(bg_id) = self.latest_background_session_for_profile(&default_id) {
+                self.restore_background_session(bg_id, window, cx);
+                self.refresh_agent_sessions(window, cx);
+            } else if had_active || self.agent_panel_open() {
+                if had_active {
+                    self.agent_panel.attachments.clear();
+                    self.agent_panel.composer_input.update(cx, |state, cx| {
+                        state.set_value("", window, cx);
+                    });
+                }
+                let is_remote = self.repository.as_ref().is_some_and(|r| r.ssh.is_some());
+                let session_path = self.restorable_agent_session_path(is_remote);
+                self.spawn_agent_session_preserving_background(session_path, window, cx);
+            }
+            cx.notify();
+        } else {
+            let configured = self.active_agent_profile();
+            let active_changed = self
+                .agent_panel
+                .active_handle
+                .as_ref()
+                .is_some_and(|handle| {
+                    handle.profile.id != configured.id
+                        || handle.profile.protocol != configured.protocol
+                        || handle.profile.command != configured.command
+                        || handle.profile.args != configured.args
+                        || handle.profile.env != configured.env
+                });
+            if active_changed
+                && !self.agent_panel.has_active_or_unsent(cx)
+                && self.agent_panel.transcript.is_empty()
+                && self.agent_panel.pending_edit.is_none()
+            {
+                if let Some(old) = self.agent_panel.active_handle.take() {
+                    self.agent_panel.event_task = Task::ready(());
+                    _ = old.driver.send(AgentCommand::Shutdown);
+                    self.agent_panel.hub.remove(old.id);
+                }
+                self.agent_panel.reset_session_view_state(cx);
+                if self.agent_panel_open() && self.repository.is_some() {
+                    let is_remote = self.repository.as_ref().is_some_and(|r| r.ssh.is_some());
+                    let session_path = self.restorable_agent_session_path(is_remote);
+                    self.spawn_agent_session(session_path, window, cx);
+                }
+                cx.notify();
+            }
+        }
+
         self.agent_panel.probed_project_key = None;
         if self.agent_panel_open() {
             self.refresh_agent_probes(window, cx);
@@ -1809,22 +1986,10 @@ impl Workspace {
             || self.agent_panel.probed_remote != Some(is_remote)
             || self.agent_panel.probes.is_empty();
 
-        if self.agent_panel.active_handle.is_none()
-            && let Some(existing) = self
-                .agent_panel
-                .hub
-                .sessions_for_project(&project_key)
-                .into_iter()
-                .last()
-        {
-            if self
-                .agent_panel
-                .background_sessions
-                .contains_key(&existing.id)
-            {
-                self.restore_background_session(existing.id, window, cx);
-            } else {
-                self.attach_agent_handle(existing, window, cx);
+        if self.agent_panel.active_handle.is_none() {
+            let active_profile_id = self.active_agent_profile().id;
+            if let Some(bg_id) = self.latest_background_session_for_profile(&active_profile_id) {
+                self.restore_background_session(bg_id, window, cx);
             }
         }
 
@@ -2134,21 +2299,42 @@ impl Workspace {
                 .is_some_and(|id| Path::new(id) == key)
     }
 
+    fn current_project_key(&self) -> Option<PathBuf> {
+        self.repository.as_deref().map(ProjectAgentHub::project_key)
+    }
+
     fn find_background_session_id(&self, profile_id: &str, session_key: &Path) -> Option<u64> {
+        let project_key = self.current_project_key();
         self.agent_panel
             .background_sessions
             .values()
-            .filter(|bg| bg.handle.profile.id == profile_id && bg.matches_session_key(session_key))
-            .max_by_key(|bg| bg.last_active_at)
+            .filter(|bg| {
+                bg.handle.profile.id == profile_id
+                    && project_key
+                        .as_deref()
+                        .is_none_or(|key| bg.handle.project_key == key)
+                    && bg.matches_session_key(session_key)
+            })
+            .max_by_key(|bg| (bg.last_active_at, bg.handle.id))
             .map(|bg| bg.handle.id)
     }
 
     fn latest_background_session_for_profile(&self, profile_id: &str) -> Option<u64> {
+        let project_key = self.current_project_key();
         self.agent_panel
             .background_sessions
             .values()
-            .filter(|bg| bg.handle.profile.id == profile_id)
-            .max_by_key(|bg| bg.last_active_at)
+            .filter(|bg| {
+                bg.handle.profile.id == profile_id
+                    && project_key
+                        .as_deref()
+                        .is_none_or(|key| bg.handle.project_key == key)
+                    && !matches!(
+                        bg.run_state,
+                        AgentRunState::Closed | AgentRunState::Failed(_)
+                    )
+            })
+            .max_by_key(|bg| (bg.last_active_at, bg.handle.id))
             .map(|bg| bg.handle.id)
     }
 
@@ -2158,44 +2344,28 @@ impl Workspace {
         let Some(handle) = self.agent_panel.active_handle.take() else {
             return;
         };
+        let interaction_deadline = self.agent_panel.interaction_deadline.take();
+        self.agent_panel.interaction_timeout_task = Task::ready(());
+        self.agent_panel.interaction_input = None;
+        self.agent_panel.interaction_input_sub = None;
+        let has_unsent_or_active = self.agent_panel.has_active_or_unsent(cx);
         let event_task = std::mem::replace(&mut self.agent_panel.event_task, Task::ready(()));
         let draft_text = self.agent_panel.composer_input.read(cx).value().to_string();
         let draft_attachments = std::mem::take(&mut self.agent_panel.attachments);
 
-        let has_unsent_or_active = self.agent_panel.is_streaming_or_active()
-            || self.agent_panel.pending_interaction.is_some()
-            || !self.agent_panel.pending_interaction_queue.is_empty()
-            || !self.agent_panel.local_queued_prompts.is_empty()
-            || !draft_text.trim().is_empty()
-            || !draft_attachments.is_empty();
-
-        if is_read_only
-            || (!has_unsent_or_active && self.agent_panel.capabilities.supports_session_close)
-        {
-            if self.agent_panel.capabilities.supports_session_close
-                && !is_read_only
-                && let Some(sid) = self
-                    .agent_panel
-                    .snapshot
-                    .session_id
-                    .clone()
-                    .filter(|s| !s.trim().is_empty())
-            {
-                _ = handle
-                    .driver
-                    .send(AgentCommand::CloseSession { session_id: sid });
-            }
-            _ = handle.driver.send(AgentCommand::Shutdown);
-            self.agent_panel.hub.remove(handle.id);
-            return;
-        }
-
-        let keep = !matches!(
-            self.agent_panel.run_state,
-            AgentRunState::Closed | AgentRunState::Failed(_)
-        ) && (!self.agent_panel.transcript.is_empty() || has_unsent_or_active);
+        let keep = !is_read_only
+            && !matches!(
+                self.agent_panel.run_state,
+                AgentRunState::Closed | AgentRunState::Failed(_)
+            )
+            && (!self.agent_panel.transcript.is_empty() || has_unsent_or_active);
 
         if !keep {
+            self.agent_panel.session_loading = false;
+            self.agent_panel.prompt_in_flight = false;
+            self.agent_panel.pending_edit = None;
+            self.agent_panel.pending_edit_cleanup = None;
+            self.agent_panel.idle_switch_backup = None;
             _ = handle.driver.send(AgentCommand::Shutdown);
             self.agent_panel.hub.remove(handle.id);
             return;
@@ -2216,6 +2386,12 @@ impl Workspace {
                     .map(PathBuf::from)
             });
 
+        let pending_edit = self
+            .agent_panel
+            .pending_edit
+            .take()
+            .filter(|e| e.submitting.is_some());
+
         let bg = BackgroundAgentSession {
             handle,
             event_task,
@@ -2226,7 +2402,12 @@ impl Workspace {
             draft_attachments,
             applied_prefs_mask: std::mem::take(&mut self.agent_panel.applied_prefs_mask),
             abort_in_flight: std::mem::take(&mut self.agent_panel.abort_in_flight),
+            prompt_in_flight: std::mem::take(&mut self.agent_panel.prompt_in_flight),
+            session_loading: std::mem::take(&mut self.agent_panel.session_loading),
             last_submitted_draft: self.agent_panel.last_submitted_draft.take(),
+            pending_edit,
+            pending_edit_cleanup: self.agent_panel.pending_edit_cleanup.take(),
+            idle_switch_backup: self.agent_panel.idle_switch_backup.take(),
             run_state: std::mem::take(&mut self.agent_panel.run_state),
             capabilities: std::mem::take(&mut self.agent_panel.capabilities),
             snapshot: std::mem::take(&mut self.agent_panel.snapshot),
@@ -2249,6 +2430,8 @@ impl Workspace {
             pending_interaction_queue: std::mem::take(
                 &mut self.agent_panel.pending_interaction_queue,
             ),
+            interaction_deadline,
+            interaction_timeout_task: Task::ready(()),
             extension_statuses: std::mem::take(&mut self.agent_panel.extension_statuses),
             extension_widgets: std::mem::take(&mut self.agent_panel.extension_widgets),
             last_error: self.agent_panel.last_error.take(),
@@ -2256,48 +2439,20 @@ impl Workspace {
             tool_repo_paths: std::mem::take(&mut self.agent_panel.tool_repo_paths),
             prompt_history: std::mem::take(&mut self.agent_panel.prompt_history),
         };
-        self.agent_panel.interaction_input = None;
-        self.agent_panel.idle_switch_backup = None;
+        let bg_handle_id = bg.handle.id;
+        let bg_timeout = bg
+            .pending_interaction
+            .as_ref()
+            .zip(interaction_deadline)
+            .map(|(req, deadline)| (interaction_request_id(req).to_owned(), deadline));
         self.agent_panel
             .background_sessions
-            .insert(bg.handle.id, bg);
-        self.prune_idle_background_sessions();
-    }
-
-    fn prune_idle_background_sessions(&mut self) {
-        let mut idle: Vec<(u64, Instant)> = self
-            .agent_panel
-            .background_sessions
-            .iter()
-            .filter_map(|(id, bg)| {
-                let is_idle = !bg.is_streaming_or_active()
-                    && bg.pending_interaction.is_none()
-                    && bg.pending_interaction_queue.is_empty()
-                    && bg.local_queued_prompts.is_empty();
-                is_idle.then_some((*id, bg.last_active_at))
-            })
-            .collect();
-        if idle.len() <= MAX_IDLE_BACKGROUND_SESSIONS {
-            return;
-        }
-        idle.sort_by_key(|(_, last_active)| *last_active);
-        let remove_count = idle.len() - MAX_IDLE_BACKGROUND_SESSIONS;
-        for (id, _) in idle.into_iter().take(remove_count) {
-            if let Some(bg) = self.agent_panel.background_sessions.remove(&id) {
-                if bg.capabilities.supports_session_close
-                    && let Some(sid) = bg
-                        .snapshot
-                        .session_id
-                        .as_deref()
-                        .filter(|s| !s.trim().is_empty())
-                {
-                    _ = bg.handle.driver.send(AgentCommand::CloseSession {
-                        session_id: sid.to_owned(),
-                    });
-                }
-                _ = bg.handle.driver.send(AgentCommand::Shutdown);
-                self.agent_panel.hub.remove(id);
-            }
+            .insert(bg_handle_id, bg);
+        if let Some((req_id, deadline)) = bg_timeout {
+            let remaining = deadline
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(1));
+            self.schedule_background_interaction_timeout(bg_handle_id, req_id, remaining, cx);
         }
     }
 
@@ -2328,7 +2483,12 @@ impl Workspace {
         self.agent_panel.active_session_key = bg.session_key;
         self.agent_panel.applied_prefs_mask = bg.applied_prefs_mask;
         self.agent_panel.abort_in_flight = bg.abort_in_flight;
+        self.agent_panel.prompt_in_flight = bg.prompt_in_flight;
+        self.agent_panel.session_loading = bg.session_loading;
         self.agent_panel.last_submitted_draft = bg.last_submitted_draft;
+        self.agent_panel.pending_edit = bg.pending_edit;
+        self.agent_panel.pending_edit_cleanup = bg.pending_edit_cleanup;
+        self.agent_panel.idle_switch_backup = bg.idle_switch_backup;
         self.agent_panel.run_state = bg.run_state;
         self.agent_panel.capabilities = bg.capabilities;
         self.agent_panel.snapshot = bg.snapshot;
@@ -2360,18 +2520,34 @@ impl Workspace {
             state.set_value(bg.draft_text, window, cx);
         });
 
-        if let Some(req) = bg.pending_interaction {
+        if let Some(mut req) = bg.pending_interaction {
+            if let Some(deadline) = bg.interaction_deadline {
+                let remaining_ms = deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .max(1) as u64;
+                set_interaction_request_timeout(&mut req, Some(remaining_ms));
+            }
             self.activate_pending_interaction(req, window, cx);
         } else {
             self.agent_panel.pending_interaction = None;
             self.agent_panel.interaction_input = None;
+            self.agent_panel.interaction_input_sub = None;
+            self.agent_panel.interaction_deadline = None;
+            self.agent_panel.interaction_timeout_task = Task::ready(());
         }
 
         let is_streaming = matches!(self.agent_panel.run_state, AgentRunState::Streaming)
             || self.agent_panel.snapshot.is_streaming;
         let can_fork = self.agent_panel.capabilities.supports_fork;
+        let editing_from = self
+            .agent_panel
+            .pending_edit
+            .as_ref()
+            .map(|edit| edit.target_item_idx);
         self.agent_panel.transcript_view.update(cx, |view, cx| {
             view.set_streaming(is_streaming, cx);
+            view.set_editing_from(editing_from, cx);
             view.reset_all(
                 &self.agent_panel.transcript,
                 self.agent_panel.last_error.as_deref(),
@@ -2555,19 +2731,15 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.agent_panel.session_picker_open = false;
-        self.discard_pending_edit_preserving_original(None, window, cx);
-        let has_active_or_unsent = self.agent_panel.is_streaming_or_active()
-            || self.agent_panel.pending_interaction.is_some()
-            || !self.agent_panel.pending_interaction_queue.is_empty()
-            || !self.agent_panel.local_queued_prompts.is_empty()
-            || !self
-                .agent_panel
-                .composer_input
-                .read(cx)
-                .value()
-                .trim()
-                .is_empty()
-            || !self.agent_panel.attachments.is_empty();
+        if self
+            .agent_panel
+            .pending_edit
+            .as_ref()
+            .is_none_or(|e| e.submitting.is_none())
+        {
+            self.discard_pending_edit_preserving_original(None, window, cx);
+        }
+        let has_active_or_unsent = self.agent_panel.has_active_or_unsent(cx);
         if has_active_or_unsent && self.agent_panel.active_handle.is_some() {
             self.spawn_agent_session_preserving_background(None, window, cx);
             self.refresh_agent_sessions(window, cx);
@@ -2581,8 +2753,9 @@ impl Workspace {
                 AgentRunState::Closed | AgentRunState::Failed(_)
             )
         {
+            let prev_caps = self.agent_panel.capabilities.clone();
             self.agent_panel.reset_session_view_state(cx);
-            self.agent_panel.capabilities = handle.driver.capabilities();
+            self.agent_panel.capabilities = prev_caps;
             self.agent_panel.run_state = AgentRunState::Starting;
             self.session.agent_session_path = None;
             self.window_session.session_revision += 1;
@@ -2711,7 +2884,14 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.agent_panel.session_picker_open = false;
-        self.discard_pending_edit_preserving_original(Some(&session_path), window, cx);
+        if self
+            .agent_panel
+            .pending_edit
+            .as_ref()
+            .is_none_or(|e| e.submitting.is_none())
+        {
+            self.discard_pending_edit_preserving_original(Some(&session_path), window, cx);
+        }
 
         if self.agent_panel.read_only_session.is_none()
             && self.agent_panel.active_handle.is_some()
@@ -2729,18 +2909,7 @@ impl Workspace {
             return;
         }
 
-        let has_active_or_unsent = self.agent_panel.is_streaming_or_active()
-            || self.agent_panel.pending_interaction.is_some()
-            || !self.agent_panel.pending_interaction_queue.is_empty()
-            || !self.agent_panel.local_queued_prompts.is_empty()
-            || !self
-                .agent_panel
-                .composer_input
-                .read(cx)
-                .value()
-                .trim()
-                .is_empty()
-            || !self.agent_panel.attachments.is_empty();
+        let has_active_or_unsent = self.agent_panel.has_active_or_unsent(cx);
         if has_active_or_unsent && self.agent_panel.active_handle.is_some() {
             self.spawn_agent_session_preserving_background(Some(session_path), window, cx);
             self.focus_agent_composer(window, cx);
@@ -2754,7 +2923,9 @@ impl Workspace {
                 AgentRunState::Closed | AgentRunState::Failed(_)
             )
         {
+            let prev_caps = self.agent_panel.capabilities.clone();
             let backup = IdleSwitchBackup {
+                capabilities: prev_caps.clone(),
                 run_state: self.agent_panel.run_state.clone(),
                 snapshot: self.agent_panel.snapshot.clone(),
                 transcript: self.agent_panel.transcript.clone(),
@@ -2780,7 +2951,7 @@ impl Workspace {
             };
             self.agent_panel.reset_session_view_state(cx);
             self.agent_panel.idle_switch_backup = Some(backup);
-            self.agent_panel.capabilities = handle.driver.capabilities();
+            self.agent_panel.capabilities = prev_caps;
             self.agent_panel.run_state = AgentRunState::Starting;
             self.agent_panel.session_loading = true;
             self.agent_panel.applied_prefs_mask = 0;
@@ -2818,7 +2989,14 @@ impl Workspace {
             }
             return;
         }
-        self.discard_pending_edit_preserving_original(None, window, cx);
+        if self
+            .agent_panel
+            .pending_edit
+            .as_ref()
+            .is_none_or(|e| e.submitting.is_none())
+        {
+            self.discard_pending_edit_preserving_original(None, window, cx);
+        }
         if let Some(key) = self.current_active_session_key()
             && self.session.agent_last_sessions.get(&current_profile_id) != Some(&key)
         {
@@ -2880,6 +3058,13 @@ impl Workspace {
             return;
         }
 
+        if self.agent_panel.pending_edit.is_none()
+            && self.agent_panel.attachments.is_empty()
+            && self.try_dispatch_builtin_slash_command(trimmed, window, cx)
+        {
+            return;
+        }
+
         let mut parts = Vec::new();
         let mut images = Vec::new();
         for attachment in &self.agent_panel.attachments {
@@ -2933,7 +3118,10 @@ impl Workspace {
                 .entry_id
                 .clone();
             if let Some(edit) = &mut self.agent_panel.pending_edit {
-                edit.submitting = Some(message_text);
+                edit.submitting = Some(PendingEditSubmission {
+                    text: message_text,
+                    images,
+                });
             }
             self.set_agent_last_error(None, cx);
             if let Err(error) = handle.driver.send(AgentCommand::Fork { entry_id }) {
@@ -3028,6 +3216,7 @@ impl Workspace {
             cx.notify();
             return;
         }
+        self.agent_panel.prompt_in_flight = true;
 
         self.agent_panel.record_prompt_history(&history_entry);
         self.agent_panel.attachments.clear();
@@ -3302,6 +3491,20 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(repo) = self.repository.as_ref() else {
+            return;
+        };
+        let endpoint = AgentEndpoint::from_repository(repo);
+        self.delete_agent_session_files_for_endpoint(endpoint, paths, window, cx);
+    }
+
+    fn delete_agent_session_files_for_endpoint(
+        &mut self,
+        endpoint: AgentEndpoint,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let paths: Vec<PathBuf> = paths
             .into_iter()
             .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("jsonl"))
@@ -3309,10 +3512,6 @@ impl Workspace {
         if paths.is_empty() {
             return;
         }
-        let Some(repo) = self.repository.as_ref() else {
-            return;
-        };
-        let endpoint = AgentEndpoint::from_repository(repo);
         #[cfg(test)]
         let test_sessions_env = self.agent_panel.test_sessions_env.clone();
 
@@ -3603,7 +3802,14 @@ impl Workspace {
 
         if profile_changed {
             if let Some(id) = target_profile {
-                self.discard_pending_edit_preserving_original(None, window, cx);
+                if self
+                    .agent_panel
+                    .pending_edit
+                    .as_ref()
+                    .is_none_or(|e| e.submitting.is_none())
+                {
+                    self.discard_pending_edit_preserving_original(None, window, cx);
+                }
                 let current_profile_id = self.active_agent_profile().id;
                 if let Some(key) = self.current_active_session_key()
                     && self.session.agent_last_sessions.get(&current_profile_id) != Some(&key)
@@ -3728,6 +3934,12 @@ impl Workspace {
             return;
         };
         self.agent_panel.abort_in_flight = true;
+        self.agent_panel.pending_interaction = None;
+        self.agent_panel.pending_interaction_queue.clear();
+        self.agent_panel.interaction_input = None;
+        self.agent_panel.interaction_input_sub = None;
+        self.agent_panel.interaction_deadline = None;
+        self.agent_panel.interaction_timeout_task = Task::ready(());
         if let Err(error) = handle.driver.send(AgentCommand::Abort) {
             self.agent_panel.abort_in_flight = false;
             self.set_agent_last_error(Some(error.to_string()), cx);
@@ -3743,6 +3955,14 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.agent_panel.interaction_selected = 0;
+        self.agent_panel.interaction_timeout_task = Task::ready(());
+        self.agent_panel.interaction_deadline = None;
+        self.agent_panel.interaction_input_sub = None;
+
+        let req_id = interaction_request_id(&req).to_owned();
+        let timeout_ms = interaction_request_timeout_ms(&req).filter(|ms| *ms > 0);
+        let handle_id = self.agent_panel.active_handle.as_ref().map(|h| h.id);
+
         let should_focus = self.agent_panel_focused(window, cx);
         let needs_input = matches!(
             req,
@@ -3764,12 +3984,40 @@ impl Workspace {
                     .placeholder(placeholder)
                     .default_value(prefill)
             });
+            let enter_id = req_id.clone();
+            let sub = cx.subscribe_in(
+                &input,
+                window,
+                move |this, input, event: &InputEvent, window, cx| {
+                    if let InputEvent::PressEnter {
+                        secondary: false,
+                        shift: false,
+                    } = event
+                        && this
+                            .agent_panel
+                            .pending_interaction
+                            .as_ref()
+                            .is_some_and(|pending| interaction_request_id(pending) == enter_id)
+                    {
+                        let value = input.read(cx).value().to_string();
+                        this.respond_agent_interaction(
+                            InteractionResponse::Value {
+                                id: enter_id.clone(),
+                                value,
+                            },
+                            window,
+                            cx,
+                        );
+                    }
+                },
+            );
             if should_focus {
                 input.update(cx, |state, cx| {
                     state.focus(window, cx);
                 });
             }
             self.agent_panel.interaction_input = Some(input);
+            self.agent_panel.interaction_input_sub = Some(sub);
         } else {
             self.agent_panel.interaction_input = None;
             if should_focus {
@@ -3777,6 +4025,79 @@ impl Workspace {
             }
         }
         self.agent_panel.pending_interaction = Some(req);
+
+        if let Some(ms) = timeout_ms {
+            let duration = Duration::from_millis(ms);
+            self.agent_panel.interaction_deadline = Some(Instant::now() + duration);
+            self.agent_panel.interaction_timeout_task =
+                cx.spawn_in(window, async move |workspace, cx| {
+                    cx.background_executor().timer(duration).await;
+                    _ = workspace.update_in(cx, |this, window, cx| {
+                        let still_active =
+                            this.agent_panel.active_handle.as_ref().map(|h| h.id) == handle_id
+                                && this.agent_panel.pending_interaction.as_ref().is_some_and(
+                                    |pending| interaction_request_id(pending) == req_id,
+                                );
+                        if still_active {
+                            this.respond_agent_interaction(
+                                InteractionResponse::Cancel { id: req_id },
+                                window,
+                                cx,
+                            );
+                        }
+                    });
+                });
+        }
+    }
+
+    fn schedule_background_interaction_timeout(
+        &mut self,
+        handle_id: u64,
+        req_id: String,
+        duration: Duration,
+        cx: &mut Context<Self>,
+    ) {
+        let task = cx.spawn(async move |workspace, cx| {
+            cx.background_executor().timer(duration).await;
+            _ = workspace.update(cx, |this, cx| {
+                let Some(bg) = this.agent_panel.background_sessions.get_mut(&handle_id) else {
+                    return;
+                };
+                if !bg
+                    .pending_interaction
+                    .as_ref()
+                    .is_some_and(|pending| interaction_request_id(pending) == req_id)
+                {
+                    return;
+                }
+                bg.pending_interaction = None;
+                bg.interaction_deadline = None;
+                bg.interaction_timeout_task = Task::ready(());
+                _ = bg.handle.driver.send(AgentCommand::RespondInteraction(
+                    InteractionResponse::Cancel { id: req_id },
+                ));
+                if let Some(next_req) = bg.pending_interaction_queue.pop_front() {
+                    let next_id = interaction_request_id(&next_req).to_owned();
+                    let next_timeout =
+                        interaction_request_timeout_ms(&next_req).filter(|ms| *ms > 0);
+                    bg.pending_interaction = Some(next_req);
+                    if let Some(ms) = next_timeout {
+                        let next_duration = Duration::from_millis(ms);
+                        bg.interaction_deadline = Some(Instant::now() + next_duration);
+                        this.schedule_background_interaction_timeout(
+                            handle_id,
+                            next_id,
+                            next_duration,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        });
+        if let Some(bg) = self.agent_panel.background_sessions.get_mut(&handle_id) {
+            bg.interaction_timeout_task = task;
+        }
     }
 
     pub(in crate::workspace) fn respond_agent_interaction(
@@ -3790,6 +4111,9 @@ impl Workspace {
         };
         self.agent_panel.pending_interaction = None;
         self.agent_panel.interaction_input = None;
+        self.agent_panel.interaction_input_sub = None;
+        self.agent_panel.interaction_deadline = None;
+        self.agent_panel.interaction_timeout_task = Task::ready(());
         self.agent_panel.interaction_selected = 0;
         if let Err(error) = handle
             .driver
@@ -4007,16 +4331,54 @@ impl Workspace {
         profile_id: &str,
         summary: &AgentSessionSummary,
     ) -> Option<BackgroundSessionIndicator> {
+        let project_key = self.current_project_key();
         self.agent_panel
             .background_sessions
             .values()
             .filter(|bg| {
                 bg.handle.profile.id == profile_id
+                    && project_key
+                        .as_deref()
+                        .is_none_or(|key| bg.handle.project_key == key)
                     && (bg.matches_session_key(&summary.path)
                         || bg.snapshot.session_id.as_deref() == Some(summary.id.as_str()))
             })
-            .max_by_key(|bg| bg.last_active_at)
+            .max_by_key(|bg| (bg.last_active_at, bg.handle.id))
             .map(BackgroundAgentSession::indicator)
+    }
+
+    pub(super) fn profile_background_indicator(
+        &self,
+        profile_id: &str,
+    ) -> Option<BackgroundSessionIndicator> {
+        let project_key = self.current_project_key();
+        let mut best: Option<BackgroundSessionIndicator> = None;
+        for bg in self.agent_panel.background_sessions.values() {
+            if bg.handle.profile.id != profile_id {
+                continue;
+            }
+            if project_key
+                .as_deref()
+                .is_some_and(|key| bg.handle.project_key != key)
+            {
+                continue;
+            }
+            match bg.indicator() {
+                BackgroundSessionIndicator::Attention => {
+                    return Some(BackgroundSessionIndicator::Attention);
+                }
+                BackgroundSessionIndicator::Running => {
+                    best = Some(BackgroundSessionIndicator::Running);
+                }
+                BackgroundSessionIndicator::Unread => {
+                    if best.is_none() {
+                        best = Some(BackgroundSessionIndicator::Unread);
+                    }
+                }
+                BackgroundSessionIndicator::Idle => {}
+            }
+        }
+        best
     }
 
     #[allow(dead_code)]
@@ -4649,6 +5011,7 @@ impl Workspace {
                 self.agent_panel.local_queued_prompts.insert(0, prompt);
                 self.set_agent_last_error(Some(error.to_string()), cx);
             } else {
+                self.agent_panel.prompt_in_flight = true;
                 self.agent_panel.request_scroll_to_bottom(true, cx);
             }
         } else {
@@ -4673,6 +5036,7 @@ impl Workspace {
                 let is_streaming = state.is_streaming;
                 self.agent_panel.idle_switch_backup = None;
                 self.agent_panel.session_loading = false;
+                self.agent_panel.prompt_in_flight = false;
                 self.agent_panel.abort_in_flight = false;
                 self.agent_panel.run_state = if state.is_compacting {
                     AgentRunState::Compacting
@@ -4732,6 +5096,7 @@ impl Workspace {
             }
             AgentEvent::RunStateChanged(run_state) => {
                 let is_streaming = matches!(run_state, AgentRunState::Streaming);
+                self.agent_panel.prompt_in_flight = false;
                 if is_streaming {
                     self.agent_panel.last_submitted_draft = None;
                 }
@@ -4943,6 +5308,7 @@ impl Workspace {
             }
             AgentEvent::PromptHandled { message: _ } => {}
             AgentEvent::PromptRejected { message, error } => {
+                self.agent_panel.prompt_in_flight = false;
                 self.set_agent_last_error(Some(error), cx);
                 if self
                     .agent_panel
@@ -5048,7 +5414,7 @@ impl Workspace {
                     .is_some_and(|e| e.submitting.is_some())
                     && let Some(mut edit) = self.agent_panel.pending_edit.take()
                 {
-                    let edited_text = edit.submitting.take().unwrap_or_default();
+                    let submission = edit.submitting.take().unwrap_or_default();
                     self.agent_panel
                         .transcript_view
                         .update(cx, |view, cx| view.set_editing_from(None, cx));
@@ -5063,22 +5429,24 @@ impl Workspace {
                     self.agent_panel.request_scroll_to_bottom(true, cx);
                     self.set_agent_last_error(None, cx);
 
-                    if let Some(handle) = self.agent_panel.active_handle.clone()
-                        && let Err(error) = handle.driver.send(AgentCommand::Prompt {
-                            text: edited_text,
+                    if let Some(handle) = self.agent_panel.active_handle.clone() {
+                        if let Err(error) = handle.driver.send(AgentCommand::Prompt {
+                            text: submission.text,
                             delivery: DeliveryMode::Normal,
-                            images: Vec::new(),
-                        })
-                    {
-                        if let Some((draft_text, draft_atts)) =
-                            self.agent_panel.last_submitted_draft.take()
-                        {
-                            self.agent_panel.attachments = draft_atts;
-                            self.agent_panel.composer_input.update(cx, |state, cx| {
-                                state.set_value(draft_text, window, cx);
-                            });
+                            images: submission.images,
+                        }) {
+                            if let Some((draft_text, draft_atts)) =
+                                self.agent_panel.last_submitted_draft.take()
+                            {
+                                self.agent_panel.attachments = draft_atts;
+                                self.agent_panel.composer_input.update(cx, |state, cx| {
+                                    state.set_value(draft_text, window, cx);
+                                });
+                            }
+                            self.set_agent_last_error(Some(error.to_string()), cx);
+                        } else {
+                            self.agent_panel.prompt_in_flight = true;
                         }
-                        self.set_agent_last_error(Some(error.to_string()), cx);
                     }
 
                     let current_key = self.current_active_session_key();
@@ -5161,9 +5529,32 @@ impl Workspace {
             }
             AgentEvent::AgentSettled { aborted } => {
                 self.agent_panel.pending_edit_cleanup = None;
+                self.agent_panel.prompt_in_flight = false;
                 self.agent_panel.abort_in_flight = false;
                 self.agent_panel.snapshot.is_streaming = false;
                 self.agent_panel.run_state = AgentRunState::Idle;
+                if aborted {
+                    self.agent_panel.pending_interaction = None;
+                    self.agent_panel.pending_interaction_queue.clear();
+                    self.agent_panel.interaction_input = None;
+                    self.agent_panel.interaction_input_sub = None;
+                    self.agent_panel.interaction_deadline = None;
+                    self.agent_panel.interaction_timeout_task = Task::ready(());
+                    let queued = std::mem::take(&mut self.agent_panel.local_queued_prompts);
+                    if !queued.is_empty() {
+                        let current = self.agent_panel.composer_input.read(cx).value().to_string();
+                        if let Some(next_text) = restore_local_queued_prompts(
+                            queued,
+                            &mut self.agent_panel.attachments,
+                            &mut self.agent_panel.next_image_attachment_id,
+                            current,
+                        ) {
+                            self.agent_panel.composer_input.update(cx, |state, cx| {
+                                state.set_value(next_text, window, cx);
+                            });
+                        }
+                    }
+                }
                 self.agent_panel.transcript_view.update(cx, |view, cx| {
                     view.on_turn_settled(&self.agent_panel.transcript, aborted, cx);
                 });
@@ -5284,6 +5675,7 @@ impl Workspace {
                 if let Some(backup) = self.agent_panel.idle_switch_backup.take() {
                     self.agent_panel.run_state = backup.run_state;
                     if self.agent_panel.transcript.is_empty() {
+                        self.agent_panel.capabilities = backup.capabilities;
                         self.agent_panel.snapshot = backup.snapshot;
                         self.agent_panel.transcript = backup.transcript;
                         self.agent_panel.fork_messages = backup.fork_messages;
@@ -5438,14 +5830,29 @@ impl Workspace {
             }
             AgentEvent::Exited { stderr_tail } => {
                 self.agent_panel.session_loading = false;
+                self.agent_panel.prompt_in_flight = false;
                 self.agent_panel.abort_in_flight = false;
                 self.agent_panel.snapshot.is_streaming = false;
+                self.agent_panel.snapshot.is_compacting = false;
+                self.agent_panel.pending_interaction = None;
+                self.agent_panel.pending_interaction_queue.clear();
+                self.agent_panel.interaction_input = None;
+                self.agent_panel.interaction_input_sub = None;
+                self.agent_panel.interaction_deadline = None;
+                self.agent_panel.interaction_timeout_task = Task::ready(());
                 if matches!(
                     self.agent_panel.run_state,
-                    AgentRunState::Idle | AgentRunState::Starting | AgentRunState::Streaming
+                    AgentRunState::Idle
+                        | AgentRunState::Starting
+                        | AgentRunState::Streaming
+                        | AgentRunState::Compacting
+                        | AgentRunState::Retrying { .. }
                 ) {
                     self.agent_panel.run_state = AgentRunState::Closed;
                 }
+                self.agent_panel.transcript_view.update(cx, |view, cx| {
+                    view.set_streaming(false, cx);
+                });
                 if !stderr_tail.trim().is_empty() && self.agent_panel.last_error.is_none() {
                     self.set_agent_last_error(Some(stderr_tail), cx);
                 }
@@ -5469,8 +5876,9 @@ impl Workspace {
         let mut locator_update: Option<(String, PathBuf)> = None;
         let mut sync_paths: Vec<PathBuf> = Vec::new();
         let mut needs_rescan = false;
-        let mut prune_idle = false;
         let mut deleted_session_id: Option<String> = None;
+        let mut next_img_id = self.agent_panel.next_image_attachment_id;
+        let mut bg_edit_cleanup: Option<(Option<PathBuf>, Option<String>)> = None;
 
         let Some(bg) = self.agent_panel.background_sessions.get_mut(&handle_id) else {
             return;
@@ -5483,6 +5891,9 @@ impl Workspace {
                 thinking_levels,
                 messages,
             } => {
+                bg.idle_switch_backup = None;
+                bg.session_loading = false;
+                bg.prompt_in_flight = false;
                 bg.abort_in_flight = false;
                 bg.run_state = if state.is_compacting {
                     AgentRunState::Compacting
@@ -5514,6 +5925,24 @@ impl Workspace {
                     }) {
                         bg.local_queued_prompts.insert(0, prompt);
                         bg.last_error = Some(error.to_string());
+                    } else {
+                        bg.prompt_in_flight = true;
+                    }
+                }
+                if let Some(cleanup) = bg.pending_edit_cleanup.as_ref() {
+                    let current_key = bg.session_key.clone().or_else(|| {
+                        resolve_session_locator(
+                            bg.handle.profile.protocol,
+                            bg.snapshot.session_file.as_ref(),
+                            bg.snapshot.session_id.as_deref(),
+                        )
+                    });
+                    if cleanup.original_session_file.is_some()
+                        && current_key != cleanup.original_session_file
+                        && let Some(cleanup) = bg.pending_edit_cleanup.take()
+                    {
+                        bg_edit_cleanup =
+                            Some((cleanup.original_session_file, cleanup.original_session_name));
                     }
                 }
                 check_prefs = true;
@@ -5521,6 +5950,7 @@ impl Workspace {
             }
             AgentEvent::RunStateChanged(run_state) => {
                 let is_streaming = matches!(run_state, AgentRunState::Streaming);
+                bg.prompt_in_flight = false;
                 if is_streaming {
                     bg.last_submitted_draft = None;
                 }
@@ -5528,6 +5958,7 @@ impl Workspace {
                     run_state,
                     AgentRunState::Idle | AgentRunState::Closed | AgentRunState::Failed(_)
                 ) {
+                    bg.session_loading = false;
                     bg.abort_in_flight = false;
                 }
                 bg.snapshot.is_streaming = is_streaming;
@@ -5537,6 +5968,7 @@ impl Workspace {
                 notify_workspace = true;
             }
             AgentEvent::TranscriptReplaced(items) => {
+                bg.idle_switch_backup = None;
                 bg.transcript = items;
                 notify_workspace = true;
             }
@@ -5666,6 +6098,7 @@ impl Workspace {
             }
             AgentEvent::PromptHandled { .. } => {}
             AgentEvent::PromptRejected { message, error } => {
+                bg.prompt_in_flight = false;
                 bg.last_error = Some(error);
                 if bg.draft_text.trim().is_empty() && bg.draft_attachments.is_empty() {
                     if let Some((draft_text, draft_atts)) = bg.last_submitted_draft.take() {
@@ -5722,6 +6155,22 @@ impl Workspace {
                     bg.session_key = Some(path.clone());
                     locator_update = Some((bg.handle.profile.id.clone(), path));
                 }
+                if let Some(cleanup) = bg.pending_edit_cleanup.as_ref() {
+                    let current_key = bg.session_key.clone().or_else(|| {
+                        resolve_session_locator(
+                            bg.handle.profile.protocol,
+                            bg.snapshot.session_file.as_ref(),
+                            bg.snapshot.session_id.as_deref(),
+                        )
+                    });
+                    if cleanup.original_session_file.is_some()
+                        && current_key != cleanup.original_session_file
+                        && let Some(cleanup) = bg.pending_edit_cleanup.take()
+                    {
+                        bg_edit_cleanup =
+                            Some((cleanup.original_session_file, cleanup.original_session_name));
+                    }
+                }
                 notify_workspace = true;
             }
             AgentEvent::ModelChanged { model } => {
@@ -5748,9 +6197,55 @@ impl Workspace {
                 bg.fork_messages = messages;
             }
             AgentEvent::Forked { restored_text } => {
-                let (atts, body) = parse_prompt_with_attachments(&restored_text);
-                bg.draft_attachments = atts;
-                bg.draft_text = body;
+                if bg
+                    .pending_edit
+                    .as_ref()
+                    .is_some_and(|e| e.submitting.is_some())
+                    && let Some(mut edit) = bg.pending_edit.take()
+                {
+                    let submission = edit.submitting.take().unwrap_or_default();
+                    let raw_text = std::mem::take(&mut bg.draft_text);
+                    let raw_atts = std::mem::take(&mut bg.draft_attachments);
+                    bg.last_submitted_draft = Some((raw_text, raw_atts));
+                    bg.last_error = None;
+
+                    if let Err(error) = bg.handle.driver.send(AgentCommand::Prompt {
+                        text: submission.text,
+                        delivery: DeliveryMode::Normal,
+                        images: submission.images,
+                    }) {
+                        if let Some((draft_text, draft_atts)) = bg.last_submitted_draft.take() {
+                            bg.draft_text = draft_text;
+                            bg.draft_attachments = draft_atts;
+                        }
+                        bg.last_error = Some(error.to_string());
+                    } else {
+                        bg.prompt_in_flight = true;
+                    }
+
+                    let current_key = bg.session_key.clone().or_else(|| {
+                        resolve_session_locator(
+                            bg.handle.profile.protocol,
+                            bg.snapshot.session_file.as_ref(),
+                            bg.snapshot.session_id.as_deref(),
+                        )
+                    });
+                    if edit.original_session_file.is_some()
+                        && edit.original_session_file != current_key
+                    {
+                        bg_edit_cleanup =
+                            Some((edit.original_session_file, edit.original_session_name));
+                    } else if edit.original_session_file.is_some() {
+                        bg.pending_edit_cleanup = Some(PendingEditCleanup {
+                            original_session_file: edit.original_session_file,
+                            original_session_name: edit.original_session_name,
+                        });
+                    }
+                } else {
+                    let (atts, body) = parse_prompt_with_attachments(&restored_text);
+                    bg.draft_attachments = atts;
+                    bg.draft_text = body;
+                }
                 notify_workspace = true;
             }
             AgentEvent::UsageUpdated(usage) => {
@@ -5810,12 +6305,28 @@ impl Workspace {
                 notify_workspace = true;
             }
             AgentEvent::AgentSettled { aborted } => {
+                bg.pending_edit_cleanup = None;
+                bg.prompt_in_flight = false;
                 bg.abort_in_flight = false;
                 bg.snapshot.is_streaming = false;
                 bg.run_state = AgentRunState::Idle;
                 bg.has_unread_output = true;
                 bg.last_active_at = Instant::now();
-                if !aborted && !bg.is_streaming_or_active() && !bg.local_queued_prompts.is_empty() {
+                if aborted {
+                    bg.pending_interaction = None;
+                    bg.pending_interaction_queue.clear();
+                    bg.interaction_deadline = None;
+                    bg.interaction_timeout_task = Task::ready(());
+                    let queued = std::mem::take(&mut bg.local_queued_prompts);
+                    if let Some(next_text) = restore_local_queued_prompts(
+                        queued,
+                        &mut bg.draft_attachments,
+                        &mut next_img_id,
+                        std::mem::take(&mut bg.draft_text),
+                    ) {
+                        bg.draft_text = next_text;
+                    }
+                } else if !bg.is_streaming_or_active() && !bg.local_queued_prompts.is_empty() {
                     let prompt = bg.local_queued_prompts.remove(0);
                     if let Err(error) = bg.handle.driver.send(AgentCommand::Prompt {
                         text: prompt.text.clone(),
@@ -5824,9 +6335,9 @@ impl Workspace {
                     }) {
                         bg.local_queued_prompts.insert(0, prompt);
                         bg.last_error = Some(error.to_string());
+                    } else {
+                        bg.prompt_in_flight = true;
                     }
-                } else {
-                    prune_idle = true;
                 }
                 notify_workspace = true;
             }
@@ -5834,7 +6345,19 @@ impl Workspace {
                 bg.has_unread_output = true;
                 bg.last_active_at = Instant::now();
                 if bg.pending_interaction.is_none() {
+                    let req_id = interaction_request_id(&req).to_owned();
+                    let timeout_ms = interaction_request_timeout_ms(&req).filter(|ms| *ms > 0);
                     bg.pending_interaction = Some(req);
+                    if let Some(ms) = timeout_ms {
+                        let duration = Duration::from_millis(ms);
+                        bg.interaction_deadline = Some(Instant::now() + duration);
+                        self.schedule_background_interaction_timeout(
+                            handle_id, req_id, duration, cx,
+                        );
+                    } else {
+                        bg.interaction_deadline = None;
+                        bg.interaction_timeout_task = Task::ready(());
+                    }
                 } else {
                     bg.pending_interaction_queue.push_back(req);
                 }
@@ -5911,8 +6434,40 @@ impl Workspace {
                 notify_workspace = true;
             }
             AgentEvent::SwitchSessionAborted { error } => {
+                bg.session_loading = false;
                 if let Some(err) = error {
                     bg.last_error = Some(err);
+                }
+                if let Some(backup) = bg.idle_switch_backup.take() {
+                    bg.run_state = backup.run_state;
+                    if bg.transcript.is_empty() {
+                        bg.capabilities = backup.capabilities;
+                        bg.snapshot = backup.snapshot;
+                        bg.transcript = backup.transcript;
+                        bg.fork_messages = backup.fork_messages;
+                        bg.models = backup.models;
+                        bg.thinking_levels = backup.thinking_levels;
+                        bg.thinking_level_choices = backup.thinking_level_choices;
+                        bg.available_commands = backup.available_commands;
+                        bg.modes = backup.modes;
+                        bg.current_mode_id = backup.current_mode_id;
+                        bg.config_options = backup.config_options;
+                        bg.plan_entries = backup.plan_entries;
+                        bg.plan_collapsed = backup.plan_collapsed;
+                        bg.usage = backup.usage;
+                        bg.extension_statuses = backup.extension_statuses;
+                        bg.extension_widgets = backup.extension_widgets;
+                        bg.title_override = backup.title_override;
+                        bg.tool_repo_paths = backup.tool_repo_paths;
+                        bg.applied_prefs_mask = backup.applied_prefs_mask;
+                        bg.session_key = backup.active_session_key;
+                        if bg.last_error.is_none() {
+                            bg.last_error = backup.last_error;
+                        }
+                        if let Some(path) = backup.agent_session_path {
+                            locator_update = Some((bg.handle.profile.id.clone(), path));
+                        }
+                    }
                 }
                 notify_workspace = true;
             }
@@ -5921,6 +6476,8 @@ impl Workspace {
                 message,
                 ..
             } => {
+                bg.session_loading = false;
+                bg.idle_switch_backup = None;
                 bg.snapshot.session_id = Some(session_id);
                 bg.snapshot.is_streaming = false;
                 bg.snapshot.is_compacting = false;
@@ -5954,32 +6511,100 @@ impl Workspace {
                 notify_workspace = true;
             }
             AgentEvent::ForkFailed { error } => {
+                if let Some(edit) = &mut bg.pending_edit {
+                    edit.submitting = None;
+                }
                 if !error.trim().is_empty() {
                     bg.last_error = Some(error);
                     notify_workspace = true;
                 }
             }
             AgentEvent::Error(message) => {
+                bg.session_loading = false;
                 bg.last_error = Some(message);
                 notify_workspace = true;
             }
             AgentEvent::Exited { stderr_tail } => {
+                bg.session_loading = false;
+                bg.prompt_in_flight = false;
                 bg.abort_in_flight = false;
                 bg.snapshot.is_streaming = false;
+                bg.snapshot.is_compacting = false;
+                bg.pending_interaction = None;
+                bg.pending_interaction_queue.clear();
+                bg.interaction_deadline = None;
+                bg.interaction_timeout_task = Task::ready(());
                 if matches!(
                     bg.run_state,
-                    AgentRunState::Idle | AgentRunState::Starting | AgentRunState::Streaming
+                    AgentRunState::Idle
+                        | AgentRunState::Starting
+                        | AgentRunState::Streaming
+                        | AgentRunState::Compacting
+                        | AgentRunState::Retrying { .. }
                 ) {
                     bg.run_state = AgentRunState::Closed;
                 }
                 if !stderr_tail.trim().is_empty() && bg.last_error.is_none() {
                     bg.last_error = Some(stderr_tail);
                 }
-                prune_idle = true;
                 notify_workspace = true;
             }
         }
 
+        self.agent_panel.next_image_attachment_id = next_img_id;
+        if let Some((orig, orig_name)) = bg_edit_cleanup
+            && let Some(orig) = orig
+        {
+            let bg_snapshot = self
+                .agent_panel
+                .background_sessions
+                .get(&handle_id)
+                .map(|bg| {
+                    (
+                        bg.handle.clone(),
+                        bg.capabilities.clone(),
+                        bg.snapshot.session_id.clone(),
+                    )
+                });
+            if let Some((handle, caps, sid)) = bg_snapshot {
+                let effective_name = orig_name.filter(|n| !n.trim().is_empty()).or_else(|| {
+                    orig.to_str()
+                        .and_then(|s| self.session.agent_session_titles.get(s))
+                        .filter(|n| !n.trim().is_empty())
+                        .cloned()
+                });
+                if let Some(name) = effective_name {
+                    if handle
+                        .driver
+                        .send(AgentCommand::SetSessionName { name: name.clone() })
+                        .is_ok()
+                        && let Some(bg) = self.agent_panel.background_sessions.get_mut(&handle_id)
+                    {
+                        bg.snapshot.session_name = Some(name.clone());
+                    }
+                    if !caps.supports_session_rename
+                        && let Some(sid) = sid.as_deref().filter(|s| !s.trim().is_empty())
+                    {
+                        self.session
+                            .agent_session_titles
+                            .insert(sid.to_owned(), name);
+                        self.window_session.session_revision += 1;
+                    }
+                }
+                if orig.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+                    self.delete_agent_session_files_for_endpoint(
+                        handle.endpoint,
+                        vec![orig],
+                        window,
+                        cx,
+                    );
+                } else if caps.supports_session_delete {
+                    _ = handle
+                        .driver
+                        .send(AgentCommand::DeleteSession { path: orig });
+                }
+            }
+        }
         if let Some(session_id) = deleted_session_id {
             self.agent_panel
                 .sessions
@@ -6000,9 +6625,6 @@ impl Workspace {
         }
         if needs_rescan {
             self.rescan_workspace(window, cx);
-        }
-        if prune_idle {
-            self.prune_idle_background_sessions();
         }
         if notify_workspace {
             cx.notify();
@@ -6158,8 +6780,8 @@ impl Workspace {
                         .session
                         .agent_lean_active_tab
                         .unwrap_or(RightInspectorTab::Agent);
-                    let running = self.agent_panel.is_streaming_or_active();
-                    let attention = self.agent_panel.needs_attention();
+                    let running = self.agent_panel.any_session_running();
+                    let attention = self.agent_panel.any_session_needs_attention();
                     let tab_header = h_flex()
                         .id("right-inspector-tabs")
                         .debug_selector(|| "right-inspector-tabs".into())
@@ -6398,6 +7020,46 @@ fn first_user_prompt_title(transcript: &[TranscriptItem]) -> Option<String> {
         Some(format!("{snippet}…"))
     } else {
         Some(snippet)
+    }
+}
+
+fn restore_local_queued_prompts(
+    queued: Vec<QueuedPrompt>,
+    attachments: &mut Vec<ContextAttachment>,
+    next_image_id: &mut u64,
+    draft_text: String,
+) -> Option<String> {
+    if queued.is_empty() {
+        return None;
+    }
+    let mut restored_texts = Vec::new();
+    for prompt in queued {
+        let (atts, body) = parse_prompt_with_attachments(&prompt.text);
+        attachments.extend(atts);
+        for img in prompt.images {
+            let id = *next_image_id;
+            *next_image_id += 1;
+            attachments.push(ContextAttachment::Image {
+                id,
+                label: t!("agent.clipboard_image").into_owned(),
+                mime_type: img.mime_type,
+                base64_data: img.data,
+                thumbnail: None,
+            });
+        }
+        if !body.is_empty() {
+            restored_texts.push(body);
+        }
+    }
+    if restored_texts.is_empty() {
+        None
+    } else {
+        let restored = restored_texts.join("\n");
+        Some(if draft_text.trim().is_empty() {
+            restored
+        } else {
+            format!("{restored}\n{draft_text}")
+        })
     }
 }
 
@@ -6772,5 +7434,35 @@ fn apply_saved_preferences_with_mask(
             }
         }
         *applied_prefs_mask |= PREF_CONFIG;
+    }
+}
+
+pub(super) fn interaction_request_id(req: &InteractionRequest) -> &str {
+    match req {
+        InteractionRequest::Select { id, .. }
+        | InteractionRequest::Confirm { id, .. }
+        | InteractionRequest::Input { id, .. }
+        | InteractionRequest::Editor { id, .. }
+        | InteractionRequest::Permission { id, .. } => id,
+    }
+}
+
+fn interaction_request_timeout_ms(req: &InteractionRequest) -> Option<u64> {
+    match req {
+        InteractionRequest::Select { timeout_ms, .. }
+        | InteractionRequest::Confirm { timeout_ms, .. }
+        | InteractionRequest::Input { timeout_ms, .. }
+        | InteractionRequest::Editor { timeout_ms, .. } => *timeout_ms,
+        InteractionRequest::Permission { .. } => None,
+    }
+}
+
+fn set_interaction_request_timeout(req: &mut InteractionRequest, next: Option<u64>) {
+    match req {
+        InteractionRequest::Select { timeout_ms, .. }
+        | InteractionRequest::Confirm { timeout_ms, .. }
+        | InteractionRequest::Input { timeout_ms, .. }
+        | InteractionRequest::Editor { timeout_ms, .. } => *timeout_ms = next,
+        InteractionRequest::Permission { .. } => {}
     }
 }

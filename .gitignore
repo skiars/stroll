@@ -2,6 +2,7 @@
 .runtime/
 /target/
 temp/
+__pycache__
 
 .env
 .package-macos-*

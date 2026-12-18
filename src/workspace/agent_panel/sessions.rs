@@ -79,6 +79,22 @@ fn compact_folder_badge(cwd: &Path) -> String {
 }
 
 impl Workspace {
+    fn session_display_title(&self, summary: &AgentSessionSummary) -> String {
+        self.session
+            .agent_session_titles
+            .get(&summary.id)
+            .filter(|t| !t.trim().is_empty())
+            .or_else(|| {
+                summary
+                    .path
+                    .to_str()
+                    .and_then(|p| self.session.agent_session_titles.get(p))
+                    .filter(|t| !t.trim().is_empty())
+            })
+            .cloned()
+            .unwrap_or_else(|| summary.title.clone())
+    }
+
     fn partitioned_agent_sessions(
         &self,
         cx: &App,
@@ -111,7 +127,9 @@ impl Workspace {
 
         for summary in &self.agent_panel.sessions {
             if !query.is_empty() {
-                let matches_query = summary.title.to_ascii_lowercase().contains(&query)
+                let display_title = self.session_display_title(summary);
+                let matches_query = display_title.to_ascii_lowercase().contains(&query)
+                    || summary.title.to_ascii_lowercase().contains(&query)
                     || summary.id.to_ascii_lowercase().contains(&query)
                     || summary
                         .worktree_name
@@ -294,7 +312,7 @@ impl Workspace {
                 .is_some_and(|(p, exp)| *p == del_path && *exp > Instant::now());
             let path = summary.path.clone();
             let session_id = summary.id.clone();
-            let title = summary.title.clone();
+            let title = self.session_display_title(summary);
             let worktree_badge = (!item.is_other_project && show_worktree_badge).then(|| {
                 let label = if item.is_main_worktree {
                     item.worktree_name

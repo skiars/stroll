@@ -35,6 +35,7 @@ import tempfile
 import threading
 import time
 import tomllib
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -391,8 +392,11 @@ class ActiveTurn:
     pending_permissions: dict[str, dict[str, Any]] = dataclasses.field(
         default_factory=dict
     )
-    delayed_cancels: dict[str, asyncio.Task[None]] = dataclasses.field(
-        default_factory=dict
+    delayed_cancels: dict[str, tuple[ClientConnection, asyncio.Task[None]]] = (
+        dataclasses.field(default_factory=dict)
+    )
+    load_waiters: list[tuple[ClientConnection, Any]] = dataclasses.field(
+        default_factory=list
     )
 
 
@@ -408,6 +412,8 @@ class SessionState:
         dataclasses.field(default_factory=collections.deque)
     )
     loading_replay: list[dict[str, Any]] | None = None
+    clients: set[ClientConnection] = dataclasses.field(default_factory=set)
+    loading_clients: set[ClientConnection] = dataclasses.field(default_factory=set)
 
     def append_completed(self, items: list[dict[str, Any]]) -> None:
         self.completed_updates.extend(items)
@@ -488,7 +494,7 @@ class AcpWorker:
         self.wait_task: asyncio.Task[None] | None = None
 
         self.stderr_tail = bytearray()
-        self.client: ClientConnection | None = None
+        self.clients: set[ClientConnection] = set()
         self.exited = False
 
         self.next_upstream_id = 1
@@ -499,7 +505,11 @@ class AcpWorker:
         self.init_in_flight = False
 
         self.sessions: dict[str, SessionState] = {}
+        self.recently_closed_sessions: dict[str, None] = {}
         self.pending_permissions: dict[str, tuple[str | None, dict[str, Any]]] = {}
+        self.recently_answered_permissions: collections.deque[str] = collections.deque(
+            maxlen=256
+        )
         self.worker_available_commands: dict[str, Any] | None = None
 
     @property
@@ -529,31 +539,39 @@ class AcpWorker:
         self.wait_task = asyncio.create_task(self._wait_exit())
 
     async def attach_client(self, client: ClientConnection) -> None:
-        if self.client is not None and self.client is not client:
-            old = self.client
-            self.client = None
-            await self._on_client_disconnected(old)
-            await old.close()
-        self.client = client
+        self.clients.add(client)
         log_daemon(
-            f"Client attached (pid={client.peer_pid}) to cwd={self.cwd!r} (worker pid={self.proc.pid if self.proc else None})"
+            f"Client attached (pid={client.peer_pid}) to cwd={self.cwd!r} "
+            f"(worker pid={self.proc.pid if self.proc else None}, clients={len(self.clients)})"
         )
 
     async def detach_client(self, client: ClientConnection) -> None:
-        if self.client is client:
-            self.client = None
+        if client in self.clients:
+            self.clients.discard(client)
             log_daemon(
-                f"Client detached (pid={client.peer_pid}) from cwd={self.cwd!r}"
+                f"Client detached (pid={client.peer_pid}) from cwd={self.cwd!r} "
+                f"(remaining clients={len(self.clients)})"
             )
         await self._on_client_disconnected(client)
 
     async def _on_client_disconnected(self, client: ClientConnection) -> None:
         # Preserve any permissions whose cancel grace timer has not expired yet.
         for session in self.sessions.values():
+            session.clients.discard(client)
+            session.loading_clients.discard(client)
             if session.active_turn is not None:
-                for task in list(session.active_turn.delayed_cancels.values()):
-                    task.cancel()
-                session.active_turn.delayed_cancels.clear()
+                for key, (owner, task) in list(
+                    session.active_turn.delayed_cancels.items()
+                ):
+                    if owner is client:
+                        task.cancel()
+                        session.active_turn.delayed_cancels.pop(key, None)
+                if session.active_turn.load_waiters:
+                    session.active_turn.load_waiters = [
+                        (c, cid)
+                        for (c, cid) in session.active_turn.load_waiters
+                        if c is not client
+                    ]
             if session.queued_prompts:
                 session.queued_prompts = collections.deque(
                     item for item in session.queued_prompts if item[0] is not client
@@ -566,14 +584,17 @@ class AcpWorker:
         ]
 
     async def shutdown(self) -> None:
-        if self.client is not None:
-            await self.client.close()
-            self.client = None
+        for client in list(self.clients):
+            await client.close()
+        self.clients.clear()
         for session in self.sessions.values():
+            session.clients.clear()
+            session.loading_clients.clear()
             if session.active_turn is not None:
-                for task in session.active_turn.delayed_cancels.values():
+                for _, task in list(session.active_turn.delayed_cancels.values()):
                     task.cancel()
                 session.active_turn.delayed_cancels.clear()
+                session.active_turn.load_waiters.clear()
         if self.proc is not None and self.proc.returncode is None:
             try:
                 if self.proc.stdin is not None and not self.proc.stdin.is_closing():
@@ -611,15 +632,65 @@ class AcpWorker:
                 return False
 
     async def _send_to_client(self, client: ClientConnection | None, obj: Any) -> None:
-        if client is None or client is not self.client or client.closed:
+        if client is None or client not in self.clients or client.closed:
             return
         ok = await client.send_obj(obj)
-        if not ok and self.client is client:
+        if not ok and client in self.clients:
             await self.detach_client(client)
 
-    async def _send_to_active_client(self, obj: Any) -> None:
-        if self.client is not None:
-            await self._send_to_client(self.client, obj)
+    async def _send_to_clients(
+        self, clients: Iterable[ClientConnection], obj: Any
+    ) -> None:
+        for client in list(clients):
+            await self._send_to_client(client, obj)
+
+    def _mark_session_closed(self, session_id: str) -> None:
+        self.recently_closed_sessions[session_id] = None
+        while len(self.recently_closed_sessions) > 1000:
+            oldest = next(iter(self.recently_closed_sessions))
+            self.recently_closed_sessions.pop(oldest, None)
+
+    async def _evict_session(
+        self, session_id: str, reason: str = "Session closed"
+    ) -> None:
+        session = self.sessions.pop(session_id, None)
+        for key in [
+            k for k, (sid, _) in self.pending_permissions.items() if sid == session_id
+        ]:
+            self.pending_permissions.pop(key, None)
+        if session is None:
+            return
+        session.clients.clear()
+        session.loading_clients.clear()
+        session.loading_replay = None
+        if session.active_turn is not None:
+            turn = session.active_turn
+            session.active_turn = None
+            for _, task in list(turn.delayed_cancels.values()):
+                task.cancel()
+            turn.delayed_cancels.clear()
+            turn.pending_permissions.clear()
+            waiters = list(turn.load_waiters)
+            turn.load_waiters.clear()
+            for w_client, w_id in waiters:
+                await self._send_to_client(
+                    w_client,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": w_id,
+                        "error": {"code": -32000, "message": reason},
+                    },
+                )
+        while session.queued_prompts:
+            q_client, q_cid, _ = session.queued_prompts.popleft()
+            await self._send_to_client(
+                q_client,
+                {
+                    "jsonrpc": "2.0",
+                    "id": q_cid,
+                    "error": {"code": -32000, "message": reason},
+                },
+            )
 
     def _get_or_create_session(self, session_id: str) -> SessionState:
         state = self.sessions.get(session_id)
@@ -695,15 +766,32 @@ class AcpWorker:
 
         if method == "session/load":
             session_id = params.get("sessionId")
-            if isinstance(session_id, str) and session_id in self.sessions:
-                session = self.sessions[session_id]
-                if session.active_turn is not None:
-                    await self._replay_active_session_load(client, client_id, session)
+            if isinstance(session_id, str) and session_id:
+                self.recently_closed_sessions.pop(session_id, None)
+                existing = self.sessions.get(session_id)
+                if existing is not None and existing.active_turn is not None:
+                    await self._replay_active_session_load(client, client_id, existing)
                     return
-                session.loading_replay = []
-            elif isinstance(session_id, str) and session_id:
                 session = self._get_or_create_session(session_id)
-                session.loading_replay = []
+                session.clients.add(client)
+                session.loading_clients.add(client)
+                if session.loading_replay is None:
+                    session.loading_replay = []
+            await self._forward_client_request(
+                client,
+                client_id,
+                method,
+                params,
+                raw_msg,
+                session_id=session_id if isinstance(session_id, str) else None,
+            )
+            return
+
+        if method == "session/close":
+            session_id = params.get("sessionId")
+            if isinstance(session_id, str) and session_id:
+                self._mark_session_closed(session_id)
+                await self._evict_session(session_id)
             await self._forward_client_request(
                 client,
                 client_id,
@@ -721,7 +809,9 @@ class AcpWorker:
                     client, client_id, method, params, raw_msg
                 )
                 return
+            self.recently_closed_sessions.pop(session_id, None)
             session = self._get_or_create_session(session_id)
+            session.clients.add(client)
             if session.active_turn is not None:
                 session.queued_prompts.append((client, client_id, params))
                 return
@@ -833,34 +923,57 @@ class AcpWorker:
     ) -> None:
         turn = session.active_turn
         assert turn is not None
+        completed_snapshot = list(session.completed_updates)
         log_daemon(
             f"Replaying active turn for session={session.session_id} "
-            f"(completed={len(session.completed_updates)}, live_updates={len(turn.updates)}, "
+            f"(completed={len(completed_snapshot)}, live_updates={len(turn.updates)}, "
             f"pending_perms={len(turn.pending_permissions)})"
         )
-        for item in session.completed_updates:
+        for item in completed_snapshot:
             await self._send_to_client(client, item)
         if turn.prompt_text:
             await self._send_to_client(
                 client, make_user_chunk_notification(session.session_id, turn.prompt_text)
             )
-        await self._send_to_client(
-            client,
-            {
-                "jsonrpc": "2.0",
-                "id": client_id,
-                "result": session.last_session_result,
-            },
-        )
         cmds_update = session.available_commands_update or self.worker_available_commands
         if cmds_update is not None:
             await self._send_to_client(client, cmds_update)
-        if session.latest_plan_update is not None:
-            await self._send_to_client(client, session.latest_plan_update)
-        for item in turn.updates:
-            await self._send_to_client(client, item)
-        for perm in turn.pending_permissions.values():
-            await self._send_to_client(client, perm)
+
+        sent = 0
+        while sent < len(turn.updates):
+            chunk = turn.updates[sent:]
+            sent += len(chunk)
+            for item in chunk:
+                await self._send_to_client(client, item)
+
+        if client not in self.clients or client.closed:
+            return
+
+        if session.active_turn is not turn:
+            # The turn completed while replaying initial history; deliver the final
+            # load response immediately so the client lands cleanly in Idle.
+            session.clients.add(client)
+            await self._send_to_client(
+                client,
+                {
+                    "jsonrpc": "2.0",
+                    "id": client_id,
+                    "result": session.last_session_result,
+                },
+            )
+            if session.latest_plan_update is not None:
+                await self._send_to_client(client, session.latest_plan_update)
+            return
+
+        # Subscribe immediately and defer the `session/load` JSON-RPC response until the
+        # active turn finishes so Stroll keeps live updates inside `replay_buffer` and
+        # transitions cleanly to `Idle` on completion without getting stuck in `Streaming`.
+        session.clients.add(client)
+        turn.load_waiters.append((client, client_id))
+        perms_snapshot = list(turn.pending_permissions.items())
+        for key, perm in perms_snapshot:
+            if key in turn.pending_permissions:
+                await self._send_to_client(client, perm)
 
     async def _handle_client_notification(
         self, method: str, raw_msg: dict[str, Any]
@@ -873,6 +986,8 @@ class AcpWorker:
         key = rpc_key(rpc_id)
         entry = self.pending_permissions.get(key)
         if entry is None:
+            if key in self.recently_answered_permissions:
+                return
             await self._send_upstream(msg)
             return
 
@@ -896,29 +1011,34 @@ class AcpWorker:
             turn = session.active_turn
             existing = turn.delayed_cancels.pop(key, None)
             if existing is not None:
-                existing.cancel()
+                existing[1].cancel()
 
             async def send_delayed_cancel() -> None:
                 try:
                     await asyncio.sleep(SHUTDOWN_CANCEL_GRACE_SECONDS)
                 except asyncio.CancelledError:
                     return
-                if self.client is not client or client.closed:
+                if client not in self.clients or client.closed:
                     return
                 turn.delayed_cancels.pop(key, None)
                 turn.pending_permissions.pop(key, None)
                 self.pending_permissions.pop(key, None)
+                self.recently_answered_permissions.append(key)
                 await self._send_upstream(msg)
 
-            turn.delayed_cancels[key] = asyncio.create_task(send_delayed_cancel())
+            turn.delayed_cancels[key] = (
+                client,
+                asyncio.create_task(send_delayed_cancel()),
+            )
             return
 
         if session is not None and session.active_turn is not None:
             delayed = session.active_turn.delayed_cancels.pop(key, None)
             if delayed is not None:
-                delayed.cancel()
+                delayed[1].cancel()
             session.active_turn.pending_permissions.pop(key, None)
         self.pending_permissions.pop(key, None)
+        self.recently_answered_permissions.append(key)
         await self._send_upstream(msg)
 
     async def _read_stdout(self) -> None:
@@ -985,9 +1105,23 @@ class AcpWorker:
                 },
             )
         self.init_waiters.clear()
-        if self.client is not None:
-            await self.client.close()
-            self.client = None
+        for session in self.sessions.values():
+            session.clients.clear()
+            session.loading_clients.clear()
+            if session.active_turn is not None:
+                for w_client, w_id in list(session.active_turn.load_waiters):
+                    await self._send_to_client(
+                        w_client,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": w_id,
+                            "error": {"code": -32000, "message": detail},
+                        },
+                    )
+                session.active_turn.load_waiters.clear()
+        for client in list(self.clients):
+            await client.close()
+        self.clients.clear()
         await self.on_exit(self)
 
     async def _handle_upstream_message(self, msg: dict[str, Any]) -> None:
@@ -1005,18 +1139,31 @@ class AcpWorker:
     async def _handle_upstream_request(
         self, method: str, rpc_id: Any, msg: dict[str, Any]
     ) -> None:
+        params = msg.get("params")
+        if not isinstance(params, dict):
+            params = {}
+        session_id = self._infer_session_id(params)
         if method == "session/request_permission":
-            params = msg.get("params")
-            if not isinstance(params, dict):
-                params = {}
-            session_id = self._infer_session_id(params)
             key = rpc_key(rpc_id)
             self.pending_permissions[key] = (session_id, msg)
             if session_id is not None:
+                if session_id in self.recently_closed_sessions:
+                    return
                 session = self._get_or_create_session(session_id)
                 if session.active_turn is not None:
                     session.active_turn.pending_permissions[key] = msg
-        await self._send_to_active_client(msg)
+                await self._send_to_clients(session.clients, msg)
+            else:
+                await self._send_to_clients(self.clients, msg)
+            return
+
+        if session_id is not None:
+            session = self.sessions.get(session_id)
+            if session is not None and session.clients:
+                await self._send_to_client(next(iter(session.clients)), msg)
+                return
+        if self.clients:
+            await self._send_to_client(next(iter(self.clients)), msg)
 
     async def _handle_upstream_notification(
         self, method: str, msg: dict[str, Any]
@@ -1032,6 +1179,8 @@ class AcpWorker:
                 if kind == "available_commands_update":
                     self.worker_available_commands = msg
                 if session_id is not None:
+                    if session_id in self.recently_closed_sessions:
+                        return
                     session = self._get_or_create_session(session_id)
                     if kind == "available_commands_update":
                         session.available_commands_update = msg
@@ -1051,16 +1200,21 @@ class AcpWorker:
                                 modes["currentModeId"] = mode_id
                     if session.loading_replay is not None:
                         session.loading_replay.append(msg)
-                    elif session.active_turn is not None:
+                        targets = session.loading_clients or session.clients
+                        await self._send_to_clients(targets, msg)
+                        return
+                    if session.active_turn is not None:
                         if kind not in ("available_commands_update", "plan"):
                             session.active_turn.updates.append(msg)
-        await self._send_to_active_client(msg)
+                    await self._send_to_clients(session.clients, msg)
+                    return
+        await self._send_to_clients(self.clients, msg)
 
     async def _handle_upstream_response(
         self, rpc_id: Any, msg: dict[str, Any]
     ) -> None:
         if not isinstance(rpc_id, int):
-            await self._send_to_active_client(msg)
+            await self._send_to_clients(self.clients, msg)
             return
         pending = self.pending_upstream.pop(rpc_id, None)
         if pending is None:
@@ -1088,10 +1242,39 @@ class AcpWorker:
         if pending.method == "session/new" and error is None and isinstance(result, dict):
             sid = result.get("sessionId")
             if isinstance(sid, str) and sid:
+                self.recently_closed_sessions.pop(sid, None)
                 session = self._get_or_create_session(sid)
                 session.last_session_result = deep_copy_json(result)
                 session.completed_updates.clear()
                 session.latest_plan_update = None
+                if pending.client is not None and pending.client in self.clients:
+                    session.clients.add(pending.client)
+                if pending.client is not None:
+                    resp = dict(msg)
+                    resp["id"] = pending.client_id
+                    await self._send_to_client(pending.client, resp)
+                    if session.available_commands_update is not None:
+                        await self._send_to_client(
+                            pending.client, session.available_commands_update
+                        )
+                return
+
+        elif (
+            pending.method == "session/fork"
+            and error is None
+            and isinstance(result, dict)
+        ):
+            sid = result.get("sessionId")
+            if isinstance(sid, str) and sid:
+                self.recently_closed_sessions.pop(sid, None)
+                session = self._get_or_create_session(sid)
+                session.last_session_result = deep_copy_json(result)
+                if pending.client is not None and pending.client in self.clients:
+                    session.clients.add(pending.client)
+
+        elif pending.method == "session/close":
+            if pending.session_id:
+                await self._evict_session(pending.session_id)
 
         elif pending.method == "session/load":
             sid = None
@@ -1105,24 +1288,42 @@ class AcpWorker:
                 session = self.sessions[sid]
                 replay = session.loading_replay
                 session.loading_replay = None
+                if pending.client is not None:
+                    session.loading_clients.discard(pending.client)
                 if error is None and isinstance(result, dict):
                     session.last_session_result = deep_copy_json(result)
                     if replay is not None:
                         session.completed_updates = replay[-MAX_COMPLETED_UPDATES:]
+                    if pending.client is not None and pending.client in self.clients:
+                        session.clients.add(pending.client)
+                elif error is not None:
+                    if pending.client is not None:
+                        session.clients.discard(pending.client)
+                    if (
+                        not session.last_session_result
+                        and not session.completed_updates
+                        and session.active_turn is None
+                        and not session.clients
+                        and not session.loading_clients
+                    ):
+                        self.sessions.pop(sid, None)
 
         elif pending.method == "session/prompt":
             sid = pending.session_id
             session = self.sessions.get(sid) if sid else None
+            load_waiters: list[tuple[ClientConnection, Any]] = []
             if session is not None and session.active_turn is not None:
                 turn = session.active_turn
                 session.active_turn = None
-                for key, task in list(turn.delayed_cancels.items()):
+                for key, (_, task) in list(turn.delayed_cancels.items()):
                     task.cancel()
                     self.pending_permissions.pop(key, None)
                 turn.delayed_cancels.clear()
                 for key in list(turn.pending_permissions.keys()):
                     self.pending_permissions.pop(key, None)
                 turn.pending_permissions.clear()
+                load_waiters = list(turn.load_waiters)
+                turn.load_waiters.clear()
 
                 archived: list[dict[str, Any]] = []
                 if turn.prompt_text:
@@ -1136,6 +1337,19 @@ class AcpWorker:
                 resp = dict(msg)
                 resp["id"] = pending.client_id
                 await self._send_to_client(pending.client, resp)
+
+            if session is not None and load_waiters:
+                for w_client, w_id in load_waiters:
+                    await self._send_to_client(
+                        w_client,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": w_id,
+                            "result": session.last_session_result,
+                        },
+                    )
+                    if session.latest_plan_update is not None:
+                        await self._send_to_client(w_client, session.latest_plan_update)
 
             if session is not None and session.queued_prompts:
                 next_client, next_cid, next_params = session.queued_prompts.popleft()
@@ -1190,12 +1404,15 @@ class AcpWorker:
                     "queued_prompts": len(s.queued_prompts),
                 }
             )
+        client_pids = sorted(c.peer_pid for c in self.clients if c.peer_pid is not None)
         return {
             "cwd": self.cwd,
             "pid": self.proc.pid if self.proc else None,
             "alive": self.alive,
             "initialized": self.init_result is not None,
-            "attached_client_pid": self.client.peer_pid if self.client else None,
+            "attached_client_pid": client_pids[0] if client_pids else None,
+            "attached_client_pids": client_pids,
+            "client_count": len(self.clients),
             "sessions": sessions_info,
         }
 
@@ -1645,9 +1862,16 @@ async def run_status(args: argparse.Namespace) -> int:
         sys.stdout.write("No active workspace workers.\n")
         return 0
     for w in workers:
+        pids = w.get("attached_client_pids")
+        if pids is None:
+            pids = (
+                [w["attached_client_pid"]]
+                if w.get("attached_client_pid") is not None
+                else []
+            )
         sys.stdout.write(
             f"- cwd={w['cwd']} pid={w['pid']} alive={w['alive']} "
-            f"client_pid={w['attached_client_pid']}\n"
+            f"clients={w.get('client_count', len(pids))} client_pids={pids}\n"
         )
         for s in w.get("sessions", []):
             state = "in-flight" if s["in_flight"] else "idle"

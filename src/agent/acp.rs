@@ -1,8 +1,13 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::mpsc::{self, Sender},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::{self, RecvTimeoutError, Sender},
+    },
     thread,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
@@ -189,10 +194,28 @@ pub(crate) struct AcpPromptCapabilities {
     pub embedded_context: bool,
 }
 
-enum SessionInput {
-    Command(AgentCommand),
+enum HostInput {
+    AttachSlot {
+        slot_id: u64,
+        events: async_channel::Sender<AgentEvent>,
+        repo_root: PathBuf,
+        cwd: String,
+        initial_session_id: Option<String>,
+        ack: mpsc::SyncSender<bool>,
+    },
+    SlotCommand {
+        slot_id: u64,
+        command: AgentCommand,
+    },
+    ShutdownSlot {
+        slot_id: u64,
+    },
+    DropSlot {
+        slot_id: u64,
+    },
+    Drain,
+    ShutdownAll,
     Transport(TransportEvent),
-    Stop,
 }
 
 enum PendingRpc {
@@ -207,6 +230,8 @@ enum PendingRpc {
         session_id: String,
         prompt_text: String,
         is_compaction: bool,
+        optimistic_user_id: Option<String>,
+        optimistic_turn_entry_id: Option<String>,
     },
     SetModel {
         model_id: String,
@@ -250,6 +275,349 @@ enum PendingRpc {
         session_id: String,
     },
     CloseSession,
+}
+
+/// Endpoint identity key distinguishing local execution from each remote SSH destination.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub(crate) enum AcpEndpointKey {
+    Local,
+    Remote {
+        user: Option<String>,
+        host: String,
+        port: Option<u16>,
+    },
+}
+
+impl AcpEndpointKey {
+    pub(crate) fn from_endpoint(endpoint: &AgentEndpoint) -> Self {
+        match endpoint {
+            AgentEndpoint::Local => Self::Local,
+            AgentEndpoint::Remote(ssh) => {
+                let target = ssh.target();
+                let (user, host) = target
+                    .host
+                    .rsplit_once('@')
+                    .map_or((None, target.host.as_str()), |(u, h)| {
+                        (Some(u.to_owned()), h)
+                    });
+                Self::Remote {
+                    user,
+                    host: host.to_owned(),
+                    port: target.port,
+                }
+            }
+        }
+    }
+}
+
+/// Cache key identifying a shareable ACP host process across repositories/worktrees.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub(crate) struct AcpPoolKey {
+    pub endpoint: AcpEndpointKey,
+    pub command: String,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+}
+
+impl AcpPoolKey {
+    pub(crate) fn from_launch(endpoint: &AgentEndpoint, launch: &AgentLaunch) -> Self {
+        Self {
+            endpoint: AcpEndpointKey::from_endpoint(endpoint),
+            command: launch.profile.command.clone(),
+            args: super::launch_args(launch),
+            env: launch.profile.env.clone(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct PoolCleanup {
+    hosts: Weak<Mutex<HashMap<AcpPoolKey, Arc<AcpHost>>>>,
+    key: AcpPoolKey,
+    host_id: u64,
+}
+
+struct InitialSlotConfig {
+    slot_id: u64,
+    events: async_channel::Sender<AgentEvent>,
+    repo_root: PathBuf,
+    cwd: String,
+    initial_session_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct HostCapabilities {
+    load_session: bool,
+    supports_list_sessions: bool,
+    supports_session_fork: bool,
+    supports_jetbrains_fork: bool,
+    supports_set_title: bool,
+    supports_rewind: bool,
+    supports_image_prompt: bool,
+    supports_compaction: bool,
+    supports_session_delete: bool,
+    supports_session_close: bool,
+    supports_session_read: bool,
+}
+
+/// Shared pool of warm, multiplexed ACP host processes keyed by endpoint and profile launch settings.
+#[derive(Clone, Default)]
+pub(crate) struct AcpProcessPool {
+    hosts: Arc<Mutex<HashMap<AcpPoolKey, Arc<AcpHost>>>>,
+    next_host_id: Arc<AtomicU64>,
+}
+
+#[allow(dead_code)]
+impl AcpProcessPool {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn start_session(
+        &self,
+        endpoint: AgentEndpoint,
+        launch: AgentLaunch,
+    ) -> Result<AcpDriver> {
+        let launch = match &endpoint {
+            AgentEndpoint::Local => launch,
+            AgentEndpoint::Remote(_) => super::normalize_remote_launch(launch),
+        };
+        let key = AcpPoolKey::from_launch(&endpoint, &launch);
+        let repo_root = resolve_repo_root(&endpoint, &launch);
+        let cwd = resolve_launch_cwd(&endpoint, &launch);
+        let initial_session_id = launch
+            .session_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .filter(|s| !s.trim().is_empty());
+
+        loop {
+            let mut hosts = self.hosts.lock().unwrap();
+            if let Some(host) = hosts.get(&key).cloned() {
+                drop(hosts);
+                if let Ok(driver) =
+                    host.attach_slot(repo_root.clone(), cwd.clone(), initial_session_id.clone())
+                {
+                    return Ok(driver);
+                }
+                let mut hosts = self.hosts.lock().unwrap();
+                hosts_remove_if_same(&mut hosts, &key, host.id);
+                continue;
+            }
+
+            let host_id = self.next_host_id.fetch_add(1, Ordering::Relaxed) + 1;
+            let (event_tx, event_rx) = async_channel::unbounded();
+            let host = AcpHost::spawn(
+                host_id,
+                &endpoint,
+                &launch,
+                true,
+                Some(PoolCleanup {
+                    hosts: Arc::downgrade(&self.hosts),
+                    key: key.clone(),
+                    host_id,
+                }),
+                InitialSlotConfig {
+                    slot_id: 1,
+                    events: event_tx,
+                    repo_root,
+                    cwd,
+                    initial_session_id,
+                },
+            )?;
+            hosts.insert(key, Arc::clone(&host));
+            return Ok(AcpDriver::new(1, host, event_rx));
+        }
+    }
+
+    pub(crate) fn invalidate_matching(&self, predicate: impl Fn(&AcpPoolKey) -> bool) {
+        let removed: Vec<Arc<AcpHost>> = {
+            let mut hosts = self.hosts.lock().unwrap();
+            let keys: Vec<AcpPoolKey> = hosts.keys().filter(|k| predicate(k)).cloned().collect();
+            keys.into_iter().filter_map(|k| hosts.remove(&k)).collect()
+        };
+        for host in removed {
+            host.drain();
+        }
+    }
+
+    pub(crate) fn invalidate_for_profile(&self, profile: &super::AgentProfile) {
+        self.invalidate_matching(|key| {
+            key.command == profile.command && key.args == profile.args && key.env == profile.env
+        });
+    }
+
+    pub(crate) fn shutdown_all(&self) {
+        let removed: Vec<Arc<AcpHost>> = {
+            let mut hosts = self.hosts.lock().unwrap();
+            hosts.drain().map(|(_, host)| host).collect()
+        };
+        for host in &removed {
+            host.shutdown_all();
+        }
+        for host in &removed {
+            host.join();
+        }
+    }
+}
+
+fn hosts_remove_if_same(
+    hosts: &mut HashMap<AcpPoolKey, Arc<AcpHost>>,
+    key: &AcpPoolKey,
+    host_id: u64,
+) -> bool {
+    if hosts.get(key).is_some_and(|cur| cur.id == host_id) {
+        hosts.remove(key);
+        true
+    } else {
+        false
+    }
+}
+
+/// Multiplexed ACP host process owning a single subprocess and routing RPCs across session slots.
+pub(crate) struct AcpHost {
+    id: u64,
+    inputs: Sender<HostInput>,
+    alive: Arc<AtomicBool>,
+    draining: Arc<AtomicBool>,
+    next_slot_id: AtomicU64,
+    join_handle: Mutex<Option<thread::JoinHandle<()>>>,
+}
+
+impl AcpHost {
+    fn spawn(
+        id: u64,
+        endpoint: &AgentEndpoint,
+        launch: &AgentLaunch,
+        pooled: bool,
+        pool_cleanup: Option<PoolCleanup>,
+        initial_slot: InitialSlotConfig,
+    ) -> Result<Arc<Self>> {
+        let mut command = match endpoint {
+            AgentEndpoint::Local => {
+                let env = crate::process::shell_environment();
+                let mut cmd = crate::process::background_with_env(
+                    &launch.profile.command,
+                    env.as_deref(),
+                    Some(&launch.profile.env),
+                );
+                cmd.args(super::launch_args(launch));
+                let spawn_dir = if pooled {
+                    dirs::home_dir()
+                        .filter(|p| p.is_dir())
+                        .unwrap_or_else(|| launch.cwd.clone())
+                } else {
+                    launch.cwd.clone()
+                };
+                cmd.current_dir(spawn_dir);
+                cmd
+            }
+            AgentEndpoint::Remote(ssh) => ssh.agent_command(launch)?,
+        };
+
+        let (input_tx, input_rx) = mpsc::channel::<HostInput>();
+        let (transport_tx, transport_rx) = mpsc::channel::<TransportEvent>();
+
+        let transport = Transport::start(&mut command, transport_tx)
+            .with_context(|| format!("Could not start ACP profile '{}'", launch.profile.id))?;
+
+        let forward_tx = input_tx.clone();
+        thread::Builder::new()
+            .name("acp-transport-bridge".into())
+            .spawn(move || {
+                while let Ok(event) = transport_rx.recv() {
+                    if forward_tx.send(HostInput::Transport(event)).is_err() {
+                        break;
+                    }
+                }
+            })?;
+
+        let alive = Arc::new(AtomicBool::new(true));
+        let draining = Arc::new(AtomicBool::new(!pooled));
+        let next_slot_id = AtomicU64::new(initial_slot.slot_id);
+
+        let loop_alive = Arc::clone(&alive);
+        let loop_draining = Arc::clone(&draining);
+        let thread_name = if pooled {
+            "acp-pooled-host"
+        } else {
+            "acp-session"
+        };
+        let join_handle = thread::Builder::new()
+            .name(thread_name.into())
+            .spawn(move || {
+                let mut host_loop = AcpHostLoop::new(
+                    transport,
+                    pooled,
+                    loop_alive,
+                    loop_draining,
+                    pool_cleanup,
+                    initial_slot,
+                );
+                host_loop.run(input_rx);
+            })?;
+
+        Ok(Arc::new(Self {
+            id,
+            inputs: input_tx,
+            alive,
+            draining,
+            next_slot_id,
+            join_handle: Mutex::new(Some(join_handle)),
+        }))
+    }
+
+    fn attach_slot(
+        self: &Arc<Self>,
+        repo_root: PathBuf,
+        cwd: String,
+        initial_session_id: Option<String>,
+    ) -> Result<AcpDriver> {
+        if !self.alive.load(Ordering::Acquire) || self.draining.load(Ordering::Acquire) {
+            anyhow::bail!("ACP host is no longer accepting sessions");
+        }
+        let slot_id = self.next_slot_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let (event_tx, event_rx) = async_channel::unbounded();
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        self.inputs
+            .send(HostInput::AttachSlot {
+                slot_id,
+                events: event_tx,
+                repo_root,
+                cwd,
+                initial_session_id,
+                ack: ack_tx,
+            })
+            .map_err(|_| anyhow::anyhow!("ACP host event loop stopped"))?;
+        match ack_rx.recv() {
+            Ok(true) => Ok(AcpDriver::new(slot_id, Arc::clone(self), event_rx)),
+            Ok(false) | Err(_) => anyhow::bail!("ACP host rejected new session slot"),
+        }
+    }
+
+    fn drain(&self) {
+        self.draining.store(true, Ordering::Release);
+        _ = self.inputs.send(HostInput::Drain);
+    }
+
+    fn shutdown_all(&self) {
+        self.draining.store(true, Ordering::Release);
+        self.alive.store(false, Ordering::Release);
+        _ = self.inputs.send(HostInput::ShutdownAll);
+    }
+
+    fn join(&self) {
+        if let Some(handle) = self.join_handle.lock().unwrap().take() {
+            _ = handle.join();
+        }
+    }
+}
+
+impl Drop for AcpHost {
+    fn drop(&mut self) {
+        self.draining.store(true, Ordering::Release);
+        _ = self.inputs.send(HostInput::Drain);
+    }
 }
 
 struct StreamingAssistant {
@@ -297,11 +665,20 @@ struct PendingPermission {
 
 /// Agent Client Protocol (ACP) JSON-RPC 2.0 driver implementing `AgentDriver`.
 pub(crate) struct AcpDriver {
-    inputs: Sender<SessionInput>,
+    slot_id: u64,
+    host: Arc<AcpHost>,
     events: async_channel::Receiver<AgentEvent>,
 }
 
 impl AcpDriver {
+    fn new(slot_id: u64, host: Arc<AcpHost>, events: async_channel::Receiver<AgentEvent>) -> Self {
+        Self {
+            slot_id,
+            host,
+            events,
+        }
+    }
+
     pub(crate) fn capabilities_spec() -> AgentCapabilities {
         AgentCapabilities {
             supports_steering: false,
@@ -324,21 +701,6 @@ impl AcpDriver {
     }
 
     pub(crate) fn start(endpoint: AgentEndpoint, launch: AgentLaunch) -> Result<Self> {
-        let mut command = match &endpoint {
-            AgentEndpoint::Local => {
-                let env = crate::process::shell_environment();
-                let mut cmd = crate::process::background_with_env(
-                    &launch.profile.command,
-                    env.as_deref(),
-                    Some(&launch.profile.env),
-                );
-                cmd.args(super::launch_args(&launch));
-                cmd.current_dir(&launch.cwd);
-                cmd
-            }
-            AgentEndpoint::Remote(ssh) => ssh.agent_command(&launch)?,
-        };
-
         let repo_root = resolve_repo_root(&endpoint, &launch);
         let cwd = resolve_launch_cwd(&endpoint, &launch);
         let initial_session_id = launch
@@ -347,43 +709,30 @@ impl AcpDriver {
             .map(|p| p.to_string_lossy().into_owned())
             .filter(|s| !s.trim().is_empty());
 
-        let (input_tx, input_rx) = mpsc::channel::<SessionInput>();
-        let (transport_tx, transport_rx) = mpsc::channel::<TransportEvent>();
-
-        let transport = Transport::start(&mut command, transport_tx)
-            .with_context(|| format!("Could not start ACP profile '{}'", launch.profile.id))?;
-
-        let forward_tx = input_tx.clone();
-        thread::Builder::new()
-            .name("acp-transport-bridge".into())
-            .spawn(move || {
-                while let Ok(event) = transport_rx.recv() {
-                    if forward_tx.send(SessionInput::Transport(event)).is_err() {
-                        break;
-                    }
-                }
-            })?;
-
         let (event_tx, event_rx) = async_channel::unbounded();
-        let session_tx = input_tx.clone();
-        thread::Builder::new()
-            .name("acp-session".into())
-            .spawn(move || {
-                let mut session =
-                    AcpSession::new(transport, event_tx, repo_root, cwd, initial_session_id);
-                session.run(input_rx);
-            })?;
-
-        Ok(Self {
-            inputs: session_tx,
-            events: event_rx,
-        })
+        let host = AcpHost::spawn(
+            0,
+            &endpoint,
+            &launch,
+            false,
+            None,
+            InitialSlotConfig {
+                slot_id: 1,
+                events: event_tx,
+                repo_root,
+                cwd,
+                initial_session_id,
+            },
+        )?;
+        Ok(Self::new(1, host, event_rx))
     }
 }
 
 impl Drop for AcpDriver {
     fn drop(&mut self) {
-        _ = self.inputs.send(SessionInput::Stop);
+        _ = self.host.inputs.send(HostInput::DropSlot {
+            slot_id: self.slot_id,
+        });
     }
 }
 
@@ -393,8 +742,19 @@ impl AgentDriver for AcpDriver {
     }
 
     fn send(&self, command: AgentCommand) -> Result<()> {
-        self.inputs
-            .send(SessionInput::Command(command))
+        let input = if matches!(command, AgentCommand::Shutdown) {
+            HostInput::ShutdownSlot {
+                slot_id: self.slot_id,
+            }
+        } else {
+            HostInput::SlotCommand {
+                slot_id: self.slot_id,
+                command,
+            }
+        };
+        self.host
+            .inputs
+            .send(input)
             .context("The ACP agent session has stopped")
     }
 
@@ -414,169 +774,19 @@ fn resolve_launch_cwd(endpoint: &AgentEndpoint, launch: &AgentLaunch) -> String 
     path.to_string_lossy().into_owned()
 }
 
-struct AcpSession {
+struct RpcMessenger {
     transport: Transport,
-    events: async_channel::Sender<AgentEvent>,
-    repo_root: PathBuf,
-    cwd: String,
-    initial_session_id: Option<String>,
-    pending: HashMap<u64, PendingRpc>,
+    pending: HashMap<u64, (Option<u64>, PendingRpc)>,
     next_request_id: u64,
-    next_message_seq: u64,
-    next_interaction_seq: u64,
-    load_session: bool,
-    supports_list_sessions: bool,
-    supports_session_fork: bool,
-    supports_jetbrains_fork: bool,
-    supports_set_title: bool,
-    supports_rewind: bool,
-    supports_image_prompt: bool,
-    supports_compaction: bool,
-    supports_session_delete: bool,
-    supports_session_close: bool,
-    supports_session_read: bool,
-    initialized: bool,
-    is_ready: bool,
-    is_streaming: bool,
-    is_compacting: bool,
-    pending_list_sessions: bool,
-    list_sessions_in_flight: bool,
-    session_id: Option<String>,
-    session_name: Option<String>,
-    model_config_id: Option<String>,
-    thinking_config_id: Option<String>,
-    mode_config_id: Option<String>,
-    models: Vec<AgentModelInfo>,
-    current_model: Option<AgentModelInfo>,
-    thinking_levels: Vec<String>,
-    thinking_level_choices: Vec<AgentConfigChoice>,
-    current_thinking_level: Option<String>,
-    modes: Vec<AgentModeInfo>,
-    current_mode_id: Option<String>,
-    extra_config_options: Vec<AgentConfigOption>,
-    transcript: Vec<TranscriptItem>,
-    streaming_assistant: Option<StreamingAssistant>,
-    last_usage: Option<AgentUsage>,
-    replay_buffer: Option<ReplayState>,
-    pending_permissions: HashMap<String, PendingPermission>,
-    latest_cursor_id: Option<String>,
-    last_assistant_message_id: Option<String>,
-    user_turns: Vec<AcpUserTurn>,
-    active_prompt_turn_idx: Option<usize>,
-    available_commands: Vec<AgentCommandInfo>,
-    active_compaction_summaries: HashMap<String, String>,
-    read_only_session_id: Option<String>,
 }
 
-impl AcpSession {
-    fn new(
-        transport: Transport,
-        events: async_channel::Sender<AgentEvent>,
-        repo_root: PathBuf,
-        cwd: String,
-        initial_session_id: Option<String>,
-    ) -> Self {
+impl RpcMessenger {
+    fn new(transport: Transport) -> Self {
         Self {
             transport,
-            events,
-            repo_root,
-            cwd,
-            initial_session_id,
             pending: HashMap::new(),
             next_request_id: 1,
-            next_message_seq: 1,
-            next_interaction_seq: 1,
-            load_session: false,
-            supports_list_sessions: false,
-            supports_session_fork: false,
-            supports_jetbrains_fork: false,
-            supports_set_title: false,
-            supports_rewind: false,
-            supports_image_prompt: false,
-            supports_compaction: false,
-            supports_session_delete: false,
-            supports_session_close: false,
-            supports_session_read: false,
-            initialized: false,
-            is_ready: false,
-            is_streaming: false,
-            is_compacting: false,
-            pending_list_sessions: false,
-            list_sessions_in_flight: false,
-            session_id: None,
-            session_name: None,
-            model_config_id: None,
-            thinking_config_id: None,
-            mode_config_id: None,
-            models: Vec::new(),
-            current_model: None,
-            thinking_levels: Vec::new(),
-            thinking_level_choices: Vec::new(),
-            current_thinking_level: None,
-            modes: Vec::new(),
-            current_mode_id: None,
-            extra_config_options: Vec::new(),
-            transcript: Vec::new(),
-            streaming_assistant: None,
-            last_usage: None,
-            replay_buffer: None,
-            pending_permissions: HashMap::new(),
-            latest_cursor_id: None,
-            last_assistant_message_id: None,
-            user_turns: Vec::new(),
-            active_prompt_turn_idx: None,
-            available_commands: Vec::new(),
-            active_compaction_summaries: HashMap::new(),
-            read_only_session_id: None,
         }
-    }
-
-    fn run(&mut self, inputs: mpsc::Receiver<SessionInput>) {
-        self.send_initialize();
-
-        while let Ok(input) = inputs.recv() {
-            match input {
-                SessionInput::Command(command) => {
-                    if matches!(command, AgentCommand::Shutdown) {
-                        self.cancel_all_pending_permissions();
-                        self.transport.close_stdin();
-                        break;
-                    }
-                    self.handle_command(command);
-                }
-                SessionInput::Transport(TransportEvent::Line(line)) => {
-                    self.handle_line(&line);
-                }
-                SessionInput::Transport(TransportEvent::Disconnected(error)) => {
-                    self.pending_permissions.clear();
-                    let stderr_tail = self.transport.stderr_tail();
-                    if let Some(error) = error {
-                        let detail = if stderr_tail.is_empty() {
-                            error
-                        } else {
-                            format!("{error}\n{stderr_tail}")
-                        };
-                        self.emit(AgentEvent::RunStateChanged(AgentRunState::Failed(
-                            detail.clone(),
-                        )));
-                        self.emit(AgentEvent::Error(detail));
-                    } else {
-                        self.emit(AgentEvent::RunStateChanged(AgentRunState::Closed));
-                    }
-                    self.emit(AgentEvent::Exited { stderr_tail });
-                    return;
-                }
-                SessionInput::Stop => {
-                    self.cancel_all_pending_permissions();
-                    self.transport.close_stdin();
-                    return;
-                }
-            }
-        }
-    }
-
-    fn emit(&self, event: AgentEvent) {
-        _ = self.events.send_blocking(event);
     }
 
     fn next_req_id(&mut self) -> u64 {
@@ -585,11 +795,20 @@ impl AcpSession {
         id
     }
 
-    fn next_msg_id(&mut self) -> String {
-        alloc_msg_id(&mut self.next_message_seq)
+    fn has_pending_close(&self) -> bool {
+        self.pending
+            .values()
+            .any(|(_, kind)| matches!(kind, PendingRpc::CloseSession))
     }
 
-    fn send_rpc_request(&mut self, kind: PendingRpc, method: &str, params: Value) {
+    fn send_rpc_request(
+        &mut self,
+        slot_id: Option<u64>,
+        kind: PendingRpc,
+        method: &str,
+        params: Value,
+        error_sink: Option<&async_channel::Sender<AgentEvent>>,
+    ) {
         let id = self.next_req_id();
         let request = JsonRpcRequest {
             jsonrpc: "2.0".into(),
@@ -597,48 +816,288 @@ impl AcpSession {
             method: method.into(),
             params: Some(params),
         };
-        self.pending.insert(id, kind);
+        self.pending.insert(id, (slot_id, kind));
         match serde_json::to_string(&request) {
             Ok(encoded) => {
                 if let Err(error) = self.transport.send(encoded) {
                     self.pending.remove(&id);
-                    self.emit(AgentEvent::Error(format!("{error:#}")));
+                    if let Some(sink) = error_sink {
+                        _ = sink.send_blocking(AgentEvent::Error(format!("{error:#}")));
+                    }
                 }
             }
             Err(error) => {
                 self.pending.remove(&id);
-                self.emit(AgentEvent::Error(format!(
-                    "Failed to encode ACP request '{method}': {error}"
-                )));
+                if let Some(sink) = error_sink {
+                    _ = sink.send_blocking(AgentEvent::Error(format!(
+                        "Failed to encode ACP request '{method}': {error}"
+                    )));
+                }
             }
         }
     }
 
-    fn send_rpc_notification(&self, method: &str, params: Value) {
+    fn send_rpc_notification(
+        &self,
+        method: &str,
+        params: Value,
+        error_sink: Option<&async_channel::Sender<AgentEvent>>,
+    ) {
         let notification = JsonRpcNotification {
             jsonrpc: "2.0".into(),
             method: method.into(),
             params: Some(params),
         };
-        self.send_raw_json(json!(notification));
+        self.send_raw_json(json!(notification), error_sink);
     }
 
-    fn send_raw_json(&self, payload: Value) {
+    fn send_raw_json(
+        &self,
+        payload: Value,
+        error_sink: Option<&async_channel::Sender<AgentEvent>>,
+    ) {
         match serde_json::to_string(&payload) {
             Ok(encoded) => {
-                if let Err(error) = self.transport.send(encoded) {
-                    self.emit(AgentEvent::Error(format!("{error:#}")));
+                if let Err(error) = self.transport.send(encoded)
+                    && let Some(sink) = error_sink
+                {
+                    _ = sink.send_blocking(AgentEvent::Error(format!("{error:#}")));
                 }
             }
             Err(error) => {
-                self.emit(AgentEvent::Error(format!(
-                    "Failed to encode ACP payload: {error}"
-                )));
+                if let Some(sink) = error_sink {
+                    _ = sink.send_blocking(AgentEvent::Error(format!(
+                        "Failed to encode ACP payload: {error}"
+                    )));
+                }
             }
         }
     }
+}
 
-    fn send_initialize(&mut self) {
+struct AcpHostLoop {
+    rpc: RpcMessenger,
+    pooled: bool,
+    alive: Arc<AtomicBool>,
+    draining_flag: Arc<AtomicBool>,
+    draining: bool,
+    pool_cleanup: Option<PoolCleanup>,
+    caps: HostCapabilities,
+    initialized: bool,
+    next_interaction_seq: u64,
+    slots: BTreeMap<u64, AcpSessionSlot>,
+}
+
+impl AcpHostLoop {
+    fn new(
+        transport: Transport,
+        pooled: bool,
+        alive: Arc<AtomicBool>,
+        draining_flag: Arc<AtomicBool>,
+        pool_cleanup: Option<PoolCleanup>,
+        initial_slot: InitialSlotConfig,
+    ) -> Self {
+        let mut slots = BTreeMap::new();
+        slots.insert(
+            initial_slot.slot_id,
+            AcpSessionSlot::new(
+                initial_slot.slot_id,
+                initial_slot.events,
+                initial_slot.repo_root,
+                initial_slot.cwd,
+                initial_slot.initial_session_id,
+            ),
+        );
+        Self {
+            rpc: RpcMessenger::new(transport),
+            pooled,
+            alive,
+            draining_flag,
+            draining: !pooled,
+            pool_cleanup,
+            caps: HostCapabilities::default(),
+            initialized: false,
+            next_interaction_seq: 1,
+            slots,
+        }
+    }
+
+    fn run(&mut self, inputs: mpsc::Receiver<HostInput>) {
+        if self.send_initialize() {
+            self.alive.store(false, Ordering::Release);
+            self.remove_from_pool();
+            self.rpc.transport.close_stdin();
+            return;
+        }
+
+        while let Ok(input) = inputs.recv() {
+            match input {
+                HostInput::AttachSlot {
+                    slot_id,
+                    events,
+                    repo_root,
+                    cwd,
+                    initial_session_id,
+                    ack,
+                } => {
+                    if self.draining || !self.alive.load(Ordering::Acquire) {
+                        _ = ack.send(false);
+                        continue;
+                    }
+                    self.slots.insert(
+                        slot_id,
+                        AcpSessionSlot::new(slot_id, events, repo_root, cwd, initial_session_id),
+                    );
+                    _ = ack.send(true);
+                    if self.initialized {
+                        self.begin_slot_session(slot_id);
+                    }
+                }
+                HostInput::SlotCommand { slot_id, command } => {
+                    if let Some(slot) = self.slots.get_mut(&slot_id) {
+                        slot.handle_command(command, &mut self.rpc, &self.caps, self.initialized);
+                    }
+                }
+                HostInput::ShutdownSlot { slot_id } | HostInput::DropSlot { slot_id } => {
+                    self.close_slot(slot_id, self.pooled);
+                    if self.draining && self.slots.is_empty() {
+                        self.drain_close_sessions_and_exit(&inputs);
+                        return;
+                    }
+                }
+                HostInput::Drain => {
+                    self.draining = true;
+                    self.draining_flag.store(true, Ordering::Release);
+                    if self.slots.is_empty() {
+                        self.drain_close_sessions_and_exit(&inputs);
+                        return;
+                    }
+                }
+                HostInput::ShutdownAll => {
+                    self.draining = true;
+                    self.draining_flag.store(true, Ordering::Release);
+                    self.alive.store(false, Ordering::Release);
+                    self.remove_from_pool();
+                    let slot_ids: Vec<u64> = self.slots.keys().copied().collect();
+                    for slot_id in slot_ids {
+                        self.close_slot(slot_id, true);
+                    }
+                    self.drain_close_sessions_and_exit(&inputs);
+                    return;
+                }
+                HostInput::Transport(TransportEvent::Line(line)) => {
+                    if self.handle_line(&line) {
+                        self.alive.store(false, Ordering::Release);
+                        self.remove_from_pool();
+                        self.rpc.transport.close_stdin();
+                        return;
+                    }
+                }
+                HostInput::Transport(TransportEvent::Disconnected(error)) => {
+                    self.handle_disconnect(error);
+                    return;
+                }
+            }
+        }
+
+        self.alive.store(false, Ordering::Release);
+        self.remove_from_pool();
+        self.rpc.transport.close_stdin();
+    }
+
+    fn remove_from_pool(&self) {
+        if let Some(cleanup) = &self.pool_cleanup
+            && let Some(hosts) = cleanup.hosts.upgrade()
+        {
+            let mut hosts = hosts.lock().unwrap();
+            hosts_remove_if_same(&mut hosts, &cleanup.key, cleanup.host_id);
+        }
+    }
+
+    fn close_slot(&mut self, slot_id: u64, send_close_if_active: bool) {
+        let Some(mut slot) = self.slots.remove(&slot_id) else {
+            return;
+        };
+        slot.cancel_all_pending_permissions(&self.rpc);
+        if send_close_if_active
+            && self.caps.supports_session_close
+            && let Some(sid) = slot.session_id.take()
+        {
+            self.rpc.send_rpc_request(
+                None,
+                PendingRpc::CloseSession,
+                "session/close",
+                json!({ "sessionId": sid }),
+                None,
+            );
+        }
+    }
+
+    fn drain_close_sessions_and_exit(&mut self, inputs: &mpsc::Receiver<HostInput>) {
+        self.alive.store(false, Ordering::Release);
+        self.remove_from_pool();
+
+        if self.rpc.has_pending_close() {
+            let deadline = Instant::now() + Duration::from_millis(300);
+            while self.rpc.has_pending_close() {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                if remaining.is_zero() {
+                    break;
+                }
+                match inputs.recv_timeout(remaining) {
+                    Ok(HostInput::Transport(TransportEvent::Line(line))) => {
+                        _ = self.handle_line(&line);
+                    }
+                    Ok(HostInput::Transport(TransportEvent::Disconnected(_))) => break,
+                    Ok(HostInput::AttachSlot { ack, .. }) => {
+                        _ = ack.send(false);
+                    }
+                    Ok(
+                        HostInput::SlotCommand { .. }
+                        | HostInput::ShutdownSlot { .. }
+                        | HostInput::DropSlot { .. }
+                        | HostInput::Drain
+                        | HostInput::ShutdownAll,
+                    ) => {}
+                    Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        }
+
+        self.rpc.transport.close_stdin();
+    }
+
+    fn handle_disconnect(&mut self, error: Option<String>) {
+        self.alive.store(false, Ordering::Release);
+        self.remove_from_pool();
+        let stderr_tail = self.rpc.transport.stderr_tail();
+        let detail = error.map(|err| {
+            if stderr_tail.is_empty() {
+                err
+            } else {
+                format!("{err}\n{stderr_tail}")
+            }
+        });
+        for slot in self.slots.values_mut() {
+            slot.pending_permissions.clear();
+            if let Some(detail) = &detail {
+                slot.emit(AgentEvent::RunStateChanged(AgentRunState::Failed(
+                    detail.clone(),
+                )));
+                slot.emit(AgentEvent::Error(detail.clone()));
+            } else {
+                slot.emit(AgentEvent::RunStateChanged(AgentRunState::Closed));
+            }
+            slot.emit(AgentEvent::Exited {
+                stderr_tail: stderr_tail.clone(),
+            });
+        }
+        self.slots.clear();
+    }
+
+    fn send_initialize(&mut self) -> bool {
         let params = AcpInitializeParams {
             protocol_version: ACP_PROTOCOL_VERSION,
             client_capabilities: AcpClientCapabilities {
@@ -660,772 +1119,70 @@ impl AcpSession {
             }),
         };
         match serde_json::to_value(params) {
-            Ok(value) => self.send_rpc_request(PendingRpc::Initialize, "initialize", value),
+            Ok(value) => {
+                self.rpc
+                    .send_rpc_request(None, PendingRpc::Initialize, "initialize", value, None);
+                false
+            }
             Err(error) => {
                 let msg = format!("Failed to serialize ACP initialize params: {error}");
-                self.emit(AgentEvent::RunStateChanged(AgentRunState::Failed(
-                    msg.clone(),
-                )));
-                self.emit(AgentEvent::Error(msg));
+                self.fail_all_slots(&msg);
+                true
             }
         }
     }
 
-    fn send_new_session(&mut self) {
-        self.replay_buffer = None;
-        self.send_rpc_request(
-            PendingRpc::NewSession,
-            "session/new",
-            json!({
-                "cwd": self.cwd,
-                "mcpServers": [],
-            }),
-        );
-    }
-
-    fn send_load_session(
-        &mut self,
-        session_id: String,
-        initial_restore: bool,
-        previous_session_id: Option<String>,
-    ) {
-        self.replay_buffer = Some(ReplayState {
-            requested_session_id: session_id.clone(),
-            ..Default::default()
-        });
-        self.send_rpc_request(
-            PendingRpc::LoadSession {
-                requested_id: session_id.clone(),
-                initial_restore,
-                previous_session_id,
-            },
-            "session/load",
-            json!({
-                "sessionId": session_id,
-                "cwd": self.cwd,
-                "mcpServers": [],
-            }),
-        );
-    }
-
-    fn current_capabilities(&self) -> AgentCapabilities {
-        let mut caps = AcpDriver::capabilities_spec();
-        caps.supports_fork = true;
-        caps.supports_compaction = self.supports_compaction;
-        caps.supports_session_fork = self.supports_session_fork;
-        caps.supports_session_rename = self.supports_set_title;
-        caps.supports_modes = !self.modes.is_empty() || self.mode_config_id.is_some();
-        caps.supports_session_delete = self.supports_session_delete;
-        caps.supports_session_close = self.supports_session_close;
-        caps.supports_session_read = self.supports_session_read;
-        caps.supports_in_place_rewind = self.supports_rewind;
-        caps
-    }
-
-    fn is_turn_fork_eligible(&self, turn: &AcpUserTurn) -> bool {
-        if turn.is_first {
-            return true;
-        }
-        (self.supports_rewind
-            && (turn.user_message_id.is_some() || turn.before_cursor_id.is_some()))
-            || (self.supports_session_fork
-                && (turn.before_cursor_id.is_some() || turn.prev_cursor_id.is_some()))
-            || ((self.supports_session_fork || self.supports_jetbrains_fork)
-                && turn.prev_message_id.is_some())
-    }
-
-    fn eligible_fork_messages(&self) -> Vec<ForkMessage> {
-        self.user_turns
-            .iter()
-            .filter(|turn| self.is_turn_fork_eligible(turn))
-            .map(|turn| ForkMessage {
-                entry_id: turn.entry_id.clone(),
-                text: turn.text.clone(),
-            })
-            .collect()
-    }
-
-    fn current_snapshot(&self) -> AgentSessionSnapshot {
-        AgentSessionSnapshot {
-            session_id: self.session_id.clone(),
-            session_file: None,
-            session_name: self.session_name.clone(),
-            model: self.current_model.clone(),
-            thinking_level: self.current_thinking_level.clone(),
-            is_streaming: self.is_streaming,
-            is_compacting: self.is_compacting,
-            auto_compaction_enabled: false,
-            message_count: self.transcript.len(),
-            pending_message_count: 0,
-        }
-    }
-
-    fn send_prompt_request(&mut self, text: String, images: Vec<AgentImage>, is_compaction: bool) {
-        let Some(session_id) = self.session_id.clone() else {
-            let error = "ACP session is not initialized yet".to_owned();
-            if is_compaction {
-                self.emit(AgentEvent::CompactionEnded {
-                    reason: "manual".into(),
-                    summary: None,
-                    aborted: false,
-                    will_retry: false,
-                    error_message: Some(error.clone()),
-                });
-            } else {
-                self.emit(AgentEvent::PromptRejected {
-                    message: text,
-                    error: error.clone(),
-                });
-            }
-            self.emit(AgentEvent::Error(error));
-            return;
-        };
-
-        let mut prompt = vec![json!({
-            "type": "text",
-            "text": text,
-        })];
-        if self.supports_image_prompt {
-            for img in images {
-                prompt.push(json!({
-                    "type": "image",
-                    "data": img.data,
-                    "mimeType": img.mime_type,
-                }));
-            }
-        }
-
-        if is_compaction {
-            self.is_compacting = true;
-            self.emit(AgentEvent::RunStateChanged(AgentRunState::Compacting));
-            self.emit(AgentEvent::CompactionStarted {
-                reason: "manual".into(),
+    fn fail_all_slots(&mut self, msg: &str) {
+        let stderr_tail = self.rpc.transport.stderr_tail();
+        for slot in self.slots.values_mut() {
+            slot.pending_permissions.clear();
+            slot.emit(AgentEvent::RunStateChanged(AgentRunState::Failed(
+                msg.to_owned(),
+            )));
+            slot.emit(AgentEvent::Error(msg.to_owned()));
+            slot.emit(AgentEvent::Exited {
+                stderr_tail: stderr_tail.clone(),
             });
         }
-
-        let transcript_index = self.transcript.len();
-        let is_first = self.user_turns.is_empty();
-        let turn_idx = self.user_turns.len();
-        let entry_id = format!("acp-turn-{turn_idx}");
-        self.user_turns.push(AcpUserTurn {
-            entry_id,
-            transcript_index,
-            text: text.clone(),
-            is_first,
-            prev_cursor_id: self.latest_cursor_id.clone(),
-            prev_message_id: self.last_assistant_message_id.clone(),
-            user_message_id: None,
-            before_cursor_id: None,
-            before_cursor_rewindable: false,
-        });
-        self.active_prompt_turn_idx = Some(turn_idx);
-
-        let user_item = TranscriptItem::User {
-            id: self.next_msg_id(),
-            text: text.clone(),
-            timestamp_ms: None,
-        };
-        self.transcript.push(user_item.clone());
-        self.emit(AgentEvent::MessageStarted { item: user_item });
-        self.is_streaming = true;
-        if !is_compaction {
-            self.emit(AgentEvent::RunStateChanged(AgentRunState::Streaming));
-        }
-
-        self.send_rpc_request(
-            PendingRpc::Prompt {
-                session_id: session_id.clone(),
-                prompt_text: text,
-                is_compaction,
-            },
-            "session/prompt",
-            json!({
-                "sessionId": session_id,
-                "prompt": prompt,
-            }),
-        );
+        self.slots.clear();
     }
 
-    fn handle_command(&mut self, command: AgentCommand) {
-        match command {
-            AgentCommand::Prompt { text, images, .. } => {
-                self.send_prompt_request(text, images, false);
-            }
-            AgentCommand::Compact {
-                custom_instructions,
-            } => {
-                let text = match custom_instructions
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    Some(trimmed) => format!("/compact {trimmed}"),
-                    None => "/compact".to_owned(),
-                };
-                self.send_prompt_request(text, Vec::new(), true);
-            }
-            AgentCommand::Abort => {
-                self.cancel_all_pending_permissions();
-                if let Some(session_id) = &self.session_id {
-                    self.send_rpc_notification(
-                        "session/cancel",
-                        json!({ "sessionId": session_id }),
-                    );
-                }
-            }
-            AgentCommand::NewSession => {
-                self.cancel_all_pending_permissions();
-                self.reset_conversation_state();
-                self.emit(AgentEvent::PlanUpdated(Vec::new()));
-                self.send_new_session();
-            }
-            AgentCommand::SwitchSession { path } => {
-                self.cancel_all_pending_permissions();
-                if !self.load_session {
-                    let msg =
-                        "This ACP agent does not support loading existing sessions".to_owned();
-                    self.emit(AgentEvent::SwitchSessionAborted {
-                        error: Some(msg.clone()),
-                    });
-                    self.emit(AgentEvent::RunStateChanged(AgentRunState::Failed(
-                        msg.clone(),
-                    )));
-                    self.emit(AgentEvent::Error(msg));
-                    return;
-                }
-                let previous_session_id = self.session_id.clone();
-                let session_id = path.to_string_lossy().into_owned();
-                self.send_load_session(session_id, false, previous_session_id);
-            }
-            AgentCommand::SetModel { provider, model_id } => {
-                let Some(session_id) = self.session_id.clone() else {
-                    return;
-                };
-                if let Some(config_id) = self.model_config_id.clone() {
-                    self.send_rpc_request(
-                        PendingRpc::SetModel {
-                            model_id: model_id.clone(),
-                            provider,
-                        },
-                        "session/set_config_option",
-                        json!({
-                            "sessionId": session_id,
-                            "configId": config_id,
-                            "value": model_id,
-                        }),
-                    );
-                } else {
-                    self.send_rpc_request(
-                        PendingRpc::SetModel {
-                            model_id: model_id.clone(),
-                            provider,
-                        },
-                        "session/set_model",
-                        json!({
-                            "sessionId": session_id,
-                            "modelId": model_id,
-                        }),
-                    );
-                }
-            }
-            AgentCommand::SetThinkingLevel { level } => {
-                let Some(session_id) = self.session_id.clone() else {
-                    return;
-                };
-                if let Some(config_id) = self.thinking_config_id.clone() {
-                    self.send_rpc_request(
-                        PendingRpc::SetThinkingLevel {
-                            level: level.clone(),
-                        },
-                        "session/set_config_option",
-                        json!({
-                            "sessionId": session_id,
-                            "configId": config_id,
-                            "value": level,
-                        }),
-                    );
-                }
-            }
-            AgentCommand::SetMode { mode_id } => {
-                let Some(session_id) = self.session_id.clone() else {
-                    return;
-                };
-                if let Some(config_id) = self.mode_config_id.clone() {
-                    self.send_rpc_request(
-                        PendingRpc::SetMode {
-                            mode_id: mode_id.clone(),
-                        },
-                        "session/set_config_option",
-                        json!({
-                            "sessionId": session_id,
-                            "configId": config_id,
-                            "value": mode_id,
-                        }),
-                    );
-                } else {
-                    self.send_rpc_request(
-                        PendingRpc::SetMode {
-                            mode_id: mode_id.clone(),
-                        },
-                        "session/set_mode",
-                        json!({
-                            "sessionId": session_id,
-                            "modeId": mode_id,
-                        }),
-                    );
-                }
-            }
-            AgentCommand::SetConfigOption { config_id, value } => {
-                let Some(session_id) = self.session_id.clone() else {
-                    return;
-                };
-                self.send_rpc_request(
-                    PendingRpc::SetConfigOption,
-                    "session/set_config_option",
-                    json!({
-                        "sessionId": session_id,
-                        "configId": config_id,
-                        "value": value,
-                    }),
-                );
-            }
-            AgentCommand::RespondInteraction(response) => {
-                self.handle_interaction_response(response);
-            }
-            AgentCommand::ListSessions => {
-                if !self.initialized {
-                    self.pending_list_sessions = true;
-                    return;
-                }
-                if !self.supports_list_sessions {
-                    self.emit(AgentEvent::SessionsListed {
-                        sessions: Vec::new(),
-                        next_cursor: None,
-                        append: false,
-                    });
-                    return;
-                }
-                if self.list_sessions_in_flight {
-                    return;
-                }
-                self.list_sessions_in_flight = true;
-                self.send_rpc_request(
-                    PendingRpc::ListSessions { append: false },
-                    "session/list",
-                    json!({ "cwd": self.cwd }),
-                );
-            }
-            AgentCommand::ListSessionsMore { cursor } => {
-                if !self.initialized || !self.supports_list_sessions || cursor.trim().is_empty() {
-                    return;
-                }
-                self.send_rpc_request(
-                    PendingRpc::ListSessions { append: true },
-                    "session/list",
-                    json!({
-                        "cwd": self.cwd,
-                        "cursor": cursor,
-                    }),
-                );
-            }
-            AgentCommand::SetSessionName { name } => {
-                if self.supports_set_title
-                    && let Some(session_id) = self.session_id.clone()
-                {
-                    self.send_rpc_request(
-                        PendingRpc::SetSessionTitle {
-                            title: name.clone(),
-                        },
-                        "session/set_title",
-                        json!({
-                            "sessionId": session_id,
-                            "title": name,
-                        }),
-                    );
-                } else {
-                    self.session_name = Some(name.clone());
-                    self.emit(AgentEvent::SessionInfoChanged {
-                        name: Some(name),
-                        session_id: self.session_id.clone(),
-                        session_file: None,
-                    });
-                }
-            }
-            AgentCommand::ForkSession => {
-                let Some(session_id) = self
-                    .read_only_session_id
-                    .clone()
-                    .or_else(|| self.session_id.clone())
-                else {
-                    return;
-                };
-                self.send_rpc_request(
-                    PendingRpc::ForkSession,
-                    "session/fork",
-                    json!({
-                        "sessionId": session_id,
-                        "cwd": self.cwd,
-                        "mcpServers": [],
-                    }),
-                );
-            }
-            AgentCommand::ReadSession { session_id } => {
-                let trimmed = session_id.trim().to_owned();
-                if trimmed.is_empty() {
-                    return;
-                }
-                self.read_only_session_id = Some(trimmed.clone());
-                self.replay_buffer = Some(ReplayState {
-                    requested_session_id: trimmed.clone(),
-                    ..Default::default()
-                });
-                self.send_rpc_request(
-                    PendingRpc::ReadSession {
-                        requested_id: trimmed.clone(),
-                    },
-                    "_session/read",
-                    json!({
-                        "sessionId": trimmed,
-                        "cwd": self.cwd,
-                    }),
-                );
-            }
-            AgentCommand::DeleteSession { path } => {
-                let session_id = path.to_string_lossy().trim().to_owned();
-                if session_id.is_empty() {
-                    return;
-                }
-                if !self.supports_session_delete {
-                    self.emit(AgentEvent::SessionDeleted {
-                        session_id,
-                        error: Some("This ACP agent does not support deleting sessions".into()),
-                    });
-                    return;
-                }
-                self.send_rpc_request(
-                    PendingRpc::DeleteSession {
-                        session_id: session_id.clone(),
-                    },
-                    "session/delete",
-                    json!({ "sessionId": session_id }),
-                );
-            }
-            AgentCommand::CloseSession { session_id } => {
-                let trimmed = session_id.trim().to_owned();
-                if self.supports_session_close && !trimmed.is_empty() {
-                    if self.session_id.as_deref() == Some(trimmed.as_str()) {
-                        self.session_id = None;
-                    }
-                    self.send_rpc_request(
-                        PendingRpc::CloseSession,
-                        "session/close",
-                        json!({ "sessionId": trimmed }),
-                    );
-                }
-            }
-            AgentCommand::Fork { entry_id } => {
-                self.handle_fork_at_message(&entry_id);
-            }
-            AgentCommand::RefreshState => {
-                if self.is_ready {
-                    let mut messages = self.transcript.clone();
-                    if let Some(assistant) = &self.streaming_assistant {
-                        messages.push(TranscriptItem::Assistant {
-                            id: assistant.id.clone(),
-                            blocks: assistant.blocks.clone(),
-                            model: self.current_model.as_ref().map(|m| m.id.clone()),
-                            provider: self
-                                .current_model
-                                .as_ref()
-                                .map(|m| m.provider.clone())
-                                .filter(|p| !p.is_empty()),
-                            usage: assistant.usage.clone(),
-                            stop_reason: None,
-                            error_message: None,
-                            streaming: true,
-                            timestamp_ms: None,
-                        });
-                    }
-                    self.emit(AgentEvent::Ready {
-                        state: self.current_snapshot(),
-                        models: self.models.clone(),
-                        thinking_levels: self.thinking_levels.clone(),
-                        messages,
-                    });
-                    self.emit(AgentEvent::ThinkingLevelChoicesUpdated(
-                        self.thinking_level_choices.clone(),
-                    ));
-                    if let Some(usage) = &self.last_usage {
-                        self.emit(AgentEvent::UsageUpdated(usage.clone()));
-                    }
-                    self.emit(AgentEvent::ModesUpdated {
-                        modes: self.modes.clone(),
-                        current_mode_id: self.current_mode_id.clone(),
-                    });
-                    self.emit(AgentEvent::ConfigOptionsUpdated(
-                        self.extra_config_options.clone(),
-                    ));
-                    self.emit(AgentEvent::CapabilitiesUpdated(self.current_capabilities()));
-                    if !self.available_commands.is_empty() {
-                        self.emit(AgentEvent::AvailableCommandsUpdated(
-                            self.available_commands.clone(),
-                        ));
-                    }
-                    self.emit(AgentEvent::ForkMessagesUpdated(
-                        self.eligible_fork_messages(),
-                    ));
-                }
-            }
-            AgentCommand::SetAutoCompaction { .. }
-            | AgentCommand::SetAutoRetry { .. }
-            | AgentCommand::AbortRetry
-            | AgentCommand::Shutdown => {}
-        }
-    }
-
-    fn handle_fork_at_message(&mut self, entry_id: &str) {
-        let Some(turn_idx) = self
-            .user_turns
-            .iter()
-            .position(|turn| turn.entry_id == entry_id)
-        else {
-            let msg = format!("Cannot fork at unknown message '{entry_id}'");
-            self.emit(AgentEvent::ForkFailed { error: msg.clone() });
-            self.emit(AgentEvent::Error(msg));
+    fn begin_slot_session(&mut self, slot_id: u64) {
+        let Some(slot) = self.slots.get_mut(&slot_id) else {
             return;
         };
-        let turn = self.user_turns[turn_idx].clone();
-        if turn.is_first {
-            self.send_rpc_request(
-                PendingRpc::ForkViaNew {
-                    restored_text: turn.text,
-                },
-                "session/new",
-                json!({
-                    "cwd": self.cwd,
-                    "mcpServers": [],
-                }),
+        slot.emit(AgentEvent::CapabilitiesUpdated(
+            slot.current_capabilities(&self.caps),
+        ));
+
+        if slot.pending_list_sessions {
+            slot.pending_list_sessions = false;
+            slot.handle_command(
+                AgentCommand::ListSessions,
+                &mut self.rpc,
+                &self.caps,
+                self.initialized,
             );
-            return;
         }
 
-        let Some(session_id) = self.session_id.clone() else {
-            let msg = "ACP session is not initialized yet".to_owned();
-            self.emit(AgentEvent::ForkFailed { error: msg.clone() });
-            self.emit(AgentEvent::Error(msg));
-            return;
-        };
-        if self.supports_rewind
-            && (turn.before_cursor_id.is_some() || turn.user_message_id.is_some())
+        if let Some(session_id) = slot.initial_session_id.take()
+            && self.caps.load_session
         {
-            if let Some(cid) = turn
-                .before_cursor_id
-                .clone()
-                .filter(|_| turn.before_cursor_rewindable || turn.user_message_id.is_none())
-            {
-                self.send_rpc_request(
-                    PendingRpc::RewindToMessage {
-                        turn_idx,
-                        transcript_index: turn.transcript_index,
-                        restored_text: turn.text,
-                        prev_cursor_id: turn.prev_cursor_id,
-                        prev_message_id: turn.prev_message_id,
-                    },
-                    "_session/rewind",
-                    json!({
-                        "sessionId": session_id,
-                        "cursorId": cid,
-                    }),
-                );
-                return;
-            } else if let Some(message_id) = turn.user_message_id.clone() {
-                self.send_rpc_request(
-                    PendingRpc::RewindToMessage {
-                        turn_idx,
-                        transcript_index: turn.transcript_index,
-                        restored_text: turn.text,
-                        prev_cursor_id: turn.prev_cursor_id,
-                        prev_message_id: turn.prev_message_id,
-                    },
-                    "_session/rewind",
-                    json!({
-                        "sessionId": session_id,
-                        "messageId": message_id,
-                    }),
-                );
-                return;
-            }
-        }
-
-        if self.supports_session_fork
-            && let Some(cursor_id) = turn
-                .before_cursor_id
-                .clone()
-                .or_else(|| turn.prev_cursor_id.clone())
-        {
-            self.send_rpc_request(
-                PendingRpc::ForkAtMessage {
-                    turn_idx,
-                    transcript_index: turn.transcript_index,
-                    restored_text: turn.text,
-                    prev_cursor_id: turn.prev_cursor_id,
-                    prev_message_id: turn.prev_message_id,
-                },
-                "session/fork",
-                json!({
-                    "sessionId": session_id,
-                    "cwd": self.cwd,
-                    "mcpServers": [],
-                    "cursorId": cursor_id,
-                }),
-            );
-            return;
-        }
-
-        if (self.supports_session_fork || self.supports_jetbrains_fork)
-            && let Some(message_id) = turn.prev_message_id.clone()
-        {
-            self.send_rpc_request(
-                PendingRpc::ForkAtMessage {
-                    turn_idx,
-                    transcript_index: turn.transcript_index,
-                    restored_text: turn.text,
-                    prev_cursor_id: turn.prev_cursor_id,
-                    prev_message_id: turn.prev_message_id,
-                },
-                "session/fork",
-                json!({
-                    "sessionId": session_id,
-                    "cwd": self.cwd,
-                    "mcpServers": [],
-                    "_meta": {
-                        "jetbrains.air.fork": {
-                            "version": 1,
-                            "inclusive": true,
-                            "messageId": message_id,
-                        }
-                    }
-                }),
-            );
-            return;
-        }
-
-        let msg = "This ACP session does not support forking at that message".to_owned();
-        self.emit(AgentEvent::ForkFailed { error: msg.clone() });
-        self.emit(AgentEvent::Error(msg));
-    }
-
-    fn reset_conversation_state(&mut self) {
-        self.is_ready = false;
-        self.session_id = None;
-        self.transcript.clear();
-        self.streaming_assistant = None;
-        self.last_usage = None;
-        self.is_streaming = false;
-        self.is_compacting = false;
-        self.supports_compaction = false;
-        self.available_commands.clear();
-        self.active_compaction_summaries.clear();
-        self.read_only_session_id = None;
-        self.session_name = None;
-        self.replay_buffer = None;
-        self.latest_cursor_id = None;
-        self.last_assistant_message_id = None;
-        self.user_turns.clear();
-        self.active_prompt_turn_idx = None;
-    }
-
-    fn handle_interaction_response(&mut self, response: InteractionResponse) {
-        match response {
-            InteractionResponse::Value { id, value } => {
-                let Some(pending) = self.pending_permissions.remove(&id) else {
-                    return;
-                };
-                let outcome = pending
-                    .options
-                    .iter()
-                    .find(|opt| opt.id == value || opt.label == value)
-                    .map(|opt| {
-                        json!({
-                            "outcome": "selected",
-                            "optionId": opt.id,
-                        })
-                    })
-                    .unwrap_or_else(|| json!({ "outcome": "cancelled" }));
-                self.send_raw_json(json!({
-                    "jsonrpc": "2.0",
-                    "id": pending.rpc_id,
-                    "result": { "outcome": outcome },
-                }));
-            }
-            InteractionResponse::Confirm { id, confirmed } => {
-                let Some(pending) = self.pending_permissions.remove(&id) else {
-                    return;
-                };
-                let outcome = if confirmed {
-                    pending
-                        .options
-                        .iter()
-                        .find(|opt| {
-                            matches!(
-                                opt.kind,
-                                PermissionOptionKind::AllowOnce | PermissionOptionKind::AllowAlways
-                            )
-                        })
-                        .or_else(|| pending.options.first())
-                        .map(|opt| {
-                            json!({
-                                "outcome": "selected",
-                                "optionId": opt.id,
-                            })
-                        })
-                        .unwrap_or_else(|| json!({ "outcome": "cancelled" }))
-                } else {
-                    json!({ "outcome": "cancelled" })
-                };
-                self.send_raw_json(json!({
-                    "jsonrpc": "2.0",
-                    "id": pending.rpc_id,
-                    "result": { "outcome": outcome },
-                }));
-            }
-            InteractionResponse::Cancel { id } => {
-                let Some(pending) = self.pending_permissions.remove(&id) else {
-                    return;
-                };
-                self.send_raw_json(json!({
-                    "jsonrpc": "2.0",
-                    "id": pending.rpc_id,
-                    "result": {
-                        "outcome": { "outcome": "cancelled" },
-                    },
-                }));
-            }
+            slot.send_load_session(session_id, true, None, &mut self.rpc);
+        } else {
+            slot.send_new_session(&mut self.rpc);
         }
     }
 
-    fn cancel_all_pending_permissions(&mut self) {
-        let pending: Vec<PendingPermission> =
-            self.pending_permissions.drain().map(|(_, p)| p).collect();
-        for entry in pending {
-            self.send_raw_json(json!({
-                "jsonrpc": "2.0",
-                "id": entry.rpc_id,
-                "result": {
-                    "outcome": { "outcome": "cancelled" },
-                },
-            }));
-        }
-    }
-
-    fn handle_line(&mut self, line: &str) {
+    fn handle_line(&mut self, line: &str) -> bool {
         let message: Value = match serde_json::from_str(line) {
             Ok(value) => value,
             Err(error) => {
-                self.emit(AgentEvent::Error(format!(
-                    "Invalid JSON from ACP agent stdout: {error}"
-                )));
-                return;
+                let err_msg = format!("Invalid JSON from ACP agent stdout: {error}");
+                for slot in self.slots.values() {
+                    slot.emit(AgentEvent::Error(err_msg.clone()));
+                }
+                return false;
             }
         };
 
@@ -1435,14 +1192,14 @@ impl AcpSession {
         match (method, id) {
             (Some(method), Some(rpc_id)) => {
                 self.handle_agent_request(rpc_id.clone(), method, message.get("params"));
+                false
             }
             (Some(method), None) => {
                 self.handle_agent_notification(method, message.get("params"));
+                false
             }
-            (None, Some(rpc_id)) => {
-                self.handle_rpc_response(rpc_id, &message);
-            }
-            (None, None) => {}
+            (None, Some(rpc_id)) => self.handle_rpc_response(rpc_id, &message),
+            (None, None) => false,
         }
     }
 
@@ -1497,29 +1254,45 @@ impl AcpSession {
                 }
             }
 
-            if parsed_options.is_empty() {
-                self.send_raw_json(json!({
-                    "jsonrpc": "2.0",
-                    "id": rpc_id,
-                    "result": {
-                        "outcome": { "outcome": "cancelled" },
-                    },
-                }));
-                return;
-            }
+            let msg_sid = params.get("sessionId").and_then(Value::as_str);
+            let target_slot_id = if let Some(sid) = msg_sid {
+                self.slots.iter().find_map(|(&slot_id, slot)| {
+                    (slot.session_id.as_deref() == Some(sid)).then_some(slot_id)
+                })
+            } else if self.slots.len() == 1 {
+                self.slots.keys().next().copied()
+            } else {
+                None
+            };
 
-            let detail = extract_permission_detail(tool_call.get("rawInput"));
-            let locations = extract_acp_repo_paths(tool_call, &self.repo_root);
+            let Some(slot_id) = target_slot_id.filter(|_| !parsed_options.is_empty()) else {
+                self.rpc.send_raw_json(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": rpc_id,
+                        "result": {
+                            "outcome": { "outcome": "cancelled" },
+                        },
+                    }),
+                    None,
+                );
+                return;
+            };
+
             let interaction_id = format!("perm-{}", self.next_interaction_seq);
             self.next_interaction_seq += 1;
-            self.pending_permissions.insert(
+
+            let slot = self.slots.get_mut(&slot_id).expect("verified slot_id");
+            let detail = extract_permission_detail(tool_call.get("rawInput"));
+            let locations = extract_acp_repo_paths(tool_call, &slot.repo_root);
+            slot.pending_permissions.insert(
                 interaction_id.clone(),
                 PendingPermission {
                     rpc_id,
                     options: parsed_options.clone(),
                 },
             );
-            self.emit(AgentEvent::InteractionRequested(
+            slot.emit(AgentEvent::InteractionRequested(
                 InteractionRequest::Permission {
                     id: interaction_id,
                     title,
@@ -1532,25 +1305,86 @@ impl AcpSession {
         }
 
         // Unknown Agent -> Client JSON-RPC requests must receive -32601 so the agent never deadlocks.
-        self.send_raw_json(json!({
-            "jsonrpc": "2.0",
-            "id": rpc_id,
-            "error": {
-                "code": -32601,
-                "message": format!("Method not found: {method}"),
-            },
-        }));
+        self.rpc.send_raw_json(
+            json!({
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "error": {
+                    "code": -32601,
+                    "message": format!("Method not found: {method}"),
+                },
+            }),
+            None,
+        );
     }
 
-    fn handle_rpc_response(&mut self, rpc_id: &Value, message: &Value) {
+    fn handle_agent_notification(&mut self, method: &str, params: Option<&Value>) {
+        if method != "session/update" {
+            return;
+        }
+        let Some(params) = params else {
+            return;
+        };
+
+        let target_slot_ids: Vec<u64> =
+            if let Some(msg_sid) = params.get("sessionId").and_then(Value::as_str) {
+                let mut matched: Vec<u64> = self
+                    .slots
+                    .iter()
+                    .filter_map(|(&slot_id, slot)| {
+                        let matches = if let Some(replay) = &slot.replay_buffer {
+                            replay.requested_session_id == msg_sid
+                        } else {
+                            slot.session_id.as_deref() == Some(msg_sid)
+                                || slot.read_only_session_id.as_deref() == Some(msg_sid)
+                        };
+                        matches.then_some(slot_id)
+                    })
+                    .collect();
+                if matched.is_empty() {
+                    let awaiting_new: Vec<u64> = self
+                        .slots
+                        .iter()
+                        .filter_map(|(&slot_id, slot)| {
+                            (slot.replay_buffer.is_none()
+                                && slot.session_id.is_none()
+                                && self.rpc.pending.values().any(|(sid, kind)| {
+                                    *sid == Some(slot_id)
+                                        && matches!(
+                                            kind,
+                                            PendingRpc::NewSession | PendingRpc::ForkViaNew { .. }
+                                        )
+                                }))
+                            .then_some(slot_id)
+                        })
+                        .collect();
+                    if awaiting_new.len() == 1 {
+                        matched = awaiting_new;
+                    }
+                }
+                matched
+            } else if self.slots.len() == 1 {
+                self.slots.keys().copied().collect()
+            } else {
+                Vec::new()
+            };
+
+        for slot_id in target_slot_ids {
+            if let Some(slot) = self.slots.get_mut(&slot_id) {
+                slot.handle_session_update(params, &self.caps);
+            }
+        }
+    }
+
+    fn handle_rpc_response(&mut self, rpc_id: &Value, message: &Value) -> bool {
         let Some(numeric_id) = rpc_id
             .as_u64()
             .or_else(|| rpc_id.as_str().and_then(|s| s.parse::<u64>().ok()))
         else {
-            return;
+            return false;
         };
-        let Some(kind) = self.pending.remove(&numeric_id) else {
-            return;
+        let Some((slot_id_opt, kind)) = self.rpc.pending.remove(&numeric_id) else {
+            return false;
         };
 
         let error = message
@@ -1558,58 +1392,1064 @@ impl AcpSession {
             .and_then(|err| serde_json::from_value::<JsonRpcError>(err.clone()).ok());
         let result = message.get("result");
 
-        match kind {
-            PendingRpc::Initialize => {
-                if let Some(err) = error {
-                    let msg = format_rpc_error("ACP initialize failed", &err);
+        let Some(slot_id) = slot_id_opt else {
+            match kind {
+                PendingRpc::Initialize => {
+                    if let Some(err) = error {
+                        let msg = format_rpc_error("ACP initialize failed", &err);
+                        self.fail_all_slots(&msg);
+                        return true;
+                    }
+                    let init = result
+                        .cloned()
+                        .and_then(|val| serde_json::from_value::<AcpInitializeResult>(val).ok())
+                        .unwrap_or_default();
+                    let sc = &init.agent_capabilities.session_capabilities;
+                    let meta_sources = [
+                        sc.meta.as_ref(),
+                        init.agent_capabilities.meta.as_ref(),
+                        init.meta.as_ref(),
+                    ];
+
+                    self.caps = HostCapabilities {
+                        load_session: init.agent_capabilities.load_session,
+                        supports_list_sessions: capability_enabled(sc.list.as_ref()),
+                        supports_session_fork: capability_enabled(sc.fork.as_ref()),
+                        supports_jetbrains_fork: has_meta_capability(
+                            &meta_sources,
+                            &["jetbrains", "air", "fork"],
+                        ),
+                        supports_set_title: capability_enabled(sc.title.as_ref()),
+                        supports_rewind: capability_enabled(sc.rewind.as_ref())
+                            || has_meta_capability(&meta_sources, &["rewind"])
+                            || has_meta_capability(&meta_sources, &["jetbrains", "air", "rewind"]),
+                        supports_image_prompt: init.agent_capabilities.prompt_capabilities.image,
+                        supports_compaction: false,
+                        supports_session_delete: capability_enabled(sc.delete.as_ref()),
+                        supports_session_close: capability_enabled(sc.close.as_ref()),
+                        supports_session_read: has_meta_bool(
+                            &meta_sources,
+                            &["sessionRead", "supported"],
+                        ),
+                    };
+                    self.initialized = true;
+
+                    let slot_ids: Vec<u64> = self.slots.keys().copied().collect();
+                    for slot_id in slot_ids {
+                        self.begin_slot_session(slot_id);
+                    }
+                }
+                PendingRpc::CloseSession => {}
+                _ => {}
+            }
+            return false;
+        };
+
+        if let Some(slot) = self.slots.get_mut(&slot_id) {
+            slot.handle_rpc_response(kind, result, error, &mut self.rpc, &self.caps);
+        } else if error.is_none()
+            && self.caps.supports_session_close
+            && !self.draining
+            && let Some(orphan_sid) = orphan_session_id(&kind, result)
+        {
+            self.rpc.send_rpc_request(
+                None,
+                PendingRpc::CloseSession,
+                "session/close",
+                json!({ "sessionId": orphan_sid }),
+                None,
+            );
+        }
+        false
+    }
+}
+
+fn orphan_session_id(kind: &PendingRpc, result: Option<&Value>) -> Option<String> {
+    let from_result = || {
+        result
+            .and_then(|r| r.get("sessionId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    };
+    match kind {
+        PendingRpc::NewSession
+        | PendingRpc::ForkSession
+        | PendingRpc::ForkViaNew { .. }
+        | PendingRpc::ForkAtMessage { .. } => from_result(),
+        PendingRpc::LoadSession { requested_id, .. } => {
+            from_result().or_else(|| Some(requested_id.clone()))
+        }
+        _ => None,
+    }
+}
+
+struct AcpSessionSlot {
+    slot_id: u64,
+    events: async_channel::Sender<AgentEvent>,
+    repo_root: PathBuf,
+    cwd: String,
+    initial_session_id: Option<String>,
+    next_message_seq: u64,
+    supports_compaction: bool,
+    is_ready: bool,
+    is_streaming: bool,
+    is_compacting: bool,
+    pending_list_sessions: bool,
+    list_sessions_in_flight: bool,
+    session_id: Option<String>,
+    session_name: Option<String>,
+    model_config_id: Option<String>,
+    thinking_config_id: Option<String>,
+    mode_config_id: Option<String>,
+    models: Vec<AgentModelInfo>,
+    current_model: Option<AgentModelInfo>,
+    thinking_levels: Vec<String>,
+    thinking_level_choices: Vec<AgentConfigChoice>,
+    current_thinking_level: Option<String>,
+    modes: Vec<AgentModeInfo>,
+    current_mode_id: Option<String>,
+    extra_config_options: Vec<AgentConfigOption>,
+    transcript: Vec<TranscriptItem>,
+    streaming_assistant: Option<StreamingAssistant>,
+    last_usage: Option<AgentUsage>,
+    replay_buffer: Option<ReplayState>,
+    pending_permissions: HashMap<String, PendingPermission>,
+    latest_cursor_id: Option<String>,
+    last_assistant_message_id: Option<String>,
+    user_turns: Vec<AcpUserTurn>,
+    active_prompt_turn_idx: Option<usize>,
+    available_commands: Vec<AgentCommandInfo>,
+    active_compaction_summaries: HashMap<String, String>,
+    read_only_session_id: Option<String>,
+}
+
+impl AcpSessionSlot {
+    fn new(
+        slot_id: u64,
+        events: async_channel::Sender<AgentEvent>,
+        repo_root: PathBuf,
+        cwd: String,
+        initial_session_id: Option<String>,
+    ) -> Self {
+        Self {
+            slot_id,
+            events,
+            repo_root,
+            cwd,
+            initial_session_id,
+            next_message_seq: 1,
+            supports_compaction: false,
+            is_ready: false,
+            is_streaming: false,
+            is_compacting: false,
+            pending_list_sessions: false,
+            list_sessions_in_flight: false,
+            session_id: None,
+            session_name: None,
+            model_config_id: None,
+            thinking_config_id: None,
+            mode_config_id: None,
+            models: Vec::new(),
+            current_model: None,
+            thinking_levels: Vec::new(),
+            thinking_level_choices: Vec::new(),
+            current_thinking_level: None,
+            modes: Vec::new(),
+            current_mode_id: None,
+            extra_config_options: Vec::new(),
+            transcript: Vec::new(),
+            streaming_assistant: None,
+            last_usage: None,
+            replay_buffer: None,
+            pending_permissions: HashMap::new(),
+            latest_cursor_id: None,
+            last_assistant_message_id: None,
+            user_turns: Vec::new(),
+            active_prompt_turn_idx: None,
+            available_commands: Vec::new(),
+            active_compaction_summaries: HashMap::new(),
+            read_only_session_id: None,
+        }
+    }
+
+    fn emit(&self, event: AgentEvent) {
+        _ = self.events.send_blocking(event);
+    }
+
+    fn next_msg_id(&mut self) -> String {
+        alloc_msg_id(&mut self.next_message_seq)
+    }
+
+    fn send_new_session(&mut self, rpc: &mut RpcMessenger) {
+        self.replay_buffer = None;
+        rpc.send_rpc_request(
+            Some(self.slot_id),
+            PendingRpc::NewSession,
+            "session/new",
+            json!({
+                "cwd": self.cwd,
+                "mcpServers": [],
+            }),
+            Some(&self.events),
+        );
+    }
+
+    fn send_load_session(
+        &mut self,
+        session_id: String,
+        initial_restore: bool,
+        previous_session_id: Option<String>,
+        rpc: &mut RpcMessenger,
+    ) {
+        self.replay_buffer = Some(ReplayState {
+            requested_session_id: session_id.clone(),
+            ..Default::default()
+        });
+        rpc.send_rpc_request(
+            Some(self.slot_id),
+            PendingRpc::LoadSession {
+                requested_id: session_id.clone(),
+                initial_restore,
+                previous_session_id,
+            },
+            "session/load",
+            json!({
+                "sessionId": session_id,
+                "cwd": self.cwd,
+                "mcpServers": [],
+            }),
+            Some(&self.events),
+        );
+    }
+
+    fn current_capabilities(&self, host_caps: &HostCapabilities) -> AgentCapabilities {
+        let mut caps = AcpDriver::capabilities_spec();
+        caps.supports_fork = true;
+        caps.supports_compaction = self.supports_compaction || host_caps.supports_compaction;
+        caps.supports_session_fork = host_caps.supports_session_fork;
+        caps.supports_session_rename = host_caps.supports_set_title;
+        caps.supports_modes = !self.modes.is_empty() || self.mode_config_id.is_some();
+        caps.supports_session_delete = host_caps.supports_session_delete;
+        caps.supports_session_close = host_caps.supports_session_close;
+        caps.supports_session_read = host_caps.supports_session_read;
+        caps.supports_in_place_rewind = host_caps.supports_rewind;
+        caps
+    }
+
+    fn is_turn_fork_eligible(&self, turn: &AcpUserTurn, caps: &HostCapabilities) -> bool {
+        if turn.is_first {
+            return true;
+        }
+        (caps.supports_rewind
+            && (turn.user_message_id.is_some() || turn.before_cursor_id.is_some()))
+            || (caps.supports_session_fork
+                && (turn.before_cursor_id.is_some() || turn.prev_cursor_id.is_some()))
+            || ((caps.supports_session_fork || caps.supports_jetbrains_fork)
+                && turn.prev_message_id.is_some())
+    }
+
+    fn eligible_fork_messages(&self, caps: &HostCapabilities) -> Vec<ForkMessage> {
+        self.user_turns
+            .iter()
+            .filter(|turn| self.is_turn_fork_eligible(turn, caps))
+            .map(|turn| ForkMessage {
+                entry_id: turn.entry_id.clone(),
+                text: turn.text.clone(),
+            })
+            .collect()
+    }
+
+    fn current_snapshot(&self) -> AgentSessionSnapshot {
+        AgentSessionSnapshot {
+            session_id: self.session_id.clone(),
+            session_file: None,
+            session_name: self.session_name.clone(),
+            model: self.current_model.clone(),
+            thinking_level: self.current_thinking_level.clone(),
+            is_streaming: self.is_streaming,
+            is_compacting: self.is_compacting,
+            auto_compaction_enabled: false,
+            message_count: self.transcript.len(),
+            pending_message_count: 0,
+        }
+    }
+
+    fn send_prompt_request(
+        &mut self,
+        text: String,
+        images: Vec<AgentImage>,
+        is_compaction: bool,
+        rpc: &mut RpcMessenger,
+        caps: &HostCapabilities,
+    ) {
+        let Some(session_id) = self.session_id.clone() else {
+            let error = "ACP session is not initialized yet".to_owned();
+            if is_compaction {
+                self.emit(AgentEvent::CompactionEnded {
+                    reason: "manual".into(),
+                    summary: None,
+                    aborted: false,
+                    will_retry: false,
+                    error_message: Some(error.clone()),
+                });
+            } else {
+                self.emit(AgentEvent::PromptRejected {
+                    message: text,
+                    error: error.clone(),
+                });
+            }
+            self.emit(AgentEvent::Error(error));
+            return;
+        };
+
+        if !images.is_empty() && !caps.supports_image_prompt {
+            let error = "This ACP agent does not support image attachments.".to_owned();
+            self.emit(AgentEvent::PromptRejected {
+                message: text,
+                error: error.clone(),
+            });
+            self.emit(AgentEvent::Error(error));
+            return;
+        }
+
+        let image_count = images.len();
+        let mut prompt = Vec::new();
+        if !text.is_empty() || image_count == 0 {
+            prompt.push(json!({
+                "type": "text",
+                "text": text,
+            }));
+        }
+        for img in images {
+            prompt.push(json!({
+                "type": "image",
+                "data": img.data,
+                "mimeType": img.mime_type,
+            }));
+        }
+
+        let display_text = if image_count == 0 {
+            text.clone()
+        } else {
+            let marker = if image_count == 1 {
+                "[1 image attached]".to_owned()
+            } else {
+                format!("[{image_count} images attached]")
+            };
+            if text.trim().is_empty() {
+                marker
+            } else {
+                format!("{text}\n{marker}")
+            }
+        };
+
+        if is_compaction {
+            self.is_compacting = true;
+            self.emit(AgentEvent::RunStateChanged(AgentRunState::Compacting));
+            self.emit(AgentEvent::CompactionStarted {
+                reason: "manual".into(),
+            });
+        }
+
+        let transcript_index = self.transcript.len();
+        let is_first = self.user_turns.is_empty();
+        let turn_idx = self.user_turns.len();
+        let entry_id = format!("acp-turn-{turn_idx}");
+        self.user_turns.push(AcpUserTurn {
+            entry_id: entry_id.clone(),
+            transcript_index,
+            text: text.clone(),
+            is_first,
+            prev_cursor_id: self.latest_cursor_id.clone(),
+            prev_message_id: self.last_assistant_message_id.clone(),
+            user_message_id: None,
+            before_cursor_id: None,
+            before_cursor_rewindable: false,
+        });
+        self.active_prompt_turn_idx = Some(turn_idx);
+
+        let user_id = self.next_msg_id();
+        let user_item = TranscriptItem::User {
+            id: user_id.clone(),
+            text: display_text,
+            timestamp_ms: None,
+        };
+        self.transcript.push(user_item.clone());
+        self.emit(AgentEvent::MessageStarted { item: user_item });
+        self.is_streaming = true;
+        if !is_compaction {
+            self.emit(AgentEvent::RunStateChanged(AgentRunState::Streaming));
+        }
+
+        rpc.send_rpc_request(
+            Some(self.slot_id),
+            PendingRpc::Prompt {
+                session_id: session_id.clone(),
+                prompt_text: text,
+                is_compaction,
+                optimistic_user_id: Some(user_id),
+                optimistic_turn_entry_id: Some(entry_id),
+            },
+            "session/prompt",
+            json!({
+                "sessionId": session_id,
+                "prompt": prompt,
+            }),
+            Some(&self.events),
+        );
+    }
+
+    fn handle_command(
+        &mut self,
+        command: AgentCommand,
+        rpc: &mut RpcMessenger,
+        caps: &HostCapabilities,
+        initialized: bool,
+    ) {
+        match command {
+            AgentCommand::Prompt { text, images, .. } => {
+                self.send_prompt_request(text, images, false, rpc, caps);
+            }
+            AgentCommand::Compact {
+                custom_instructions,
+            } => {
+                let text = match custom_instructions
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(trimmed) => format!("/compact {trimmed}"),
+                    None => "/compact".to_owned(),
+                };
+                self.send_prompt_request(text, Vec::new(), true, rpc, caps);
+            }
+            AgentCommand::Abort => {
+                self.cancel_all_pending_permissions(rpc);
+                if let Some(session_id) = &self.session_id {
+                    rpc.send_rpc_notification(
+                        "session/cancel",
+                        json!({ "sessionId": session_id }),
+                        Some(&self.events),
+                    );
+                }
+            }
+            AgentCommand::NewSession => {
+                self.cancel_all_pending_permissions(rpc);
+                self.reset_conversation_state(caps);
+                self.emit(AgentEvent::PlanUpdated(Vec::new()));
+                self.send_new_session(rpc);
+            }
+            AgentCommand::SwitchSession { path } => {
+                self.cancel_all_pending_permissions(rpc);
+                if !caps.load_session {
+                    let msg =
+                        "This ACP agent does not support loading existing sessions".to_owned();
+                    self.emit(AgentEvent::SwitchSessionAborted {
+                        error: Some(msg.clone()),
+                    });
                     self.emit(AgentEvent::RunStateChanged(AgentRunState::Failed(
                         msg.clone(),
                     )));
                     self.emit(AgentEvent::Error(msg));
                     return;
                 }
-                let init = result
-                    .cloned()
-                    .and_then(|val| serde_json::from_value::<AcpInitializeResult>(val).ok())
-                    .unwrap_or_default();
-                let sc = &init.agent_capabilities.session_capabilities;
-                let meta_sources = [
-                    sc.meta.as_ref(),
-                    init.agent_capabilities.meta.as_ref(),
-                    init.meta.as_ref(),
-                ];
-
-                self.load_session = init.agent_capabilities.load_session;
-                self.supports_list_sessions = capability_enabled(sc.list.as_ref());
-                self.supports_session_fork = capability_enabled(sc.fork.as_ref());
-                self.supports_jetbrains_fork =
-                    has_meta_capability(&meta_sources, &["jetbrains", "air", "fork"]);
-                self.supports_set_title = capability_enabled(sc.title.as_ref());
-                self.supports_rewind = capability_enabled(sc.rewind.as_ref())
-                    || has_meta_capability(&meta_sources, &["rewind"])
-                    || has_meta_capability(&meta_sources, &["jetbrains", "air", "rewind"]);
-                self.supports_image_prompt = init.agent_capabilities.prompt_capabilities.image;
-                self.supports_session_delete = capability_enabled(sc.delete.as_ref());
-                self.supports_session_close = capability_enabled(sc.close.as_ref());
-                self.supports_session_read =
-                    has_meta_bool(&meta_sources, &["sessionRead", "supported"]);
-                self.initialized = true;
-
-                self.emit(AgentEvent::CapabilitiesUpdated(self.current_capabilities()));
-
-                if self.pending_list_sessions {
-                    self.pending_list_sessions = false;
-                    self.handle_command(AgentCommand::ListSessions);
-                }
-
-                if let Some(session_id) = self.initial_session_id.take()
-                    && self.load_session
-                {
-                    self.send_load_session(session_id, true, None);
+                let previous_session_id = self.session_id.clone();
+                let session_id = path.to_string_lossy().into_owned();
+                self.send_load_session(session_id, false, previous_session_id, rpc);
+            }
+            AgentCommand::SetModel { provider, model_id } => {
+                let Some(session_id) = self.session_id.clone() else {
+                    return;
+                };
+                if let Some(config_id) = self.model_config_id.clone() {
+                    rpc.send_rpc_request(
+                        Some(self.slot_id),
+                        PendingRpc::SetModel {
+                            model_id: model_id.clone(),
+                            provider,
+                        },
+                        "session/set_config_option",
+                        json!({
+                            "sessionId": session_id,
+                            "configId": config_id,
+                            "value": model_id,
+                        }),
+                        Some(&self.events),
+                    );
                 } else {
-                    self.send_new_session();
+                    rpc.send_rpc_request(
+                        Some(self.slot_id),
+                        PendingRpc::SetModel {
+                            model_id: model_id.clone(),
+                            provider,
+                        },
+                        "session/set_model",
+                        json!({
+                            "sessionId": session_id,
+                            "modelId": model_id,
+                        }),
+                        Some(&self.events),
+                    );
                 }
             }
+            AgentCommand::SetThinkingLevel { level } => {
+                let Some(session_id) = self.session_id.clone() else {
+                    return;
+                };
+                if let Some(config_id) = self.thinking_config_id.clone() {
+                    rpc.send_rpc_request(
+                        Some(self.slot_id),
+                        PendingRpc::SetThinkingLevel {
+                            level: level.clone(),
+                        },
+                        "session/set_config_option",
+                        json!({
+                            "sessionId": session_id,
+                            "configId": config_id,
+                            "value": level,
+                        }),
+                        Some(&self.events),
+                    );
+                }
+            }
+            AgentCommand::SetMode { mode_id } => {
+                let Some(session_id) = self.session_id.clone() else {
+                    return;
+                };
+                if let Some(config_id) = self.mode_config_id.clone() {
+                    rpc.send_rpc_request(
+                        Some(self.slot_id),
+                        PendingRpc::SetMode {
+                            mode_id: mode_id.clone(),
+                        },
+                        "session/set_config_option",
+                        json!({
+                            "sessionId": session_id,
+                            "configId": config_id,
+                            "value": mode_id,
+                        }),
+                        Some(&self.events),
+                    );
+                } else {
+                    rpc.send_rpc_request(
+                        Some(self.slot_id),
+                        PendingRpc::SetMode {
+                            mode_id: mode_id.clone(),
+                        },
+                        "session/set_mode",
+                        json!({
+                            "sessionId": session_id,
+                            "modeId": mode_id,
+                        }),
+                        Some(&self.events),
+                    );
+                }
+            }
+            AgentCommand::SetConfigOption { config_id, value } => {
+                let Some(session_id) = self.session_id.clone() else {
+                    return;
+                };
+                rpc.send_rpc_request(
+                    Some(self.slot_id),
+                    PendingRpc::SetConfigOption,
+                    "session/set_config_option",
+                    json!({
+                        "sessionId": session_id,
+                        "configId": config_id,
+                        "value": value,
+                    }),
+                    Some(&self.events),
+                );
+            }
+            AgentCommand::RespondInteraction(response) => {
+                self.handle_interaction_response(response, rpc);
+            }
+            AgentCommand::ListSessions => {
+                if !initialized {
+                    self.pending_list_sessions = true;
+                    return;
+                }
+                if !caps.supports_list_sessions {
+                    self.emit(AgentEvent::SessionsListed {
+                        sessions: Vec::new(),
+                        next_cursor: None,
+                        append: false,
+                    });
+                    return;
+                }
+                if self.list_sessions_in_flight {
+                    return;
+                }
+                self.list_sessions_in_flight = true;
+                rpc.send_rpc_request(
+                    Some(self.slot_id),
+                    PendingRpc::ListSessions { append: false },
+                    "session/list",
+                    json!({ "cwd": self.cwd }),
+                    Some(&self.events),
+                );
+            }
+            AgentCommand::ListSessionsMore { cursor } => {
+                if !initialized || !caps.supports_list_sessions || cursor.trim().is_empty() {
+                    self.emit(AgentEvent::SessionsListed {
+                        sessions: Vec::new(),
+                        next_cursor: None,
+                        append: true,
+                    });
+                    return;
+                }
+                rpc.send_rpc_request(
+                    Some(self.slot_id),
+                    PendingRpc::ListSessions { append: true },
+                    "session/list",
+                    json!({
+                        "cwd": self.cwd,
+                        "cursor": cursor,
+                    }),
+                    Some(&self.events),
+                );
+            }
+            AgentCommand::SetSessionName { name } => {
+                if caps.supports_set_title
+                    && let Some(session_id) = self.session_id.clone()
+                {
+                    rpc.send_rpc_request(
+                        Some(self.slot_id),
+                        PendingRpc::SetSessionTitle {
+                            title: name.clone(),
+                        },
+                        "session/set_title",
+                        json!({
+                            "sessionId": session_id,
+                            "title": name,
+                        }),
+                        Some(&self.events),
+                    );
+                } else {
+                    self.session_name = Some(name.clone());
+                    self.emit(AgentEvent::SessionInfoChanged {
+                        name: Some(name),
+                        session_id: self.session_id.clone(),
+                        session_file: None,
+                    });
+                }
+            }
+            AgentCommand::ForkSession => {
+                let Some(session_id) = self
+                    .read_only_session_id
+                    .clone()
+                    .or_else(|| self.session_id.clone())
+                else {
+                    return;
+                };
+                rpc.send_rpc_request(
+                    Some(self.slot_id),
+                    PendingRpc::ForkSession,
+                    "session/fork",
+                    json!({
+                        "sessionId": session_id,
+                        "cwd": self.cwd,
+                        "mcpServers": [],
+                    }),
+                    Some(&self.events),
+                );
+            }
+            AgentCommand::ReadSession { session_id } => {
+                let trimmed = session_id.trim().to_owned();
+                if trimmed.is_empty() {
+                    return;
+                }
+                self.read_only_session_id = Some(trimmed.clone());
+                self.replay_buffer = Some(ReplayState {
+                    requested_session_id: trimmed.clone(),
+                    ..Default::default()
+                });
+                rpc.send_rpc_request(
+                    Some(self.slot_id),
+                    PendingRpc::ReadSession {
+                        requested_id: trimmed.clone(),
+                    },
+                    "_session/read",
+                    json!({
+                        "sessionId": trimmed,
+                        "cwd": self.cwd,
+                    }),
+                    Some(&self.events),
+                );
+            }
+            AgentCommand::DeleteSession { path } => {
+                let session_id = path.to_string_lossy().trim().to_owned();
+                if session_id.is_empty() {
+                    return;
+                }
+                if !caps.supports_session_delete {
+                    self.emit(AgentEvent::SessionDeleted {
+                        session_id,
+                        error: Some("This ACP agent does not support deleting sessions".into()),
+                    });
+                    return;
+                }
+                rpc.send_rpc_request(
+                    Some(self.slot_id),
+                    PendingRpc::DeleteSession {
+                        session_id: session_id.clone(),
+                    },
+                    "session/delete",
+                    json!({ "sessionId": session_id }),
+                    Some(&self.events),
+                );
+            }
+            AgentCommand::CloseSession { session_id } => {
+                let trimmed = session_id.trim().to_owned();
+                if caps.supports_session_close && !trimmed.is_empty() {
+                    if self.session_id.as_deref() == Some(trimmed.as_str()) {
+                        self.session_id = None;
+                    }
+                    rpc.send_rpc_request(
+                        None,
+                        PendingRpc::CloseSession,
+                        "session/close",
+                        json!({ "sessionId": trimmed }),
+                        Some(&self.events),
+                    );
+                }
+            }
+            AgentCommand::Fork { entry_id } => {
+                self.handle_fork_at_message(&entry_id, rpc, caps);
+            }
+            AgentCommand::RefreshState => {
+                if self.is_ready {
+                    let mut messages = self.transcript.clone();
+                    if let Some(assistant) = &self.streaming_assistant {
+                        messages.push(TranscriptItem::Assistant {
+                            id: assistant.id.clone(),
+                            blocks: assistant.blocks.clone(),
+                            model: self.current_model.as_ref().map(|m| m.id.clone()),
+                            provider: self
+                                .current_model
+                                .as_ref()
+                                .map(|m| m.provider.clone())
+                                .filter(|p| !p.is_empty()),
+                            usage: assistant.usage.clone(),
+                            stop_reason: None,
+                            error_message: None,
+                            streaming: true,
+                            timestamp_ms: None,
+                        });
+                    }
+                    self.emit(AgentEvent::Ready {
+                        state: self.current_snapshot(),
+                        models: self.models.clone(),
+                        thinking_levels: self.thinking_levels.clone(),
+                        messages,
+                    });
+                    self.emit(AgentEvent::ThinkingLevelChoicesUpdated(
+                        self.thinking_level_choices.clone(),
+                    ));
+                    if let Some(usage) = &self.last_usage {
+                        self.emit(AgentEvent::UsageUpdated(usage.clone()));
+                    }
+                    self.emit(AgentEvent::ModesUpdated {
+                        modes: self.modes.clone(),
+                        current_mode_id: self.current_mode_id.clone(),
+                    });
+                    self.emit(AgentEvent::ConfigOptionsUpdated(
+                        self.extra_config_options.clone(),
+                    ));
+                    self.emit(AgentEvent::CapabilitiesUpdated(
+                        self.current_capabilities(caps),
+                    ));
+                    if !self.available_commands.is_empty() {
+                        self.emit(AgentEvent::AvailableCommandsUpdated(
+                            self.available_commands.clone(),
+                        ));
+                    }
+                    self.emit(AgentEvent::ForkMessagesUpdated(
+                        self.eligible_fork_messages(caps),
+                    ));
+                }
+            }
+            AgentCommand::SetAutoCompaction { .. }
+            | AgentCommand::SetAutoRetry { .. }
+            | AgentCommand::AbortRetry
+            | AgentCommand::Shutdown => {}
+        }
+    }
+
+    fn handle_fork_at_message(
+        &mut self,
+        entry_id: &str,
+        rpc: &mut RpcMessenger,
+        caps: &HostCapabilities,
+    ) {
+        let Some(turn_idx) = self
+            .user_turns
+            .iter()
+            .position(|turn| turn.entry_id == entry_id)
+        else {
+            let msg = format!("Cannot fork at unknown message '{entry_id}'");
+            self.emit(AgentEvent::ForkFailed { error: msg.clone() });
+            self.emit(AgentEvent::Error(msg));
+            return;
+        };
+        let turn = self.user_turns[turn_idx].clone();
+        if turn.is_first {
+            rpc.send_rpc_request(
+                Some(self.slot_id),
+                PendingRpc::ForkViaNew {
+                    restored_text: turn.text,
+                },
+                "session/new",
+                json!({
+                    "cwd": self.cwd,
+                    "mcpServers": [],
+                }),
+                Some(&self.events),
+            );
+            return;
+        }
+
+        let Some(session_id) = self.session_id.clone() else {
+            let msg = "ACP session is not initialized yet".to_owned();
+            self.emit(AgentEvent::ForkFailed { error: msg.clone() });
+            self.emit(AgentEvent::Error(msg));
+            return;
+        };
+        if caps.supports_rewind
+            && (turn.before_cursor_id.is_some() || turn.user_message_id.is_some())
+        {
+            if let Some(cid) = turn
+                .before_cursor_id
+                .clone()
+                .filter(|_| turn.before_cursor_rewindable || turn.user_message_id.is_none())
+            {
+                rpc.send_rpc_request(
+                    Some(self.slot_id),
+                    PendingRpc::RewindToMessage {
+                        turn_idx,
+                        transcript_index: turn.transcript_index,
+                        restored_text: turn.text,
+                        prev_cursor_id: turn.prev_cursor_id,
+                        prev_message_id: turn.prev_message_id,
+                    },
+                    "_session/rewind",
+                    json!({
+                        "sessionId": session_id,
+                        "cursorId": cid,
+                    }),
+                    Some(&self.events),
+                );
+                return;
+            } else if let Some(message_id) = turn.user_message_id.clone() {
+                rpc.send_rpc_request(
+                    Some(self.slot_id),
+                    PendingRpc::RewindToMessage {
+                        turn_idx,
+                        transcript_index: turn.transcript_index,
+                        restored_text: turn.text,
+                        prev_cursor_id: turn.prev_cursor_id,
+                        prev_message_id: turn.prev_message_id,
+                    },
+                    "_session/rewind",
+                    json!({
+                        "sessionId": session_id,
+                        "messageId": message_id,
+                    }),
+                    Some(&self.events),
+                );
+                return;
+            }
+        }
+
+        if caps.supports_session_fork
+            && let Some(cursor_id) = turn
+                .before_cursor_id
+                .clone()
+                .or_else(|| turn.prev_cursor_id.clone())
+        {
+            rpc.send_rpc_request(
+                Some(self.slot_id),
+                PendingRpc::ForkAtMessage {
+                    turn_idx,
+                    transcript_index: turn.transcript_index,
+                    restored_text: turn.text,
+                    prev_cursor_id: turn.prev_cursor_id,
+                    prev_message_id: turn.prev_message_id,
+                },
+                "session/fork",
+                json!({
+                    "sessionId": session_id,
+                    "cwd": self.cwd,
+                    "mcpServers": [],
+                    "cursorId": cursor_id,
+                }),
+                Some(&self.events),
+            );
+            return;
+        }
+
+        if (caps.supports_session_fork || caps.supports_jetbrains_fork)
+            && let Some(message_id) = turn.prev_message_id.clone()
+        {
+            rpc.send_rpc_request(
+                Some(self.slot_id),
+                PendingRpc::ForkAtMessage {
+                    turn_idx,
+                    transcript_index: turn.transcript_index,
+                    restored_text: turn.text,
+                    prev_cursor_id: turn.prev_cursor_id,
+                    prev_message_id: turn.prev_message_id,
+                },
+                "session/fork",
+                json!({
+                    "sessionId": session_id,
+                    "cwd": self.cwd,
+                    "mcpServers": [],
+                    "_meta": {
+                        "jetbrains.air.fork": {
+                            "version": 1,
+                            "inclusive": true,
+                            "messageId": message_id,
+                        }
+                    }
+                }),
+                Some(&self.events),
+            );
+            return;
+        }
+
+        let msg = "This ACP session does not support forking at that message".to_owned();
+        self.emit(AgentEvent::ForkFailed { error: msg.clone() });
+        self.emit(AgentEvent::Error(msg));
+    }
+
+    fn reset_conversation_state(&mut self, caps: &HostCapabilities) {
+        self.is_ready = false;
+        self.session_id = None;
+        self.transcript.clear();
+        self.streaming_assistant = None;
+        self.last_usage = None;
+        self.is_streaming = false;
+        self.is_compacting = false;
+        self.supports_compaction = caps.supports_compaction;
+        self.available_commands.clear();
+        self.active_compaction_summaries.clear();
+        self.read_only_session_id = None;
+        self.session_name = None;
+        self.replay_buffer = None;
+        self.latest_cursor_id = None;
+        self.last_assistant_message_id = None;
+        self.user_turns.clear();
+        self.active_prompt_turn_idx = None;
+    }
+
+    fn handle_interaction_response(&mut self, response: InteractionResponse, rpc: &RpcMessenger) {
+        match response {
+            InteractionResponse::Value { id, value } => {
+                let Some(pending) = self.pending_permissions.remove(&id) else {
+                    return;
+                };
+                let outcome = pending
+                    .options
+                    .iter()
+                    .find(|opt| opt.id == value || opt.label == value)
+                    .map(|opt| {
+                        json!({
+                            "outcome": "selected",
+                            "optionId": opt.id,
+                        })
+                    })
+                    .unwrap_or_else(|| json!({ "outcome": "cancelled" }));
+                rpc.send_raw_json(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": pending.rpc_id,
+                        "result": { "outcome": outcome },
+                    }),
+                    Some(&self.events),
+                );
+            }
+            InteractionResponse::Confirm { id, confirmed } => {
+                let Some(pending) = self.pending_permissions.remove(&id) else {
+                    return;
+                };
+                let outcome = if confirmed {
+                    pending
+                        .options
+                        .iter()
+                        .find(|opt| {
+                            matches!(
+                                opt.kind,
+                                PermissionOptionKind::AllowOnce | PermissionOptionKind::AllowAlways
+                            )
+                        })
+                        .or_else(|| pending.options.first())
+                        .map(|opt| {
+                            json!({
+                                "outcome": "selected",
+                                "optionId": opt.id,
+                            })
+                        })
+                        .unwrap_or_else(|| json!({ "outcome": "cancelled" }))
+                } else {
+                    json!({ "outcome": "cancelled" })
+                };
+                rpc.send_raw_json(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": pending.rpc_id,
+                        "result": { "outcome": outcome },
+                    }),
+                    Some(&self.events),
+                );
+            }
+            InteractionResponse::Cancel { id } => {
+                let Some(pending) = self.pending_permissions.remove(&id) else {
+                    return;
+                };
+                rpc.send_raw_json(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": pending.rpc_id,
+                        "result": {
+                            "outcome": { "outcome": "cancelled" },
+                        },
+                    }),
+                    Some(&self.events),
+                );
+            }
+        }
+    }
+
+    fn cancel_all_pending_permissions(&mut self, rpc: &RpcMessenger) {
+        let pending: Vec<PendingPermission> =
+            self.pending_permissions.drain().map(|(_, p)| p).collect();
+        for entry in pending {
+            rpc.send_raw_json(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": entry.rpc_id,
+                    "result": {
+                        "outcome": { "outcome": "cancelled" },
+                    },
+                }),
+                None,
+            );
+        }
+    }
+
+    fn handle_rpc_response(
+        &mut self,
+        kind: PendingRpc,
+        result: Option<&Value>,
+        error: Option<JsonRpcError>,
+        rpc: &mut RpcMessenger,
+        caps: &HostCapabilities,
+    ) {
+        match kind {
+            PendingRpc::Initialize | PendingRpc::CloseSession => {}
             PendingRpc::NewSession => {
                 if let Some(err) = error {
                     let msg = format_session_start_error("session/new", &err);
@@ -1637,7 +2477,7 @@ impl AcpSession {
                 self.latest_cursor_id = None;
                 self.last_assistant_message_id = None;
                 self.active_prompt_turn_idx = None;
-                self.finish_session_start(session_id, result, Vec::new());
+                self.finish_session_start(session_id, result, Vec::new(), rpc, caps);
             }
             PendingRpc::LoadSession {
                 requested_id,
@@ -1656,7 +2496,7 @@ impl AcpSession {
                                 .into(),
                             level: NotifyLevel::Info,
                         });
-                        self.send_new_session();
+                        self.send_new_session(rpc);
                         return;
                     }
                     let msg = format_session_start_error("session/load", &err);
@@ -1665,7 +2505,7 @@ impl AcpSession {
                         self.emit(AgentEvent::SessionOccupied {
                             session_id: requested_id,
                             message: msg,
-                            can_read: self.supports_session_read,
+                            can_read: caps.supports_session_read,
                         });
                         return;
                     }
@@ -1690,7 +2530,7 @@ impl AcpSession {
                     .map(ToOwned::to_owned)
                     .unwrap_or(requested_id);
                 let saved_replay = self.replay_buffer.take();
-                self.reset_conversation_state();
+                self.reset_conversation_state(caps);
                 self.emit(AgentEvent::PlanUpdated(Vec::new()));
                 self.replay_buffer = saved_replay;
                 let (replayed, replay_title, replay_usage, replay_commands) =
@@ -1707,7 +2547,7 @@ impl AcpSession {
                     });
                     self.available_commands = cmds;
                 }
-                self.finish_session_start(session_id.clone(), result, replayed);
+                self.finish_session_start(session_id.clone(), result, replayed, rpc, caps);
                 if !self.available_commands.is_empty() {
                     self.emit(AgentEvent::AvailableCommandsUpdated(
                         self.available_commands.clone(),
@@ -1719,12 +2559,14 @@ impl AcpSession {
                 }
                 if let Some(prev_sid) = previous_session_id
                     && prev_sid != session_id
-                    && self.supports_session_close
+                    && caps.supports_session_close
                 {
-                    self.send_rpc_request(
+                    rpc.send_rpc_request(
+                        None,
                         PendingRpc::CloseSession,
                         "session/close",
                         json!({ "sessionId": prev_sid }),
+                        Some(&self.events),
                     );
                 }
             }
@@ -1732,6 +2574,8 @@ impl AcpSession {
                 session_id,
                 prompt_text,
                 is_compaction,
+                optimistic_user_id,
+                optimistic_turn_entry_id,
             } => {
                 if self.session_id.as_deref() != Some(session_id.as_str()) {
                     return;
@@ -1760,6 +2604,23 @@ impl AcpSession {
                         self.transcript.push(item.clone());
                         self.emit(AgentEvent::MessageEnded { item });
                     } else if !is_compaction {
+                        if let Some(user_id) = optimistic_user_id
+                            && matches!(
+                                self.transcript.last(),
+                                Some(TranscriptItem::User { id, .. }) if id == &user_id
+                            )
+                        {
+                            self.transcript.pop();
+                            self.emit(AgentEvent::TranscriptReplaced(self.transcript.clone()));
+                        }
+                        if let Some(turn_entry_id) = optimistic_turn_entry_id
+                            && self
+                                .user_turns
+                                .last()
+                                .is_some_and(|turn| turn.entry_id == turn_entry_id)
+                        {
+                            self.user_turns.pop();
+                        }
                         self.emit(AgentEvent::PromptRejected {
                             message: prompt_text,
                             error: msg.clone(),
@@ -1780,7 +2641,7 @@ impl AcpSession {
                     self.emit(AgentEvent::AgentSettled { aborted: false });
                     self.emit(AgentEvent::RunStateChanged(AgentRunState::Idle));
                     self.emit(AgentEvent::ForkMessagesUpdated(
-                        self.eligible_fork_messages(),
+                        self.eligible_fork_messages(caps),
                     ));
                     return;
                 }
@@ -1846,7 +2707,7 @@ impl AcpSession {
                 self.emit(AgentEvent::AgentSettled { aborted });
                 self.emit(AgentEvent::RunStateChanged(AgentRunState::Idle));
                 self.emit(AgentEvent::ForkMessagesUpdated(
-                    self.eligible_fork_messages(),
+                    self.eligible_fork_messages(caps),
                 ));
             }
             PendingRpc::SetModel { model_id, provider } => {
@@ -1878,7 +2739,7 @@ impl AcpSession {
                         });
                 }
                 if config_updated {
-                    self.emit_config_updates();
+                    self.emit_config_updates(caps);
                 } else {
                     self.emit(AgentEvent::ModelChanged {
                         model: self.current_model.clone(),
@@ -1901,7 +2762,7 @@ impl AcpSession {
                     self.current_thinking_level = Some(level.clone());
                 }
                 if config_updated {
-                    self.emit_config_updates();
+                    self.emit_config_updates(caps);
                 } else {
                     let final_level = self.current_thinking_level.clone().unwrap_or(level);
                     self.emit(AgentEvent::ThinkingLevelChanged { level: final_level });
@@ -1923,7 +2784,7 @@ impl AcpSession {
                     self.current_mode_id = Some(mode_id);
                 }
                 if config_updated {
-                    self.emit_config_updates();
+                    self.emit_config_updates(caps);
                 }
                 if let Some(current) = &self.current_mode_id {
                     self.emit(AgentEvent::ModeChanged {
@@ -1941,7 +2802,7 @@ impl AcpSession {
                 }
                 if let Some(options) = result.and_then(|r| r.get("configOptions")) {
                     self.apply_config_options(options);
-                    self.emit_config_updates();
+                    self.emit_config_updates(caps);
                 }
             }
             PendingRpc::SetSessionTitle { title } => {
@@ -1993,7 +2854,7 @@ impl AcpSession {
                     session_id: Some(new_sid),
                     session_file: None,
                 });
-                self.emit_config_updates();
+                self.emit_config_updates(caps);
             }
             PendingRpc::ForkViaNew { restored_text } => {
                 if let Some(err) = error {
@@ -2033,7 +2894,7 @@ impl AcpSession {
                     session_id: Some(new_sid),
                     session_file: None,
                 });
-                self.emit_config_updates();
+                self.emit_config_updates(caps);
             }
             PendingRpc::RewindToMessage {
                 turn_idx,
@@ -2056,7 +2917,7 @@ impl AcpSession {
                 self.active_prompt_turn_idx = None;
                 self.emit(AgentEvent::TranscriptReplaced(self.transcript.clone()));
                 self.emit(AgentEvent::ForkMessagesUpdated(
-                    self.eligible_fork_messages(),
+                    self.eligible_fork_messages(caps),
                 ));
                 self.emit(AgentEvent::Forked { restored_text });
             }
@@ -2103,10 +2964,10 @@ impl AcpSession {
                 });
                 self.emit(AgentEvent::TranscriptReplaced(self.transcript.clone()));
                 self.emit(AgentEvent::ForkMessagesUpdated(
-                    self.eligible_fork_messages(),
+                    self.eligible_fork_messages(caps),
                 ));
                 self.emit(AgentEvent::Forked { restored_text });
-                self.emit_config_updates();
+                self.emit_config_updates(caps);
             }
             PendingRpc::ListSessions { append } => {
                 if !append {
@@ -2191,7 +3052,6 @@ impl AcpSession {
                         .map(|e| format_rpc_error("Failed to delete ACP session", e)),
                 });
             }
-            PendingRpc::CloseSession => {}
         }
     }
 
@@ -2200,6 +3060,8 @@ impl AcpSession {
         session_id: String,
         result: &Value,
         replayed_messages: Vec<TranscriptItem>,
+        rpc: &mut RpcMessenger,
+        caps: &HostCapabilities,
     ) {
         self.session_id = Some(session_id);
         self.is_ready = true;
@@ -2237,14 +3099,16 @@ impl AcpSession {
         self.emit(AgentEvent::ConfigOptionsUpdated(
             self.extra_config_options.clone(),
         ));
-        self.emit(AgentEvent::CapabilitiesUpdated(self.current_capabilities()));
+        self.emit(AgentEvent::CapabilitiesUpdated(
+            self.current_capabilities(caps),
+        ));
         self.emit(AgentEvent::ForkMessagesUpdated(
-            self.eligible_fork_messages(),
+            self.eligible_fork_messages(caps),
         ));
 
         if self.pending_list_sessions {
             self.pending_list_sessions = false;
-            self.handle_command(AgentCommand::ListSessions);
+            self.handle_command(AgentCommand::ListSessions, rpc, caps, true);
         }
     }
 
@@ -2263,7 +3127,7 @@ impl AcpSession {
         }
     }
 
-    fn emit_config_updates(&self) {
+    fn emit_config_updates(&self, caps: &HostCapabilities) {
         self.emit(AgentEvent::ModelsUpdated(self.models.clone()));
         self.emit(AgentEvent::ModelChanged {
             model: self.current_model.clone(),
@@ -2286,7 +3150,9 @@ impl AcpSession {
         self.emit(AgentEvent::ConfigOptionsUpdated(
             self.extra_config_options.clone(),
         ));
-        self.emit(AgentEvent::CapabilitiesUpdated(self.current_capabilities()));
+        self.emit(AgentEvent::CapabilitiesUpdated(
+            self.current_capabilities(caps),
+        ));
     }
 
     fn take_replayed_state(
@@ -2316,25 +3182,7 @@ impl AcpSession {
         )
     }
 
-    fn handle_agent_notification(&mut self, method: &str, params: Option<&Value>) {
-        if method != "session/update" {
-            return;
-        }
-        let Some(params) = params else {
-            return;
-        };
-        if let Some(msg_sid) = params.get("sessionId").and_then(Value::as_str) {
-            if let Some(replay) = &self.replay_buffer {
-                if msg_sid != replay.requested_session_id {
-                    return;
-                }
-            } else if let Some(active_sid) = self.session_id.as_deref()
-                && msg_sid != active_sid
-            {
-                return;
-            }
-        }
-
+    fn handle_session_update(&mut self, params: &Value, caps: &HostCapabilities) {
         let update = params.get("update").unwrap_or(params);
         let Some(kind) = update.get("sessionUpdate").and_then(Value::as_str) else {
             return;
@@ -2499,7 +3347,7 @@ impl AcpSession {
             "config_option_update" | "config_options_update" => {
                 if let Some(options) = update.get("configOptions") {
                     self.apply_config_options(options);
-                    self.emit_config_updates();
+                    self.emit_config_updates(caps);
                 }
             }
             "current_mode_update" => {
@@ -2532,10 +3380,14 @@ impl AcpSession {
                 self.emit(AgentEvent::AvailableCommandsUpdated(commands));
                 if has_compact {
                     self.supports_compaction = true;
-                    self.emit(AgentEvent::CapabilitiesUpdated(self.current_capabilities()));
+                    self.emit(AgentEvent::CapabilitiesUpdated(
+                        self.current_capabilities(caps),
+                    ));
                 } else if self.supports_compaction {
                     self.supports_compaction = false;
-                    self.emit(AgentEvent::CapabilitiesUpdated(self.current_capabilities()));
+                    self.emit(AgentEvent::CapabilitiesUpdated(
+                        self.current_capabilities(caps),
+                    ));
                 }
             }
             "compaction_summary_chunk" => {

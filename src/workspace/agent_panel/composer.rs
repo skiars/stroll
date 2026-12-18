@@ -24,7 +24,7 @@ use gpui_kit_assets::IconName;
 use rust_i18n::t;
 
 use crate::{
-    agent::protocol::DeliveryMode,
+    agent::protocol::{AgentRunState, DeliveryMode},
     workspace::{
         Palette, Workspace, action_button, compact_icon_button, hover_info::ArrowHover, icon,
         pane_scrollbar, quiet_button,
@@ -844,6 +844,58 @@ impl Workspace {
         cx.notify();
     }
 
+    pub(super) fn try_dispatch_builtin_slash_command(
+        &mut self,
+        trimmed: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        enum Action {
+            New,
+            Fork,
+            Compact(Option<String>),
+        }
+
+        let action = if trimmed == "/new" {
+            Some(Action::New)
+        } else if matches!(
+            self.agent_panel.run_state,
+            AgentRunState::Closed | AgentRunState::Failed(_)
+        ) {
+            None
+        } else if trimmed == "/fork" && self.agent_panel.capabilities.supports_session_fork {
+            Some(Action::Fork)
+        } else if let Some(rest) = trimmed.strip_prefix("/compact")
+            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+            && self.agent_panel.capabilities.supports_compaction
+        {
+            let instructions = rest.trim();
+            Some(Action::Compact(
+                (!instructions.is_empty()).then(|| instructions.to_owned()),
+            ))
+        } else {
+            None
+        };
+
+        let Some(action) = action else {
+            return false;
+        };
+
+        self.agent_panel.composer_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
+        self.agent_panel.completion = None;
+        match action {
+            Action::New => self.start_new_agent_session(window, cx),
+            Action::Fork => self.fork_current_agent_session(window, cx),
+            Action::Compact(instructions) => {
+                self.compact_agent_context_with_instructions(instructions, window, cx);
+            }
+        }
+        cx.notify();
+        true
+    }
+
     fn composer_handles_escape(&self) -> bool {
         !self.agent_panel.file_picker_open
             && (self.agent_panel.completion.is_some()
@@ -1067,8 +1119,13 @@ impl Workspace {
             .trim()
             .is_empty();
         let is_read_only = self.agent_panel.read_only_session.is_some();
+        let is_session_unavailable = matches!(
+            self.agent_panel.run_state,
+            AgentRunState::Failed(_) | AgentRunState::Closed
+        );
         let can_send = has_prompt_text || !self.agent_panel.attachments.is_empty();
         let can_compact = !is_read_only
+            && !is_session_unavailable
             && !streaming
             && self.agent_panel.capabilities.supports_compaction
             && !self.agent_panel.transcript.is_empty();
@@ -2316,7 +2373,12 @@ impl Workspace {
                                         .xsmall()
                                         .size(px(22.))
                                         .rounded(px(6.))
-                                        .disabled(!can_send || applying_edit || is_read_only)
+                                        .disabled(
+                                            !can_send
+                                                || applying_edit
+                                                || is_read_only
+                                                || is_session_unavailable,
+                                        )
                                         .icon(Icon::new(IconName::Send).size(px(12.)))
                                         .tooltip(t!("agent.send"))
                                         .on_click(cx.listener(|this, _, window, cx| {

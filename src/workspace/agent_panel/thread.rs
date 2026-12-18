@@ -499,10 +499,16 @@ impl Workspace {
                             .label(active_profile.label.clone())
                             .tooltip(t!("agent.profile"))
                             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, cx| {
-                                let probes = workspace
-                                    .read_with(cx, |this, _| this.agent_panel.probes.clone())
+                                let (probes, bg_indicators): (Vec<_>, Vec<_>) = workspace
+                                    .read_with(cx, |this, _| {
+                                        let indicators = profiles
+                                            .iter()
+                                            .map(|p| this.profile_background_indicator(&p.id))
+                                            .collect();
+                                        (this.agent_panel.probes.clone(), indicators)
+                                    })
                                     .unwrap_or_default();
-                                for profile in &profiles {
+                                for (idx, profile) in profiles.iter().enumerate() {
                                     let ws = workspace.clone();
                                     let id = profile.id.clone();
                                     let checked = profile.id == active_profile.id;
@@ -519,19 +525,50 @@ impl Workspace {
                                     } else {
                                         profile.label.clone()
                                     };
-                                    menu = menu.item(
-                                        PopupMenuItem::new(label).checked(checked).on_click(
-                                            move |_, window, cx| {
-                                                _ = ws.update(cx, |this, cx| {
-                                                    this.select_agent_profile(
-                                                        id.clone(),
-                                                        window,
-                                                        cx,
-                                                    );
-                                                });
-                                            },
-                                        ),
-                                    );
+                                    let bg_indicator = bg_indicators.get(idx).copied().flatten();
+                                    let dot_color = bg_indicator.map(|ind| match ind {
+                                        super::BackgroundSessionIndicator::Attention => {
+                                            colors.warning
+                                        }
+                                        super::BackgroundSessionIndicator::Running => colors.accent,
+                                        super::BackgroundSessionIndicator::Unread => {
+                                            colors.accent.opacity(0.85)
+                                        }
+                                        super::BackgroundSessionIndicator::Idle => {
+                                            colors.muted.opacity(0.65)
+                                        }
+                                    });
+                                    let item = if let Some(color) = dot_color {
+                                        let sel_id = profile.id.clone();
+                                        PopupMenuItem::element(move |_, _| {
+                                            let dot_id = sel_id.clone();
+                                            h_flex()
+                                                .w_full()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .child(div().truncate().child(label.clone()))
+                                                .child(
+                                                    div()
+                                                        .debug_selector(move || {
+                                                            format!("agent-profile-bg-dot:{dot_id}")
+                                                        })
+                                                        .flex_shrink_0()
+                                                        .size(px(6.))
+                                                        .rounded_full()
+                                                        .bg(color),
+                                                )
+                                        })
+                                    } else {
+                                        PopupMenuItem::new(label)
+                                    };
+                                    menu = menu.item(item.checked(checked).on_click(
+                                        move |_, window, cx| {
+                                            _ = ws.update(cx, |this, cx| {
+                                                this.select_agent_profile(id.clone(), window, cx);
+                                            });
+                                        },
+                                    ));
                                 }
                                 menu
                             }),
@@ -658,8 +695,25 @@ impl Workspace {
             .into_any_element()
     }
 
+    fn failed_error_detail(&self, err: &str) -> String {
+        if err.trim().is_empty() {
+            self.agent_panel
+                .last_error
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| t!("agent.status_error").into_owned())
+        } else {
+            err.to_owned()
+        }
+    }
+
     fn has_agent_diagnostic(&self) -> bool {
         if self.agent_panel.remote_disconnected || self.agent_panel.remote_unsupported {
+            return true;
+        }
+        if matches!(self.agent_panel.run_state, AgentRunState::Failed(_))
+            && self.agent_panel.transcript.is_empty()
+        {
             return true;
         }
         if self.agent_panel.active_handle.is_some() {
@@ -678,7 +732,9 @@ impl Workspace {
     }
 
     fn render_agent_error_banner(&self, cx: &Context<Self>, colors: Palette) -> Option<AnyElement> {
-        if self.has_agent_diagnostic() {
+        if self.has_agent_diagnostic()
+            || matches!(self.agent_panel.run_state, AgentRunState::Failed(_))
+        {
             return None;
         }
         let error = self.agent_panel.last_error.as_ref()?;
@@ -872,6 +928,15 @@ impl Workspace {
                 false,
                 true,
             )
+        } else if self.agent_panel.transcript.is_empty()
+            && let AgentRunState::Failed(err) = &self.agent_panel.run_state
+        {
+            (
+                t!("agent.unavailable_title").into_owned(),
+                self.failed_error_detail(err),
+                false,
+                true,
+            )
         } else if self.agent_panel.active_handle.is_none()
             && let Some(err) = &self.agent_panel.last_error
         {
@@ -943,26 +1008,21 @@ impl Workspace {
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.agent_panel.probed_project_key = None;
                                     this.set_agent_last_error(None, cx);
-                                    this.ensure_agent_started(window, cx);
+                                    if matches!(
+                                        this.agent_panel.run_state,
+                                        AgentRunState::Failed(_) | AgentRunState::Closed
+                                    ) && this.agent_panel.active_handle.is_some()
+                                    {
+                                        let path = this.session.agent_session_path.clone();
+                                        this.spawn_agent_session(path, window, cx);
+                                    } else {
+                                        this.ensure_agent_started(window, cx);
+                                    }
                                 })),
                         )
                         .when_some(login_cmd, |row, cmd| {
                             row.child(
-                                action_button("agent-diag-copy-login")
-                                    .debug_selector(|| "agent-diag-copy-login".into())
-                                    .secondary()
-                                    .small()
-                                    .label(t!("agent.copy_login_command"))
-                                    .on_click(move |_, window, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            cmd.to_owned(),
-                                        ));
-                                        toast::info(
-                                            window,
-                                            cx,
-                                            t!("agent.copied_login_command", command = cmd),
-                                        );
-                                    }),
+                                copy_login_command_button("agent-diag-copy-login", cmd).small(),
                             )
                         })
                         .when(show_settings, |row| {
@@ -1085,6 +1145,68 @@ impl Workspace {
                     )
                     .into_any_element(),
             ),
+            AgentRunState::Failed(err) if !self.has_agent_diagnostic() => {
+                let active_profile = self.active_agent_profile();
+                let detail = self.failed_error_detail(err);
+                let login_cmd = auth_login_command(&active_profile, &detail);
+                Some(
+                    h_flex()
+                        .id("agent-status-banner")
+                        .debug_selector(|| "agent-status-banner".into())
+                        .mx_2()
+                        .mb_1p5()
+                        .px_2p5()
+                        .py_1p5()
+                        .gap_2()
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_between()
+                        .rounded(px(8.))
+                        .bg(colors.danger.opacity(0.09))
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1p5()
+                                .items_center()
+                                .child(icon(IconName::CircleAlert, colors.danger, 13.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(meta_size)
+                                        .text_color(colors.danger)
+                                        .child(detail),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .gap_1p5()
+                                .items_center()
+                                .when_some(login_cmd, |row, cmd| {
+                                    row.child(
+                                        copy_login_command_button("agent-status-copy-login", cmd)
+                                            .xsmall(),
+                                    )
+                                })
+                                .child(
+                                    action_button("agent-restart-session")
+                                        .debug_selector(|| "agent-restart-session".into())
+                                        .secondary()
+                                        .xsmall()
+                                        .label(t!("agent.restart_session"))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.set_agent_last_error(None, cx);
+                                            let path = this.session.agent_session_path.clone();
+                                            this.spawn_agent_session(path, window, cx);
+                                        })),
+                                ),
+                        )
+                        .into_any_element(),
+                )
+            }
             AgentRunState::Closed if self.agent_panel.active_handle.is_some() => Some(
                 h_flex()
                     .id("agent-status-banner")
@@ -1123,6 +1245,7 @@ impl Workspace {
                             .xsmall()
                             .label(t!("agent.restart_session"))
                             .on_click(cx.listener(|this, _, window, cx| {
+                                this.set_agent_last_error(None, cx);
                                 let path = this.session.agent_session_path.clone();
                                 this.spawn_agent_session(path, window, cx);
                             })),
@@ -1451,13 +1574,7 @@ impl Workspace {
                     total = queue_total
                 ))
         };
-        let cancel_id = match req {
-            InteractionRequest::Select { id, .. }
-            | InteractionRequest::Confirm { id, .. }
-            | InteractionRequest::Input { id, .. }
-            | InteractionRequest::Editor { id, .. }
-            | InteractionRequest::Permission { id, .. } => id.clone(),
-        };
+        let cancel_id = super::interaction_request_id(req).to_owned();
 
         let bar = match req {
             InteractionRequest::Confirm {
@@ -2068,6 +2185,20 @@ impl Workspace {
 
         Some(bar)
     }
+}
+
+fn copy_login_command_button(
+    id: &'static str,
+    cmd: &'static str,
+) -> gpui_component::button::Button {
+    action_button(id)
+        .debug_selector(move || id.into())
+        .secondary()
+        .label(t!("agent.copy_login_command"))
+        .on_click(move |_, window, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(cmd.to_owned()));
+            toast::info(window, cx, t!("agent.copied_login_command", command = cmd));
+        })
 }
 
 fn auth_login_command(profile: &crate::agent::AgentProfile, detail: &str) -> Option<&'static str> {

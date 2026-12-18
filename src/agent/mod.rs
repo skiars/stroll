@@ -299,7 +299,7 @@ impl AgentEndpoint {
 }
 
 #[cfg(feature = "desktop")]
-fn normalize_remote_launch(mut launch: AgentLaunch) -> AgentLaunch {
+pub(super) fn normalize_remote_launch(mut launch: AgentLaunch) -> AgentLaunch {
     if let Ok(Some(target)) = crate::remote::SshTarget::parse(&launch.repository) {
         launch.repository = target.path;
     }
@@ -329,6 +329,7 @@ pub(crate) struct AgentSessionHandle {
 pub(crate) struct ProjectAgentHub {
     inner: Arc<Mutex<BTreeMap<u64, AgentSessionHandle>>>,
     next_id: Arc<AtomicU64>,
+    acp_pool: Arc<acp::AcpProcessPool>,
 }
 
 #[cfg(feature = "desktop")]
@@ -336,6 +337,14 @@ pub(crate) struct ProjectAgentHub {
 impl ProjectAgentHub {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn acp_pool(&self) -> &Arc<acp::AcpProcessPool> {
+        &self.acp_pool
+    }
+
+    pub(crate) fn shutdown_pooled_processes(&self) {
+        self.acp_pool.shutdown_all();
     }
 
     /// Canonical project key (`common_dir`) shared across all worktrees of a repository.
@@ -351,7 +360,10 @@ impl ProjectAgentHub {
     ) -> Result<AgentSessionHandle> {
         let worktree_root = launch.cwd.clone();
         let profile = launch.profile.clone();
-        let driver = endpoint.start_driver(launch)?;
+        let driver: Arc<dyn protocol::AgentDriver> = match profile.protocol {
+            AgentProtocol::PiRpc => endpoint.start_driver(launch)?,
+            AgentProtocol::Acp => Arc::new(self.acp_pool.start_session(endpoint.clone(), launch)?),
+        };
         Ok(self.insert(project_key, worktree_root, profile, endpoint, driver))
     }
 

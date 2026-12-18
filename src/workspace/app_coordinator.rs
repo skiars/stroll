@@ -55,6 +55,7 @@ impl AppCoordinator {
         let config = super::config_watch::ensure_watched(config, cx);
         super::shortcuts::initialize(&config, cx);
         super::clipboard_images::init(cx);
+        super::agent_panel::AgentRuntime::ensure(cx);
         cx.set_global(Self {
             store,
             config,
