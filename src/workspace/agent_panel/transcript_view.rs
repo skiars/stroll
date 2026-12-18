@@ -2693,6 +2693,10 @@ impl CachedRowSnapshot {
             .min_w_0()
             .px_3()
             .when(self.is_first, |row| row.pt_3())
+            .when(
+                !self.is_first && matches!(self.row, TranscriptRow::User { .. }),
+                |row| row.pt(px(8.)),
+            )
             .pb(self.bottom_pad)
             .when(self.dim_for_edit, |row| row.opacity(0.45))
             .child(inner)
@@ -2980,6 +2984,39 @@ impl CachedRowSnapshot {
         let group_id = SharedString::from(format!("agent-user-group:{id}:{item_idx}"));
 
         let has_chips = !chips.is_empty();
+        let is_dark = colors.is_dark();
+        let card_bg = colors.soft;
+        let card_border = if self.is_edit_target {
+            colors.accent.opacity(0.75)
+        } else {
+            colors.border
+        };
+        let card_shadow = if is_dark {
+            vec![BoxShadow {
+                color: hsla(0., 0., 0., 0.22),
+                offset: point(px(0.), px(1.5)),
+                blur_radius: px(5.),
+                spread_radius: px(0.),
+                inset: false,
+            }]
+        } else {
+            vec![
+                BoxShadow {
+                    color: hsla(0., 0., 0., 0.05),
+                    offset: point(px(0.), px(1.5)),
+                    blur_radius: px(5.),
+                    spread_radius: px(0.),
+                    inset: false,
+                },
+                BoxShadow {
+                    color: hsla(0., 0., 0., 0.03),
+                    offset: point(px(0.), px(1.)),
+                    blur_radius: px(2.),
+                    spread_radius: px(0.),
+                    inset: false,
+                },
+            ]
+        };
         let body_view = self
             .user_body_view
             .as_ref()
@@ -2998,10 +3035,10 @@ impl CachedRowSnapshot {
                     .py_2()
                     .gap_1p5()
                     .rounded(px(10.))
-                    .bg(colors.soft)
-                    .when(self.is_edit_target, |card| {
-                        card.border_1().border_color(colors.accent.opacity(0.65))
-                    })
+                    .bg(card_bg)
+                    .border_1()
+                    .border_color(card_border)
+                    .shadow(card_shadow)
                     .when(has_chips, |card| {
                         card.child(h_flex().w_full().flex_wrap().gap_1().children(
                             chips.iter().enumerate().map(|(cidx, chip)| {
@@ -3074,7 +3111,7 @@ impl CachedRowSnapshot {
                         .justify_end()
                         .items_center()
                         .gap(px(2.))
-                        .opacity(0.65)
+                        .opacity(0.45)
                         .group_hover(group_id, |bar| bar.opacity(1.))
                         .when(can_show_fork, |row| {
                             let entry_id_edit = fork_id_owned.clone().unwrap_or_default();
@@ -3360,7 +3397,7 @@ impl CachedRowSnapshot {
                         .w_full()
                         .justify_end()
                         .pt(px(4.))
-                        .opacity(0.65)
+                        .opacity(0.45)
                         .group_hover(group_id, |bar| bar.opacity(1.))
                         .child(
                             compact_icon_button(

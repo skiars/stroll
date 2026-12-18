@@ -106,6 +106,10 @@ impl Palette {
     pub(crate) fn current_bg(self) -> Hsla {
         self.accent.opacity(if self.dark { 0.11 } else { 0.08 })
     }
+
+    pub(crate) fn is_dark(self) -> bool {
+        self.dark
+    }
 }
 
 pub fn apply_theme(mode: ThemeMode, cx: &mut App) {

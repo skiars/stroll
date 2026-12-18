@@ -10436,7 +10436,10 @@ fn agent_panel_cached_movable_scroll_pixels_and_shifted_interactions() -> Result
             (tv, tool_idx, link_idx, viewport)
         })?;
 
-    let scroll_point = viewport_bounds.center();
+    // Keep the wheel pointer inside the transcript viewport's outer horizontal row padding (px_3)
+    // so rows sliding past a stationary pointer do not toggle `group_hover` between cached_movable
+    // pure-scroll replay and the forced full repaint.
+    let scroll_point = point(viewport_bounds.left() + px(4.), viewport_bounds.center().y);
     app.update_window(window, |_, window, cx| {
         window.dispatch_event(
             PlatformInput::MouseMove(MouseMoveEvent {
