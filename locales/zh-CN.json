@@ -180,7 +180,7 @@
   "ai.api_key": "API 密钥",
   "ai.base_url": "服务地址",
   "ai.choose_model": "选择模型",
-  "ai.commit_requires_empty": "清空提交信息后可以生成草稿",
+  "ai.commit_staged_changed": "已填入提交信息，生成期间暂存区有变动",
   "ai.credential_error": "无法访问系统凭证库中的 API 密钥",
   "ai.fetch_models": "获取模型",
   "ai.generate_commit": "生成提交信息",

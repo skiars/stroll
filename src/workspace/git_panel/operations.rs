@@ -248,22 +248,8 @@ impl GitPanel {
     }
 
     fn ai_disabled_reason(&self, cx: &App) -> Option<Cow<'static, str>> {
-        self.commit_unavailable(cx, false).or_else(|| {
-            if !self.backend.supports_ai_context() {
-                Some(t!("ai.upgrade_helper"))
-            } else if !self
-                .commit
-                .message
-                .read(cx)
-                .text()
-                .chars()
-                .all(char::is_whitespace)
-            {
-                Some(t!("ai.commit_requires_empty"))
-            } else {
-                None
-            }
-        })
+        self.commit_unavailable(cx, false)
+            .or_else(|| (!self.backend.supports_ai_context()).then(|| t!("ai.upgrade_helper")))
     }
 
     pub(crate) fn ai_settings_changed(&mut self, cx: &mut Context<Self>) {
@@ -284,42 +270,36 @@ impl GitPanel {
         {
             return;
         }
-        let (Some(Ok(expected)), Some(snapshot)) = (self.commit.state.clone(), self.commit_ai(cx))
-        else {
+        let Some(snapshot) = self.commit_ai(cx) else {
             return;
         };
         let revision = self.commit.message.read(cx).document_revision();
         let backend = self.backend.clone();
         let work = cx.background_spawn({
-            let expected = expected.clone();
             let snapshot = snapshot.clone();
-            async move { snapshot.commit_message(backend, expected).await }
+            async move { snapshot.commit_message(backend).await }
         });
         self.commit.ai_pending = true;
         self.commit.ai_task = cx.spawn_in(window, async move |panel, cx| {
             let result = work.await;
             _ = panel.update_in(cx, |panel, window, cx| {
                 panel.commit.ai_pending = false;
-                if panel.current_worktree()
-                    && snapshot.is_current()
+                if snapshot.is_current()
                     && panel.commit.message.read(cx).document_revision() == revision
                 {
                     match result {
-                        Ok(message)
-                            if panel
-                                .commit
-                                .state
-                                .as_ref()
-                                .and_then(|state| state.as_ref().ok())
-                                == Some(&expected)
-                                && !panel.writes_busy(cx) =>
-                        {
-                            panel
-                                .commit
-                                .message
-                                .update(cx, |input, cx| input.set_value(message, window, cx));
+                        Ok(generated) => {
+                            panel.commit.message.update(cx, |input, cx| {
+                                input.set_value(generated.message, window, cx)
+                            });
+                            if generated.staged_changed {
+                                super::super::toast::info(
+                                    window,
+                                    cx,
+                                    t!("ai.commit_staged_changed").into_owned(),
+                                );
+                            }
                         }
-                        Ok(_) => {}
                         Err(error) => super::super::toast::error(window, cx, error.to_string()),
                     }
                 }

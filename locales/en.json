@@ -180,7 +180,7 @@
   "ai.api_key": "API Key",
   "ai.base_url": "Base URL",
   "ai.choose_model": "Choose a model",
-  "ai.commit_requires_empty": "Clear the commit message to generate a new draft",
+  "ai.commit_staged_changed": "Commit message filled; staged changes updated while generating",
   "ai.credential_error": "Could not access the API key in the system credential store",
   "ai.fetch_models": "Fetch models",
   "ai.generate_commit": "Generate message",

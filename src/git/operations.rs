@@ -111,13 +111,12 @@ pub(crate) struct StagedCommitContext {
 /// Gather bounded, read-only context from a private snapshot of the Git index.
 pub(crate) fn staged_commit_context(
     root: &Path,
-    expected: &CommitState,
+    _expected: &CommitState,
 ) -> Result<Option<StagedCommitContext>> {
     const SUMMARY_LIMIT: usize = 12 * 1024;
     const PATCH_LIMIT: usize = 48 * 1024;
 
     let current = commit_state(root)?;
-    ensure!(current == *expected, t!("git.worktree_changed"));
     ensure!(!current.blocked, t!("git.commit_blocked"));
     ensure!(current.ready, t!("git.nothing_to_commit"));
 
@@ -125,14 +124,10 @@ pub(crate) fn staged_commit_context(
     let mut scratch = tempfile::NamedTempFile::new()?;
     std::io::copy(&mut File::open(index)?, scratch.as_file_mut())?;
     let index = scratch.path();
-    let mut list = command(root, ["ls-files", "--stage", "-z"]);
-    list.env("GIT_INDEX_FILE", index);
-    let observed: [u8; 32] = Sha256::digest(capture_repository(list)?).into();
-    ensure!(observed == expected.staged, t!("git.worktree_changed"));
 
     // The explicit base keeps HEAD changes from affecting either half of the context.
     let empty;
-    let base = if let Some(head) = &expected.checkout.head {
+    let base = if let Some(head) = &current.checkout.head {
         head.as_str()
     } else {
         empty = super::empty_tree(root)?;
@@ -215,7 +210,6 @@ pub(crate) fn staged_commit_context(
                 .map_or(0, |pos| pos + 1),
         );
     }
-    ensure!(commit_state(root)? == *expected, t!("git.worktree_changed"));
     Ok(Some(StagedCommitContext {
         files,
         omitted,
@@ -1598,6 +1592,30 @@ mod tests {
         replay_operation(root, delete.id, false)?;
         assert!(!root.join("removed.txt").exists());
 
+        Ok(())
+    }
+
+    #[test]
+    fn staged_commit_context_reads_current_staged_changes_with_stale_state() -> Result<()> {
+        let repo = fixture()?;
+        let root = repo.path();
+
+        fs::write(root.join("a.txt"), "first\n")?;
+        read(root, ["add", "a.txt"])?;
+        let stale = commit_state(root)?;
+
+        fs::write(root.join("b.txt"), "second\n")?;
+        read(root, ["add", "b.txt"])?;
+
+        let context = staged_commit_context(root, &stale)?.expect("staged context");
+        let paths = context
+            .files
+            .iter()
+            .map(|(_, path, _)| path.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(paths, vec!["a.txt", "b.txt"]);
+        assert!(context.patch.contains("+first"));
+        assert!(context.patch.contains("+second"));
         Ok(())
     }
 }

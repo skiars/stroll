@@ -481,6 +481,7 @@ fn extract_prompt_snippet(content: &Value) -> Option<String> {
 }
 
 /// Safely deletes a persisted Pi `.jsonl` session file inside `pi_sessions_root(env)`.
+#[cfg(feature = "desktop")]
 pub(crate) fn delete_pi_session_file(
     path: &Path,
     env: Option<&HashMap<OsString, OsString>>,

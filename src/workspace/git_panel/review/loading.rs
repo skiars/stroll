@@ -217,9 +217,6 @@ impl GitPanel {
             self.pending_editor_open = None;
         }
         self.pending_review_anchor = None;
-        if self.selection.as_ref() != Some(&selection) {
-            self.cancel_ai_commit();
-        }
         self.selection = Some(selection.clone());
         if !keep {
             self.editor.invalidate();
