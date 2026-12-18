@@ -898,13 +898,20 @@ fn paint_image_preview(
     if hitbox.is_hovered(window)
         && let Some(preview) = view.read(cx).link_preview.as_ref()
         && preview.target.as_ref().is_some_and(|target| {
-            target.owner == owner
+            matches!(target.owner, LinkTooltipOwner::Image(_, _))
                 && target.bounds == hitbox.bounds
                 && target.url == url
                 && target.position == window.mouse_position()
                 && hitbox.bounds.contains(&target.position)
         })
     {
+        if preview
+            .target
+            .as_ref()
+            .is_some_and(|target| target.owner != owner)
+        {
+            preview.rebound_owner.set(Some(owner));
+        }
         preview.confirmed.set(true);
     }
     window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {

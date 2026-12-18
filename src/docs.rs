@@ -445,6 +445,36 @@ pub(crate) fn hover_markdown_extensions(
         .unwrap_or_default()
 }
 
+pub(crate) fn update_panel_text_view(
+    state: &mut TextViewState,
+    source: impl Into<SharedString>,
+    on_graphics_ready: impl Fn(&mut App) + Send + Sync + 'static,
+    on_diagram_preview: Option<Arc<DiagramPreviewFn>>,
+    cx: &mut Context<TextViewState>,
+) -> MarkdownExtensions {
+    let source = source.into();
+    if needs_rich_markdown_extensions(source.as_ref())
+        && let Ok(ast) = parse_markdown(source.as_ref())
+    {
+        let (extensions, graphics) =
+            prepared_markdown_extensions(&ast, source.as_ref(), GraphicDisplayMode::Panel);
+        if let Some(preview) = on_diagram_preview {
+            graphics.set_diagram_preview(preview);
+        }
+        let text = cx.weak_entity();
+        graphics.observe(move |_, cx| {
+            _ = text.update(cx, |text, cx| text.invalidate_inline_layout(cx));
+            on_graphics_ready(cx);
+        });
+        let prepared = PreparedMarkdown::from_mdast(source, ast, extensions.clone());
+        state.set_prepared_markdown(prepared, cx);
+        return extensions;
+    }
+    state.set_markdown_extensions(Arc::default(), cx);
+    state.set_text(source.as_ref(), cx);
+    MarkdownExtensions::default()
+}
+
 pub(crate) fn build_panel_text_view(
     source: impl Into<SharedString>,
     on_graphics_ready: impl Fn(&mut App) + Send + Sync + 'static,

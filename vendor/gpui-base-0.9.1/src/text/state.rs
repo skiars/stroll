@@ -2,9 +2,10 @@ use futures::Stream as _;
 #[cfg(not(target_family = "wasm"))]
 use std::time::Instant;
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     ops::{Range, RangeInclusive},
     pin::Pin,
+    rc::Rc,
     sync::{Arc, Mutex, OnceLock},
     task::Poll,
     time::Duration,
@@ -15,7 +16,7 @@ use web_time::Instant;
 use gpui::{
     App, AppContext as _, Bounds, Context, Entity, EntityId, FocusHandle, IntoElement, KeyBinding,
     ListOffset, ListState, ParentElement as _, Pixels, Point, Render, SharedString, Styled as _,
-    Subscription, Task, Window, prelude::FluentBuilder as _, px,
+    Subscription, Task, WeakEntity, Window, div, prelude::FluentBuilder as _, px,
 };
 
 use crate::{
@@ -89,12 +90,135 @@ pub(super) struct LinkPreview {
     pub overlay: Entity<TooltipOverlay>,
     pub target: Option<LinkTooltipTarget>,
     pub confirmed: Cell<bool>,
+    pub rebound_owner: Cell<Option<LinkTooltipOwner>>,
+    pub lifetime: Rc<RefCell<std::rc::Weak<()>>>,
+    pub host: Option<Entity<LinkPreviewHost>>,
     pub _escape: Subscription,
 }
 
 impl LinkPreview {
     pub(super) fn is_interactive(&self, url: &SharedString) -> bool {
         self.interactive.as_ref().is_some_and(|test| test(url))
+    }
+}
+
+struct ActiveHostedLinkPreview {
+    owner: WeakEntity<TextViewState>,
+    owner_id: EntityId,
+    overlay: Entity<TooltipOverlay>,
+    lifetime: std::rc::Weak<()>,
+    tracking_lifetime: bool,
+}
+
+/// Hosts the active [`TooltipOverlay`] for virtualized [`super::TextView`] lists
+/// so interactive link/image previews outlive row translation or off-screen culling.
+pub struct LinkPreviewHost {
+    active: Option<ActiveHostedLinkPreview>,
+}
+
+impl LinkPreviewHost {
+    pub fn new() -> Self {
+        Self { active: None }
+    }
+
+    pub fn active_owner_id(&self, cx: &App) -> Option<EntityId> {
+        let active = self.active.as_ref()?;
+        active
+            .overlay
+            .read(cx)
+            .is_active()
+            .then_some(active.owner_id)
+    }
+
+    pub fn clear(&mut self, cx: &mut Context<Self>) {
+        if let Some(active) = self.active.take() {
+            active.overlay.update(cx, |overlay, cx| overlay.clear(cx));
+            if let Some(owner) = active.owner.upgrade() {
+                owner.update(cx, |state, cx| {
+                    if let Some(preview) = &mut state.link_preview {
+                        preview.target = None;
+                    }
+                    cx.notify();
+                });
+            }
+            cx.notify();
+        }
+    }
+
+    pub(super) fn activate(
+        &mut self,
+        owner: WeakEntity<TextViewState>,
+        overlay: Entity<TooltipOverlay>,
+        lifetime: std::rc::Weak<()>,
+        cx: &mut Context<Self>,
+    ) {
+        let owner_id = owner.entity_id();
+        let same_overlay = self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.overlay.entity_id() == overlay.entity_id());
+        let prev = self.active.take();
+        self.active = Some(ActiveHostedLinkPreview {
+            owner,
+            owner_id,
+            overlay,
+            lifetime,
+            tracking_lifetime: true,
+        });
+        if let Some(prev) = prev
+            && prev.owner_id != owner_id
+            && let Some(prev_owner) = prev.owner.upgrade()
+        {
+            prev_owner.update(cx, |state, cx| state.clear_link_tooltip(cx));
+        }
+        if !same_overlay {
+            cx.notify();
+        }
+    }
+}
+
+impl Default for LinkPreviewHost {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Render for LinkPreviewHost {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(active) = self.active.as_ref() else {
+            return div().into_any_element();
+        };
+        if !active.overlay.read(cx).is_active() {
+            self.active = None;
+            return div().into_any_element();
+        }
+        if active.tracking_lifetime {
+            let owner_id = active.owner_id;
+            let host = cx.weak_entity();
+            window.defer(cx, move |window, cx| {
+                _ = host.update(cx, |host, cx| {
+                    let Some(active) = host.active.as_mut() else {
+                        return;
+                    };
+                    if active.owner_id != owner_id || !active.tracking_lifetime {
+                        return;
+                    }
+                    if active.lifetime.upgrade().is_none() {
+                        active.tracking_lifetime = false;
+                        if active.overlay.read(cx).is_interactive_popup_hovered(window) {
+                            active
+                                .overlay
+                                .update(cx, |overlay, _| overlay.detach_trigger());
+                        } else if let Some(owner) = active.owner.upgrade() {
+                            owner.update(cx, |state, cx| state.clear_link_tooltip(cx));
+                        } else {
+                            active.overlay.update(cx, |overlay, cx| overlay.hide(cx));
+                        }
+                    }
+                });
+            });
+        }
+        active.overlay.clone().into_any_element()
     }
 }
 
@@ -257,6 +381,50 @@ impl TextViewState {
             Some(content),
             cx,
         )
+    }
+
+    /// Replace the document in place from prepared Markdown content, preserving
+    /// view identity, callbacks, and any active link preview state.
+    #[doc(hidden)]
+    pub fn set_prepared_markdown(&mut self, markdown: PreparedMarkdown, cx: &mut Context<Self>) {
+        self.format = TextViewFormat::Markdown;
+        self.revision += 1;
+        self.full_update_revision = self.revision;
+        self.selection_revision = self.selection_revision.wrapping_add(1);
+        self.selection_adapter.clear_copy_projections(cx);
+        self.parsed_content.document.clear_selection();
+
+        self.stream_fade.note_replace();
+        let source = markdown.document.source.clone();
+        self.text.clear();
+        self.text.push_str(source.as_ref());
+        self.element_text = None;
+        self.markdown_extensions = markdown.extensions.clone();
+        self.parsed_error = None;
+        self.reconcile_range_highlights(&markdown.document, self.revision, false);
+        self.stream_fade.record(
+            &self.parsed_content.document,
+            &markdown.document,
+            Instant::now(),
+        );
+        self.parsed_content = ParsedContent {
+            document: markdown.document,
+            ..Default::default()
+        };
+        self.invalidate_measured_heights();
+        if !self.is_selecting {
+            self.reset_selection_and_adapter(cx);
+        }
+        if let Some(pipeline) = &self.parse_pipeline {
+            _ = pipeline.tx.try_send(UpdateOptions {
+                revision: self.revision,
+                append: false,
+                mode: ParseMode::BaselineAck,
+                pending_text: self.text.clone(),
+                markdown_extensions: self.markdown_extensions.clone(),
+            });
+        }
+        cx.notify();
     }
 
     /// Create a HTML TextViewState.
@@ -481,7 +649,8 @@ impl TextViewState {
         self.stream_fade.set_motion(motion);
     }
 
-    pub(crate) fn set_markdown_extensions(
+    #[doc(hidden)]
+    pub fn set_markdown_extensions(
         &mut self,
         markdown_extensions: Arc<MarkdownExtensions>,
         cx: &mut Context<Self>,
@@ -1463,11 +1632,10 @@ impl TextViewState {
         }
         let interactive = preview.is_interactive(&target.url);
         if interactive
-            && preview.target.as_ref().is_some_and(|current| {
-                current.owner == target.owner
-                    && current.bounds == target.bounds
-                    && current.url == target.url
-            })
+            && preview
+                .target
+                .as_ref()
+                .is_some_and(|current| current.bounds == target.bounds && current.url == target.url)
             && preview
                 .overlay
                 .update(cx, |overlay, _| overlay.resume_interactive())
@@ -1511,6 +1679,12 @@ impl TextViewState {
         preview
             .overlay
             .update(cx, |overlay, cx| overlay.request_show(request, window, cx));
+        if let Some(host) = preview.host.clone() {
+            let owner = cx.weak_entity();
+            let overlay = preview.overlay.clone();
+            let lifetime = preview.lifetime.borrow().clone();
+            host.update(cx, |host, cx| host.activate(owner, overlay, lifetime, cx));
+        }
     }
 
     pub(super) fn leave_link_tooltip(&mut self, window: &mut Window, cx: &mut Context<Self>) {

@@ -432,6 +432,7 @@ pub trait ManagedTooltipExt: StatefulInteractiveElement + crate::ElementExt + Si
                     overlay.update(cx, |overlay: &mut BaseTooltipOverlay, cx| {
                         if let Some(request) = request {
                             overlay.request_show(request, window, cx);
+                            overlay.set_trigger_lifetime(Some(trigger.lifetime.clone()));
                         } else {
                             overlay.request_hide(window, cx);
                         }

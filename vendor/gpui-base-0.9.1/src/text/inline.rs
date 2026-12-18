@@ -1447,7 +1447,7 @@ impl Element for Inline {
                 .as_ref()
                 .and_then(|view| view.read(cx).link_preview.as_ref())
                 && let Some(target) = &preview.target
-                && target.owner == owner
+                && matches!(target.owner, LinkTooltipOwner::Text(_))
                 && target.position == window.mouse_position()
                 && target.url == link.url
                 && window.content_mask().bounds.contains(&target.position)
@@ -1459,6 +1459,9 @@ impl Element for Inline {
                         target.position,
                     )
             {
+                if target.owner != owner {
+                    preview.rebound_owner.set(Some(owner));
+                }
                 preview.confirmed.set(true);
             }
         }

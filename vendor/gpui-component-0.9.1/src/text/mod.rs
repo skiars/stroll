@@ -10,11 +10,11 @@ pub use compat::{
 };
 pub use frontmatter::FrontmatterPlugin;
 pub use gpui_base::text::{
-    CODE_BLOCK_HOVER_GROUP, InlineElement, InlineRenderContext, MarkdownBlockParserFn,
-    MarkdownBlockRenderFn, MarkdownExtensions, MarkdownNode, MarkdownParseContext, MarkdownPlugin,
-    RangeHighlight, RangeHighlightError, RenderedText, SelectionFormat, TableData, TaskToggleEvent,
-    TextViewMotion, TextViewState, TextViewStyle as BaseTextViewStyle, data_url_image,
-    markdown_ast,
+    CODE_BLOCK_HOVER_GROUP, InlineElement, InlineRenderContext, LinkPreviewHost,
+    MarkdownBlockParserFn, MarkdownBlockRenderFn, MarkdownExtensions, MarkdownNode,
+    MarkdownParseContext, MarkdownPlugin, RangeHighlight, RangeHighlightError, RenderedText,
+    SelectionFormat, TableData, TaskToggleEvent, TextViewMotion, TextViewState,
+    TextViewStyle as BaseTextViewStyle, data_url_image, markdown_ast,
 };
 pub use style::TextViewStyle;
 

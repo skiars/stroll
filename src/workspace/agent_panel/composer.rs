@@ -2538,7 +2538,7 @@ fn render_context_usage_ring(info: ContextUsageInfo, colors: Palette) -> AnyElem
             )
             .size(px(16.)),
         )
-        .managed_tooltip_request(false, move |bounds, window, _| {
+        .managed_interactive_tooltip(move |bounds, window, _| {
             if hover_info.usage_popover_open {
                 return None;
             }
@@ -2556,8 +2556,7 @@ fn render_context_usage_ring(info: ContextUsageInfo, colors: Palette) -> AnyElem
                     .clone()
                     .into()
                 })
-                .with_positioner(move || arrow.positioner())
-                .interactive(),
+                .with_positioner(move || arrow.positioner()),
             )
         });
 

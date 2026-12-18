@@ -14,9 +14,9 @@ use crate::text::TextViewFormat;
 use crate::text::markdown_ext::{MarkdownExtensions, MarkdownNode, MarkdownPlugin};
 use crate::text::node::{CodeBlock, TableData};
 use crate::text::range_highlight::{PendingReveal, RevealProgress};
-use crate::text::state::{LineSpan, LinkPreview, SelectionFormat, TextViewState};
+use crate::text::state::{LineSpan, LinkPreview, LinkPreviewHost, SelectionFormat, TextViewState};
 use crate::text::stream_fade::TextViewMotion;
-use crate::{GlobalState, TextSelection, TooltipOverlay, text::TextViewStyle};
+use crate::{ElementExt as _, GlobalState, TextSelection, TooltipOverlay, text::TextViewStyle};
 
 /// Type for code block actions generator function.
 pub(crate) type CodeBlockActionsFn =
@@ -248,6 +248,7 @@ pub struct TextView {
     image_context_menu_handler: Option<Arc<ImageContextMenuHandlerFn>>,
     link_tooltip: Option<LinkTooltipBuilder>,
     interactive_link: Option<Arc<InteractiveLinkFn>>,
+    link_preview_host: Option<Entity<LinkPreviewHost>>,
     task_toggle_handler: Option<Arc<TaskToggleHandlerFn>>,
     image_source: Option<Arc<ImageSourceFn>>,
     reveal_handler: Option<Rc<RevealHandlerFn>>,
@@ -304,6 +305,7 @@ impl TextView {
             image_context_menu_handler: None,
             link_tooltip: None,
             interactive_link: None,
+            link_preview_host: None,
             task_toggle_handler: None,
             image_source: None,
             reveal_handler: None,
@@ -337,6 +339,7 @@ impl TextView {
             image_context_menu_handler: None,
             link_tooltip: None,
             interactive_link: None,
+            link_preview_host: None,
             task_toggle_handler: None,
             image_source: None,
             reveal_handler: None,
@@ -370,6 +373,7 @@ impl TextView {
             image_context_menu_handler: None,
             link_tooltip: None,
             interactive_link: None,
+            link_preview_host: None,
             task_toggle_handler: None,
             image_source: None,
             reveal_handler: None,
@@ -687,6 +691,14 @@ impl TextView {
     ) -> Self {
         self.link_tooltip = Some(LinkTooltipBuilder::Deferred(builder));
         self.interactive_link = Some(interactive);
+        self
+    }
+
+    /// Routes link and image preview overlays to an ancestor [`LinkPreviewHost`]
+    /// so interactive previews can survive virtualized row culling.
+    #[doc(hidden)]
+    pub fn shared_link_preview_host(mut self, host: Entity<LinkPreviewHost>) -> Self {
+        self.link_preview_host = Some(host);
         self
     }
 
@@ -1014,6 +1026,8 @@ impl Element for TextView {
                     (Some(builder), Some(preview)) => {
                         !builder.ptr_eq(&preview.builder)
                             || !opt_arc_ptr_eq(&self.interactive_link, &preview.interactive)
+                            || self.link_preview_host.as_ref().map(Entity::entity_id)
+                                != preview.host.as_ref().map(Entity::entity_id)
                     }
                     (None, None) => false,
                     _ => true,
@@ -1050,6 +1064,7 @@ impl Element for TextView {
                     (Some(builder), Some(preview)) => {
                         preview.builder = builder.clone();
                         preview.interactive = self.interactive_link.clone();
+                        preview.host = self.link_preview_host.clone();
                     }
                     (Some(builder), slot @ None) => {
                         let text = cx.weak_entity();
@@ -1085,6 +1100,9 @@ impl Element for TextView {
                             overlay: cx.new(|_| TooltipOverlay::new()),
                             target: None,
                             confirmed: Default::default(),
+                            rebound_owner: Default::default(),
+                            lifetime: Default::default(),
+                            host: self.link_preview_host.clone(),
                             _escape: escape,
                         });
                     }
@@ -1175,11 +1193,34 @@ impl Element for TextView {
                     ),
                 )
             })
+            .when(self.link_preview_host.is_some(), |this| {
+                let state = state.clone();
+                this.on_prepaint(move |_, window, cx| {
+                    let Some(lifetime_slot) = state
+                        .read(cx)
+                        .link_preview
+                        .as_ref()
+                        .map(|preview| preview.lifetime.clone())
+                    else {
+                        return;
+                    };
+                    let id = window
+                        .with_global_id("text-view-link-preview-lifetime".into(), |id, _| {
+                            id.clone()
+                        });
+                    let weak = window.with_element_state(&id, |state: Option<Rc<()>>, _| {
+                        let rc = state.unwrap_or_else(|| Rc::new(()));
+                        (Rc::downgrade(&rc), rc)
+                    });
+                    *lifetime_slot.borrow_mut() = weak;
+                })
+            })
             .children(
                 state
                     .read(cx)
                     .link_preview
                     .as_ref()
+                    .filter(|preview| preview.host.is_none())
                     .map(|preview| preview.overlay.clone()),
             )
             .refine_style(&self.style)
@@ -1272,6 +1313,7 @@ impl Element for TextView {
         let state = &request_layout.state;
         if let Some(preview) = &state.read(cx).link_preview {
             preview.confirmed.set(false);
+            preview.rebound_owner.set(None);
             clear_link_tooltip_on::<MouseDownEvent>(state, window);
             clear_link_tooltip_on::<MouseExitEvent>(state, window);
             clear_link_tooltip_on::<ScrollEvent>(state, window);
@@ -1301,6 +1343,21 @@ impl Element for TextView {
         }
         GlobalState::global(cx).pop_text_view_state();
 
+        if let Some(new_owner) = state
+            .read(cx)
+            .link_preview
+            .as_ref()
+            .and_then(|preview| preview.rebound_owner.take())
+        {
+            state.update(cx, |state, _| {
+                if let Some(preview) = &mut state.link_preview
+                    && let Some(target) = &mut preview.target
+                {
+                    target.owner = new_owner;
+                }
+            });
+        }
+
         // A new frame may move, clip, cover, or omit the trigger without a mouse event.
         if state.read(cx).link_preview.as_ref().is_some_and(|preview| {
             preview.target.as_ref().is_some_and(|target| {
@@ -1310,7 +1367,7 @@ impl Element for TextView {
                     && !preview
                         .overlay
                         .read(cx)
-                        .contains_interactive_popup(window.mouse_position())
+                        .is_interactive_popup_hovered(window)
             })
         }) {
             state.update(cx, |state, cx| state.clear_link_tooltip(cx));
@@ -1402,7 +1459,7 @@ fn clear_link_tooltip_on<E: MouseEvent>(state: &Entity<TextViewState>, window: &
                     preview
                         .overlay
                         .read(cx)
-                        .contains_interactive_popup(window.mouse_position())
+                        .is_interactive_popup_hovered(window)
                 }) {
                     state.clear_link_tooltip(cx);
                 }
@@ -5591,6 +5648,78 @@ mod tests {
         assert!(
             (max - min) < 2.0,
             "list content total jittered while scrolling: min={min} max={max} totals={totals:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn streaming_set_text_keeps_active_link_tooltip_alive(cx: &mut TestAppContext) {
+        struct Preview;
+        impl Render for Preview {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .debug_selector(|| "streaming-link-preview".into())
+                    .w(px(180.))
+                    .h(px(28.))
+                    .child("src/lib.rs")
+            }
+        }
+        struct Root {
+            view: Entity<TextViewState>,
+        }
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().w(px(360.)).h(px(200.)).child(
+                    TextView::new(&self.view)
+                        .w_full()
+                        .link_tooltip(|_, _, cx| cx.new(|_| Preview).into()),
+                )
+            }
+        }
+
+        cx.update(|cx| {
+            crate::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let (root, cx) = cx.add_window_view(|_, cx| Root {
+            view: cx.new(|cx| TextViewState::markdown("Check [lib](src/lib.rs)", cx)),
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let link_center = cx.update(|window, _| {
+            let scale = window.scale_factor();
+            window
+                .painted_underlines()
+                .into_iter()
+                .next()
+                .expect("link underline painted")
+                .bounds
+                .map(|v| px(v.0 / scale))
+                .center()
+        });
+
+        cx.update(|window, cx| window.simulate_mouse_move(link_center, cx));
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(320));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            cx.debug_bounds("streaming-link-preview").is_some(),
+            "link preview should appear after hover delay"
+        );
+
+        // Appending text to the same paragraph re-parses the block and allocates a new InlineState.
+        // The active preview must remain visible under the stationary pointer.
+        root.update(cx, |root, cx| {
+            root.view.update(cx, |state, cx| {
+                state.set_text("Check [lib](src/lib.rs) and more streamed words", cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            cx.debug_bounds("streaming-link-preview").is_some(),
+            "streaming re-parse must not dismiss active link preview"
         );
     }
 }

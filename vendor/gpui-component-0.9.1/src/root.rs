@@ -623,7 +623,7 @@ impl WindowState {
     }
 
     /// Get the tooltip overlay entity for this window.
-    fn clear_tooltip(&mut self, cx: &mut App) {
+    pub(crate) fn clear_tooltip(&mut self, cx: &mut App) {
         self.tooltip_hovered_trigger = None;
         self.tooltip_trigger_lifetime = std::rc::Weak::new();
         self.tooltip_overlay
@@ -678,7 +678,7 @@ impl WindowState {
         let state = cx.weak_entity();
         // Defer until GPUI has retained this frame's element states and dropped
         // absent ones. A reused cached subtree keeps its trigger alive.
-        window.defer(cx, move |_, cx| {
+        window.defer(cx, move |window, cx| {
             _ = state.update(cx, |state, cx| {
                 if state.tooltip_hovered_trigger.as_ref() != Some(&trigger)
                     || state.tooltip_trigger_lifetime.upgrade().is_some()
@@ -687,9 +687,13 @@ impl WindowState {
                 }
                 state.tooltip_hovered_trigger = None;
                 state.tooltip_trigger_lifetime = std::rc::Weak::new();
-                state
-                    .tooltip_overlay
-                    .update(cx, |overlay, cx| overlay.hide(cx));
+                state.tooltip_overlay.update(cx, |overlay, cx| {
+                    if overlay.is_interactive_popup_hovered(window) {
+                        overlay.detach_trigger();
+                    } else {
+                        overlay.hide(cx);
+                    }
+                });
             });
         });
     }

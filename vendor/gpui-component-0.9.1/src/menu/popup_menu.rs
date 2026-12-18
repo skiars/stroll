@@ -396,6 +396,7 @@ impl PopupMenu {
         window: &mut Window,
         cx: &mut App,
     ) {
+        crate::root::WindowState::try_update(window, cx, |state, _, cx| state.clear_tooltip(cx));
         let Some(overlay) = crate::root::WindowState::native_menu_overlay(window, cx) else {
             return;
         };

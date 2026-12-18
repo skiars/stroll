@@ -3979,7 +3979,9 @@ impl Workspace {
         let timeout_ms = interaction_request_timeout_ms(&req).filter(|ms| *ms > 0);
         let handle_id = self.agent_panel.active_handle.as_ref().map(|h| h.id);
 
-        let should_focus = self.agent_panel_focused(window, cx);
+        let should_focus = self.agent_panel_focused(window, cx)
+            && !self.agent_panel_has_modal_overlay(cx)
+            && !gpui_base::GlobalState::is_in_deferred_context(cx);
         let needs_input = matches!(
             req,
             InteractionRequest::Input { .. } | InteractionRequest::Editor { .. }
@@ -5883,7 +5885,11 @@ impl Workspace {
                 self.agent_panel.composer_input.update(cx, |state, cx| {
                     state.set_value(text, window, cx);
                 });
-                self.focus_agent_composer(window, cx);
+                if !self.agent_panel_has_modal_overlay(cx)
+                    && !gpui_base::GlobalState::is_in_deferred_context(cx)
+                {
+                    self.focus_agent_composer(window, cx);
+                }
             }
             AgentEvent::SessionsListed {
                 sessions,
@@ -7068,6 +7074,92 @@ impl Workspace {
                         .unwrap_or(RightInspectorTab::Agent);
                     let running = self.agent_panel.any_session_running();
                     let attention = self.agent_panel.any_session_needs_attention();
+                    let activate_tab =
+                        |this: &mut Workspace,
+                         target: RightInspectorTab,
+                         window: &mut Window,
+                         cx: &mut Context<Workspace>| {
+                            this.session.agent_lean_active_tab = Some(target);
+                            this.window_session.session_revision += 1;
+                            if target == RightInspectorTab::Agent {
+                                this.focus_agent_composer(window, cx);
+                            }
+                            cx.notify();
+                        };
+                    let tab_button =
+                        |id: &'static str,
+                         selector: &'static str,
+                         tab: RightInspectorTab,
+                         label: SharedString,
+                         status_color: Option<Hsla>,
+                         cx: &Context<Workspace>| {
+                            let selected = active_tab == tab;
+                            div()
+                                .id(id)
+                                .debug_selector(move || selector.into())
+                                .role(Role::Tab)
+                                .aria_label(label.clone())
+                                .aria_selected(selected)
+                                .tab_index(0)
+                                .tab_stop(selected)
+                                .h_full()
+                                .px_2p5()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .cursor_pointer()
+                                .border_b(px(2.))
+                                .border_color(if selected {
+                                    colors.accent
+                                } else {
+                                    transparent_black()
+                                })
+                                .text_xs()
+                                .font_medium()
+                                .text_color(if selected {
+                                    colors.accent
+                                } else {
+                                    colors.muted
+                                })
+                                .hover(move |style| {
+                                    if selected {
+                                        style.bg(colors.hover.opacity(0.6))
+                                    } else {
+                                        style.bg(colors.hover).text_color(colors.ink)
+                                    }
+                                })
+                                .when_some(status_color, |row, color| {
+                                    row.child(div().size(px(6.)).rounded_full().bg(color))
+                                })
+                                .child(label)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    activate_tab(this, tab, window, cx);
+                                }))
+                                .on_key_down(cx.listener(
+                                    move |this, event: &KeyDownEvent, window, cx| {
+                                        let target = match event.keystroke.key.as_str() {
+                                            "left" | "right" => match tab {
+                                                RightInspectorTab::LeanInfoView => {
+                                                    RightInspectorTab::Agent
+                                                }
+                                                RightInspectorTab::Agent => {
+                                                    RightInspectorTab::LeanInfoView
+                                                }
+                                            },
+                                            "enter" | "space" => tab,
+                                            _ => return,
+                                        };
+                                        window.prevent_default();
+                                        cx.stop_propagation();
+                                        activate_tab(this, target, window, cx);
+                                    },
+                                ))
+                        };
+                    let agent_status_color = (running || attention).then_some(if attention {
+                        colors.warning
+                    } else {
+                        colors.accent
+                    });
                     let tab_header = h_flex()
                         .id("right-inspector-tabs")
                         .debug_selector(|| "right-inspector-tabs".into())
@@ -7082,56 +7174,27 @@ impl Workspace {
                         .bg(colors.bg)
                         .child(
                             h_flex()
+                                .id("right-inspector-tab-list")
+                                .role(Role::TabList)
+                                .h_full()
                                 .gap_1()
-                                .items_center()
-                                .child(
-                                    super::quiet_button("right-inspector-tab-infoview")
-                                        .debug_selector(|| "right-inspector-tab-infoview".into())
-                                        .h(px(22.))
-                                        .px_2()
-                                        .toggled(active_tab == RightInspectorTab::LeanInfoView)
-                                        .label(t!("agent.tab_infoview"))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.session.agent_lean_active_tab =
-                                                Some(RightInspectorTab::LeanInfoView);
-                                            this.window_session.session_revision += 1;
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    super::quiet_button("right-inspector-tab-agent")
-                                        .debug_selector(|| "right-inspector-tab-agent".into())
-                                        .h(px(22.))
-                                        .px_2()
-                                        .toggled(active_tab == RightInspectorTab::Agent)
-                                        .child(
-                                            h_flex()
-                                                .gap_1p5()
-                                                .items_center()
-                                                .when(running || attention, |row| {
-                                                    row.child(div().size(px(6.)).rounded_full().bg(
-                                                        if attention {
-                                                            colors.warning
-                                                        } else {
-                                                            colors.accent
-                                                        },
-                                                    ))
-                                                })
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .font_medium()
-                                                        .child(t!("agent.tab_agent")),
-                                                ),
-                                        )
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.session.agent_lean_active_tab =
-                                                Some(RightInspectorTab::Agent);
-                                            this.window_session.session_revision += 1;
-                                            this.focus_agent_composer(window, cx);
-                                            cx.notify();
-                                        })),
-                                ),
+                                .items_stretch()
+                                .child(tab_button(
+                                    "right-inspector-tab-infoview",
+                                    "right-inspector-tab-infoview",
+                                    RightInspectorTab::LeanInfoView,
+                                    t!("agent.tab_infoview").into(),
+                                    None,
+                                    cx,
+                                ))
+                                .child(tab_button(
+                                    "right-inspector-tab-agent",
+                                    "right-inspector-tab-agent",
+                                    RightInspectorTab::Agent,
+                                    t!("agent.tab_agent").into(),
+                                    agent_status_color,
+                                    cx,
+                                )),
                         )
                         .child(
                             super::compact_icon_button(

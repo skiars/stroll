@@ -344,6 +344,15 @@ impl TextView {
         self
     }
 
+    #[doc(hidden)]
+    pub fn shared_link_preview_host(
+        mut self,
+        host: Entity<gpui_base::text::LinkPreviewHost>,
+    ) -> Self {
+        self.inner = self.inner.shared_link_preview_host(host);
+        self
+    }
+
     /// Makes Markdown task list checkboxes clickable, reporting the clicked
     /// item's new checked state and where it and its marker are in the source.
     pub fn on_task_toggle<F>(mut self, f: F) -> Self

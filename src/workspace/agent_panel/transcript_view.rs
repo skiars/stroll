@@ -12,7 +12,7 @@ use gpui_component::{
     ActiveTheme as _, Disableable as _, Placement, Sizable as _, Size, StyledExt, Theme, ThemeMode,
     h_flex,
     spinner::Spinner,
-    text::{CodeLanguages, MarkdownExtensions, TextView, TextViewState},
+    text::{CodeLanguages, LinkPreviewHost, MarkdownExtensions, TextView, TextViewState},
     v_flex,
 };
 use gpui_kit_assets::IconName;
@@ -347,6 +347,7 @@ struct CachedRowSnapshot {
     repository: Option<Arc<Repository>>,
     workspace: WeakEntity<Workspace>,
     transcript: WeakEntity<AgentTranscriptView>,
+    link_preview_host: Entity<LinkPreviewHost>,
     expanded_thinking: bool,
     expanded_tool: bool,
     expanded_tool_content: Option<ToolExpandedContent>,
@@ -492,6 +493,7 @@ pub(in crate::workspace) struct AgentTranscriptView {
     repository: Option<Arc<Repository>>,
     displayed_images: Entity<DisplayedImages>,
     image_thumbnails: Entity<ImageThumbnails>,
+    link_preview_host: Entity<LinkPreviewHost>,
     cached_md_style: Option<(StyleCacheKey, DocumentMarkdownStyle)>,
     cached_handlers: Option<CachedTextViewHandlers>,
     last_viewport_width: Rc<Cell<Option<Pixels>>>,
@@ -555,6 +557,7 @@ impl AgentTranscriptView {
             repository: None,
             displayed_images,
             image_thumbnails,
+            link_preview_host: cx.new(|_| LinkPreviewHost::new()),
             cached_md_style: None,
             cached_handlers: None,
             last_viewport_width: Rc::new(Cell::new(None)),
@@ -737,6 +740,7 @@ impl AgentTranscriptView {
         self.running_activity_timer = Task::ready(());
         self.text_view_cache.clear();
         self.row_pool.clear();
+        self.link_preview_host.update(cx, |host, cx| host.clear(cx));
         self.has_waiting_indicator = false;
         self.editing_from_item = None;
         self.tail_has_visible_assistant = last_item_has_visible_assistant(items);
@@ -1550,6 +1554,37 @@ impl AgentTranscriptView {
         build_panel_text_view(text, on_graphics_ready, Some(on_diagram_preview), cx)
     }
 
+    fn update_panel_state(
+        state: &Entity<TextViewState>,
+        text: SharedString,
+        transcript: WeakEntity<Self>,
+        workspace: WeakEntity<Workspace>,
+        cx: &mut App,
+    ) -> MarkdownExtensions {
+        state.update(cx, |state, cx| {
+            let on_graphics_ready = move |cx: &mut App| {
+                _ = transcript.update(cx, |this, cx| {
+                    this.invalidate_all_pooled_rows(cx);
+                    this.list_state.remeasure();
+                    cx.notify();
+                });
+            };
+            let on_diagram_preview: Arc<DiagramPreviewFn> =
+                Arc::new(move |source, title, window, cx| {
+                    _ = workspace.update(cx, |this, cx| {
+                        this.open_image_preview(source, title, window, cx);
+                    });
+                });
+            crate::docs::update_panel_text_view(
+                state,
+                text,
+                on_graphics_ready,
+                Some(on_diagram_preview),
+                cx,
+            )
+        })
+    }
+
     fn get_or_create_text_view(
         &mut self,
         cache_key: &SharedString,
@@ -1566,19 +1601,13 @@ impl AgentTranscriptView {
             entry.last_used = clock;
             if !streaming && !entry.has_rich_extensions {
                 if needs_rich_markdown_extensions(text.as_ref()) {
-                    let mut next_extensions = MarkdownExtensions::default();
-                    let next_state = cx.new(|cx| {
-                        let (state, extensions) = Self::build_panel_state(
-                            text.clone(),
-                            transcript.clone(),
-                            workspace.clone(),
-                            cx,
-                        );
-                        next_extensions = extensions;
-                        state
-                    });
-                    entry.state = next_state;
-                    entry.extensions = next_extensions;
+                    entry.extensions = Self::update_panel_state(
+                        &entry.state,
+                        text.clone(),
+                        transcript.clone(),
+                        workspace.clone(),
+                        cx,
+                    );
                 } else if entry.text.as_ref() != text.as_ref() {
                     let next_text = text.clone();
                     entry.state.update(cx, |state, cx| {
@@ -1593,19 +1622,13 @@ impl AgentTranscriptView {
                     && entry.has_rich_extensions
                     && needs_rich_markdown_extensions(text.as_ref())
                 {
-                    let mut next_extensions = MarkdownExtensions::default();
-                    let next_state = cx.new(|cx| {
-                        let (state, extensions) = Self::build_panel_state(
-                            text.clone(),
-                            transcript.clone(),
-                            workspace.clone(),
-                            cx,
-                        );
-                        next_extensions = extensions;
-                        state
-                    });
-                    entry.state = next_state;
-                    entry.extensions = next_extensions;
+                    entry.extensions = Self::update_panel_state(
+                        &entry.state,
+                        text.clone(),
+                        transcript.clone(),
+                        workspace.clone(),
+                        cx,
+                    );
                 } else {
                     let next_text = text.clone();
                     entry.state.update(cx, |state, cx| {
@@ -1639,7 +1662,7 @@ impl AgentTranscriptView {
                 last_used: clock,
             },
         );
-        self.evict_lru_text_view(cache_key);
+        self.evict_lru_text_view(cache_key, cx);
         (state, extensions)
     }
 
@@ -1679,16 +1702,17 @@ impl AgentTranscriptView {
                 last_used: clock,
             },
         );
-        self.evict_lru_text_view(cache_key);
+        self.evict_lru_text_view(cache_key, cx);
         state
     }
 
-    fn evict_lru_text_view(&mut self, keep: &SharedString) {
+    fn evict_lru_text_view(&mut self, keep: &SharedString, cx: &App) {
+        let protected_owner = self.link_preview_host.read(cx).active_owner_id(cx);
         if self.text_view_cache.len() > MAX_TEXT_VIEW_CACHE
             && let Some(evict_key) = self
                 .text_view_cache
                 .iter()
-                .filter(|(k, _)| *k != keep)
+                .filter(|(k, v)| *k != keep && Some(v.state.entity_id()) != protected_owner)
                 .min_by_key(|(_, v)| v.last_used)
                 .map(|(k, _)| k.clone())
         {
@@ -2296,6 +2320,7 @@ impl AgentTranscriptView {
             repository: self.repository.clone(),
             workspace: self.workspace.clone(),
             transcript: cx.weak_entity(),
+            link_preview_host: self.link_preview_host.clone(),
             expanded_thinking,
             expanded_tool,
             expanded_tool_content,
@@ -2977,6 +3002,7 @@ impl CachedRowSnapshot {
                 self.handlers.link_tooltip.clone(),
                 self.handlers.interactive_link.clone(),
             )
+            .shared_link_preview_host(self.link_preview_host.clone())
             .shared_link_click_handler(self.handlers.link_click.clone());
 
         if let (Some(image_source), Some(image_click)) = (
@@ -3704,6 +3730,7 @@ impl Render for AgentTranscriptView {
             .child(scroll_viewport)
             .child(width_observer)
             .child(pane_scrollbar(&self.list_state))
+            .child(self.link_preview_host.clone())
             .when(show_scroll_to_bottom, |container| {
                 container.child(
                     div().absolute().right(px(14.)).bottom(px(12.)).child(

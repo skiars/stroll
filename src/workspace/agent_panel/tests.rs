@@ -1296,6 +1296,24 @@ fn agent_panel_lean_infoview_coexistence_stacked_tabbed_and_send_goal() -> Resul
             })
     })?;
 
+    // Switch back to Agent tab and verify Agent takes full right rail and composer regains focus
+    let agent_tab = visual.debug_bounds("right-inspector-tab-agent").unwrap();
+    visual.simulate_click(agent_tab.center(), Modifiers::none());
+    wait(visual, "agent tab selected", |visual| {
+        visual.debug_bounds("agent-panel").is_some()
+            && visual.debug_bounds("lean-infoview-panel").is_none()
+            && visual.update(|window, cx| {
+                let ws = workspace.read(cx);
+                ws.session.agent_lean_active_tab == Some(RightInspectorTab::Agent)
+                    && ws
+                        .agent_panel
+                        .composer_input
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window)
+            })
+    })?;
+
     Ok(())
 }
 
@@ -14305,6 +14323,631 @@ fn agent_panel_link_context_menu_opens_docs_workspace_and_copies_paths() -> Resu
             .as_deref()
             == Some("src/lib.rs:2")
     })?;
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_streaming_link_preview_survives_updates_and_rich_settling() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(root.join("src"))?;
+    init_git_repo(&root)?;
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub fn one() {}\npub fn two() {}\n",
+    )?;
+    fs::write(root.join("src/alpha.rs"), "pub fn alpha() {}\n")?;
+
+    let log_path = fixture.path().join("mock_pi_log.jsonl");
+    let mock_pi = write_mock_pi_script(fixture.path(), &log_path, &root)?;
+    let config_toml = format!(
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"pi\"\n[agent.profiles.pi]\nprotocol = \"pi_rpc\"\ncommand = {:?}\nargs = [\"--mode\", \"rpc\"]\n",
+        mock_pi.to_string_lossy()
+    );
+
+    let (app, workspace, handle) = setup_workspace(&root, &config_toml, Some("src/lib.rs"))?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    visual.update(|window, cx| window.dispatch_action(Box::new(ToggleAgentPanel), cx));
+    wait(visual, "agent panel idle", |visual| {
+        visual.update(|_, cx| {
+            workspace.read(cx).agent_panel.active_handle.is_some()
+                && matches!(
+                    workspace.read(cx).agent_panel.run_state,
+                    AgentRunState::Idle
+                )
+        })
+    })?;
+
+    let initial_text = "Check [lib](src/lib.rs#L1)".to_owned();
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.apply_agent_event(
+                AgentEvent::RunStateChanged(AgentRunState::Streaming),
+                window,
+                cx,
+            );
+            this.apply_agent_event(
+                AgentEvent::MessageStarted {
+                    item: TranscriptItem::Assistant {
+                        id: "stream-link-msg".into(),
+                        blocks: vec![AssistantBlock::Text {
+                            text: initial_text.clone(),
+                        }],
+                        model: None,
+                        provider: None,
+                        usage: None,
+                        stop_reason: None,
+                        error_message: None,
+                        streaming: true,
+                        timestamp_ms: None,
+                    },
+                },
+                window,
+                cx,
+            );
+        });
+    });
+
+    let find_first_link = |visual: &mut VisualTestContext| -> Option<gpui::Bounds<Pixels>> {
+        let transcript = visual.debug_bounds("agent-transcript")?;
+        visual.update(|window, _| {
+            let mut links: Vec<_> = window
+                .painted_underlines()
+                .into_iter()
+                .map(|line| line.bounds.map(|value| px(value.0 / window.scale_factor())))
+                .filter(|bounds| transcript.contains(&bounds.center()))
+                .collect();
+            links.sort_by(|a, b| a.left().as_f32().total_cmp(&b.left().as_f32()));
+            links.into_iter().next()
+        })
+    };
+
+    wait(visual, "streaming link painted", |visual| {
+        find_first_link(visual).is_some()
+    })?;
+    let link_center = find_first_link(visual).unwrap().center();
+    visual.simulate_mouse_move(link_center, None, Modifiers::default());
+    visual.executor().advance_clock(Duration::from_millis(350));
+    wait(visual, "streaming link preview visible", |visual| {
+        visual.debug_bounds("document-link-hover-path").is_some()
+    })?;
+
+    // Stream another chunk into the same paragraph (re-parses last block).
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.apply_agent_event(
+                AgentEvent::MessageUpdated {
+                    id: "stream-link-msg".into(),
+                    blocks: vec![AssistantBlock::Text {
+                        text: format!("{initial_text} and [alpha](src/alpha.rs#L1)"),
+                    }],
+                    usage: None,
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    for _ in 0..3 {
+        frame(visual);
+    }
+    assert!(
+        visual.debug_bounds("document-link-hover-path").is_some(),
+        "link hover preview must survive streaming MessageUpdated re-parse"
+    );
+
+    // Settle the message with a Mermaid block so get_or_create_text_view upgrades to rich
+    // extensions in place without dropping the active link preview.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            let settled_text = format!(
+                "{initial_text} and [alpha](src/alpha.rs#L1)\n\n```mermaid\ngraph TD;\nA-->B;\n```"
+            );
+            this.apply_agent_event(
+                AgentEvent::MessageEnded {
+                    item: TranscriptItem::Assistant {
+                        id: "stream-link-msg".into(),
+                        blocks: vec![AssistantBlock::Text { text: settled_text }],
+                        model: None,
+                        provider: None,
+                        usage: None,
+                        stop_reason: None,
+                        error_message: None,
+                        streaming: false,
+                        timestamp_ms: None,
+                    },
+                },
+                window,
+                cx,
+            );
+            this.apply_agent_event(AgentEvent::AgentSettled { aborted: false }, window, cx);
+        });
+    });
+    for _ in 0..3 {
+        frame(visual);
+    }
+    assert!(
+        visual.debug_bounds("document-link-hover-path").is_some(),
+        "link hover preview must survive in-place upgrade to rich extensions on settle"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_path_chip_interactive_preview_survives_collapse_and_shift() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(root.join("src"))?;
+    init_git_repo(&root)?;
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub fn one() {}\npub fn two() {}\n",
+    )?;
+
+    let log_path = fixture.path().join("mock_pi_log.jsonl");
+    let mock_pi = write_mock_pi_script(fixture.path(), &log_path, &root)?;
+    let config_toml = format!(
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"pi\"\n[agent.profiles.pi]\nprotocol = \"pi_rpc\"\ncommand = {:?}\nargs = [\"--mode\", \"rpc\"]\n",
+        mock_pi.to_string_lossy()
+    );
+
+    let (app, workspace, handle) = setup_workspace(&root, &config_toml, Some("src/lib.rs"))?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    visual.update(|window, cx| window.dispatch_action(Box::new(ToggleAgentPanel), cx));
+    wait(visual, "agent panel idle", |visual| {
+        visual.update(|_, cx| {
+            workspace.read(cx).agent_panel.active_handle.is_some()
+                && matches!(
+                    workspace.read(cx).agent_panel.run_state,
+                    AgentRunState::Idle
+                )
+        })
+    })?;
+
+    let thinking_block = AssistantBlock::Thinking {
+        thinking: "Checking lib.rs".into(),
+        redacted: false,
+    };
+    let tool_block = AssistantBlock::ToolCall {
+        id: "call-read-1".into(),
+        name: "read".into(),
+        arguments: serde_json::json!({ "path": "src/lib.rs" }),
+        arguments_raw: String::new(),
+        partial_output: None,
+        output: Some("1: pub fn one() {}".into()),
+        is_error: false,
+        status: ToolCallStatus::Completed,
+        repo_paths: vec!["src/lib.rs".into()],
+        duration_ms: Some(12),
+    };
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.apply_agent_event(
+                AgentEvent::RunStateChanged(AgentRunState::Streaming),
+                window,
+                cx,
+            );
+            this.apply_agent_event(
+                AgentEvent::MessageStarted {
+                    item: TranscriptItem::Assistant {
+                        id: "tool-collapse-msg".into(),
+                        blocks: vec![thinking_block.clone(), tool_block.clone()],
+                        model: None,
+                        provider: None,
+                        usage: None,
+                        stop_reason: None,
+                        error_message: None,
+                        streaming: true,
+                        timestamp_ms: None,
+                    },
+                },
+                window,
+                cx,
+            );
+        });
+    });
+
+    // Expand the turn steps group so auto_collapse_expanded_details collapses and unmounts the chip on text start.
+    wait(visual, "turn steps summary rendered", |visual| {
+        visual
+            .debug_bounds("agent-turn-steps:tool-collapse-msg")
+            .is_some()
+    })?;
+    let summary_hdr = visual
+        .debug_bounds("agent-turn-steps:tool-collapse-msg")
+        .unwrap();
+    visual.simulate_click(summary_hdr.center(), Modifiers::none());
+    wait(
+        visual,
+        "tool path chip visible after expanding group",
+        |visual| visual.debug_bounds("agent-tool-path:src/lib.rs").is_some(),
+    )?;
+
+    let chip = visual
+        .debug_bounds("agent-tool-path:src/lib.rs")
+        .expect("tool path chip visible");
+    let hover_delay =
+        visual.update(|_, cx| gpui_component::tooltip::TooltipDefaults::global(cx).show_delay());
+    visual.simulate_mouse_move(chip.center(), None, Modifiers::default());
+    visual
+        .executor()
+        .advance_clock(hover_delay + Duration::from_millis(80));
+    wait(visual, "path chip interactive preview visible", |visual| {
+        visual.debug_bounds("document-link-hover-path").is_some()
+    })?;
+
+    // Move pointer into the interactive popup card before the trigger is collapsed/unmounted.
+    let preview_bounds = visual.debug_bounds("document-link-hover-path").unwrap();
+    visual.simulate_mouse_move(preview_bounds.center(), None, Modifiers::default());
+    frame(visual);
+    assert!(visual.debug_bounds("document-link-hover-path").is_some());
+
+    // Stream assistant text -> auto_collapse_expanded_details collapses the steps group & unmounts tool card chip.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.apply_agent_event(
+                AgentEvent::MessageUpdated {
+                    id: "tool-collapse-msg".into(),
+                    blocks: vec![
+                        thinking_block,
+                        tool_block.clone(),
+                        AssistantBlock::Text {
+                            text: "Done reading the file.".into(),
+                        },
+                    ],
+                    usage: None,
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    wait(visual, "tool path chip unmounted on collapse", |visual| {
+        visual.debug_bounds("agent-tool-path:src/lib.rs").is_none()
+    })?;
+    for _ in 0..3 {
+        frame(visual);
+    }
+    assert!(
+        visual.debug_bounds("document-link-hover-path").is_some(),
+        "hovered interactive path preview must remain open after trigger collapses/unmounts"
+    );
+
+    // Moving the pointer out of the popup closes it cleanly (even over the old anchor position).
+    visual.simulate_mouse_move(chip.center(), None, Modifiers::default());
+    visual.executor().advance_clock(Duration::from_secs(1));
+    wait(
+        visual,
+        "detached interactive preview closes on leave",
+        |visual| visual.debug_bounds("document-link-hover-path").is_none(),
+    )?;
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_usage_ring_hover_card_survives_streaming_shift() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(root.join("src"))?;
+    init_git_repo(&root)?;
+    fs::write(root.join("src/lib.rs"), "pub fn one() {}\n")?;
+
+    let log_path = fixture.path().join("mock_pi_log.jsonl");
+    let mock_pi = write_mock_pi_script(fixture.path(), &log_path, &root)?;
+    let config_toml = format!(
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"pi\"\n[agent.profiles.pi]\nprotocol = \"pi_rpc\"\ncommand = {:?}\nargs = [\"--mode\", \"rpc\"]\n",
+        mock_pi.to_string_lossy()
+    );
+
+    let (app, workspace, handle) = setup_workspace(&root, &config_toml, Some("src/lib.rs"))?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    visual.update(|window, cx| window.dispatch_action(Box::new(ToggleAgentPanel), cx));
+    wait(visual, "agent panel idle", |visual| {
+        visual.update(|_, cx| {
+            workspace.read(cx).agent_panel.active_handle.is_some()
+                && matches!(
+                    workspace.read(cx).agent_panel.run_state,
+                    AgentRunState::Idle
+                )
+        })
+    })?;
+
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.apply_agent_event(
+                AgentEvent::UsageUpdated(crate::agent::protocol::AgentUsage {
+                    input: 1200,
+                    output: 300,
+                    cache_read: 0,
+                    cache_write: 0,
+                    total_tokens: 1500,
+                    cost_total: 0.01,
+                    context_tokens: Some(45_000),
+                    context_window: Some(200_000),
+                    context_percent: Some(22.5),
+                }),
+                window,
+                cx,
+            );
+        });
+    });
+    frame(visual);
+
+    let ring = visual
+        .debug_bounds("agent-usage-pill")
+        .expect("usage ring rendered");
+    let hover_delay =
+        visual.update(|_, cx| gpui_component::tooltip::TooltipDefaults::global(cx).show_delay());
+    visual.simulate_mouse_move(ring.center(), None, Modifiers::default());
+    visual
+        .executor()
+        .advance_clock(hover_delay + Duration::from_millis(80));
+    wait(visual, "usage hover card visible", |visual| {
+        visual.debug_bounds("agent-usage-popover").is_some()
+    })?;
+
+    // Move pointer into the hover card, then trigger streaming (which shifts the ring trigger via new buttons)
+    // and update usage stats. The interactive card must stay open without flashing shut.
+    let card = visual.debug_bounds("agent-usage-popover").unwrap();
+    visual.simulate_mouse_move(card.center(), None, Modifiers::default());
+    frame(visual);
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.apply_agent_event(
+                AgentEvent::RunStateChanged(AgentRunState::Streaming),
+                window,
+                cx,
+            );
+            this.apply_agent_event(
+                AgentEvent::UsageUpdated(crate::agent::protocol::AgentUsage {
+                    input: 2400,
+                    output: 600,
+                    cache_read: 0,
+                    cache_write: 0,
+                    total_tokens: 3000,
+                    cost_total: 0.02,
+                    context_tokens: Some(60_000),
+                    context_window: Some(200_000),
+                    context_percent: Some(30.0),
+                }),
+                window,
+                cx,
+            );
+        });
+    });
+    for _ in 0..3 {
+        frame(visual);
+    }
+    assert!(
+        visual.debug_bounds("agent-usage-popover").is_some(),
+        "interactive usage hover card must survive streaming trigger shift"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_right_click_path_chip_dismisses_hover_preview() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(root.join("src"))?;
+    init_git_repo(&root)?;
+    fs::write(root.join("src/lib.rs"), "pub fn one() {}\n")?;
+
+    let log_path = fixture.path().join("mock_pi_log.jsonl");
+    let mock_pi = write_mock_pi_script(fixture.path(), &log_path, &root)?;
+    let config_toml = format!(
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"pi\"\n[agent.profiles.pi]\nprotocol = \"pi_rpc\"\ncommand = {:?}\nargs = [\"--mode\", \"rpc\"]\n",
+        mock_pi.to_string_lossy()
+    );
+
+    let (app, workspace, handle) = setup_workspace(&root, &config_toml, Some("src/lib.rs"))?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    visual.update(|window, cx| window.dispatch_action(Box::new(ToggleAgentPanel), cx));
+    wait(visual, "agent panel idle", |visual| {
+        visual.update(|_, cx| {
+            workspace.read(cx).agent_panel.active_handle.is_some()
+                && matches!(
+                    workspace.read(cx).agent_panel.run_state,
+                    AgentRunState::Idle
+                )
+        })
+    })?;
+
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.apply_agent_event(
+                AgentEvent::Ready {
+                    state: crate::agent::protocol::AgentSessionSnapshot::default(),
+                    models: Vec::new(),
+                    thinking_levels: Vec::new(),
+                    messages: vec![TranscriptItem::User {
+                        id: "u-chip-1".into(),
+                        text: "@src/lib.rs check this".into(),
+                        timestamp_ms: None,
+                    }],
+                },
+                window,
+                cx,
+            );
+        });
+    });
+
+    wait(visual, "user chip rendered", |visual| {
+        visual.debug_bounds("agent-user-chip:0:0").is_some()
+    })?;
+    let chip = visual.debug_bounds("agent-user-chip:0:0").unwrap();
+    let hover_delay =
+        visual.update(|_, cx| gpui_component::tooltip::TooltipDefaults::global(cx).show_delay());
+    visual.simulate_mouse_move(chip.center(), None, Modifiers::default());
+    visual
+        .executor()
+        .advance_clock(hover_delay + Duration::from_millis(80));
+    wait(visual, "user chip hover preview visible", |visual| {
+        visual.debug_bounds("document-link-hover-path").is_some()
+    })?;
+
+    visual.simulate_mouse_down(chip.center(), MouseButton::Right, Modifiers::none());
+    visual.simulate_mouse_up(chip.center(), MouseButton::Right, Modifiers::none());
+    wait(visual, "context menu opens and clears tooltip", |visual| {
+        visual.debug_bounds("popup-menu-surface").is_some()
+            && visual.debug_bounds("document-link-hover-path").is_none()
+    })?;
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_interaction_requested_does_not_steal_focus_from_completion_or_menu() -> Result<()> {
+    use crate::agent::protocol::{InteractionRequest, PermissionOption, PermissionOptionKind};
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(root.join("src"))?;
+    init_git_repo(&root)?;
+    fs::write(root.join("src/lib.rs"), "pub fn one() {}\n")?;
+    fs::write(root.join("src/alpha.rs"), "pub fn alpha() {}\n")?;
+
+    let log_path = fixture.path().join("mock_pi_log.jsonl");
+    let mock_pi = write_mock_pi_script(fixture.path(), &log_path, &root)?;
+    let config_toml = format!(
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"pi\"\n[agent.profiles.pi]\nprotocol = \"pi_rpc\"\ncommand = {:?}\nargs = [\"--mode\", \"rpc\"]\n",
+        mock_pi.to_string_lossy()
+    );
+
+    let (app, workspace, handle) = setup_workspace(&root, &config_toml, Some("src/lib.rs"))?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    visual.update(|window, cx| window.dispatch_action(Box::new(ToggleAgentPanel), cx));
+    wait(visual, "agent panel idle and repo indexed", |visual| {
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            ws.agent_panel.active_handle.is_some()
+                && matches!(ws.agent_panel.run_state, AgentRunState::Idle)
+                && ws
+                    .agent_panel
+                    .repo_files_cache
+                    .iter()
+                    .any(|p| p == "src/lib.rs")
+        })
+    })?;
+
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.focus_agent_composer(window, cx);
+        });
+    });
+    frame(visual);
+    visual.simulate_input("@lib");
+    wait(visual, "@ completion popup open", |visual| {
+        visual.debug_bounds("agent-at-completion-popup").is_some()
+    })?;
+
+    // InteractionRequested arriving while completion is open must render the bar
+    // WITHOUT stealing focus or dismissing the completion popup.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.apply_agent_event(
+                AgentEvent::InteractionRequested(InteractionRequest::Permission {
+                    id: "perm-comp".into(),
+                    title: "Allow tool?".into(),
+                    detail: None,
+                    locations: Vec::new(),
+                    options: vec![PermissionOption {
+                        id: "allow".into(),
+                        label: "Allow".into(),
+                        kind: PermissionOptionKind::AllowOnce,
+                    }],
+                }),
+                window,
+                cx,
+            );
+        });
+    });
+    wait(visual, "interaction bar rendered", |visual| {
+        visual.debug_bounds("agent-interaction-bar").is_some()
+    })?;
+    visual.update(|window, cx| {
+        let ws = workspace.read(cx);
+        assert!(
+            ws.agent_panel
+                .composer_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window),
+            "composer must retain focus while @ completion popup is open"
+        );
+    });
+    assert!(
+        visual.debug_bounds("agent-at-completion-popup").is_some(),
+        "@ completion popup must stay visible when InteractionRequested arrives"
+    );
+
+    // Clear completion, cancel first interaction, open session picker, and verify session filter
+    // likewise keeps focus when another InteractionRequested arrives.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.completion = None;
+            this.respond_agent_interaction(
+                crate::agent::protocol::InteractionResponse::Cancel {
+                    id: "perm-comp".into(),
+                },
+                window,
+                cx,
+            );
+            this.set_agent_session_picker_open(true, window, cx);
+        });
+    });
+    wait(visual, "session picker open", |visual| {
+        visual.debug_bounds("agent-session-picker").is_some()
+    })?;
+
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.apply_agent_event(
+                AgentEvent::InteractionRequested(InteractionRequest::Permission {
+                    id: "perm-picker".into(),
+                    title: "Allow second tool?".into(),
+                    detail: None,
+                    locations: Vec::new(),
+                    options: vec![PermissionOption {
+                        id: "allow".into(),
+                        label: "Allow".into(),
+                        kind: PermissionOptionKind::AllowOnce,
+                    }],
+                }),
+                window,
+                cx,
+            );
+        });
+    });
+    wait(visual, "second interaction bar rendered", |visual| {
+        visual.debug_bounds("agent-interaction-bar").is_some()
+    })?;
+    visual.update(|window, cx| {
+        let ws = workspace.read(cx);
+        assert!(ws.agent_panel.session_picker_open);
+        assert!(
+            ws.agent_panel
+                .session_filter
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window),
+            "session picker filter must retain focus when InteractionRequested arrives"
+        );
+    });
 
     Ok(())
 }

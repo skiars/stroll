@@ -208,6 +208,15 @@ impl TooltipRequest {
         self
     }
 
+    fn update_presentation(&mut self, next: Self) {
+        self.trigger_bounds = next.trigger_bounds;
+        self.preferred_placement = next.preferred_placement;
+        self.priority = next.priority;
+        self.positioner = next.positioner;
+        self.paint_only = next.paint_only;
+        self.interactive = next.interactive;
+    }
+
     /// Waits out a full show delay on every trigger entry.
     ///
     /// By default a tooltip switches immediately when another trigger is
@@ -258,6 +267,8 @@ pub struct TooltipOverlay {
     pending: Option<PendingTooltip>,
     hide_task: Option<Task<()>>,
     popup_hovered: bool,
+    trigger_detached: bool,
+    trigger_lifetime: Option<std::rc::Weak<()>>,
     popup_hitbox: Rc<RefCell<Option<Hitbox>>>,
     renderer: TooltipRenderer,
 }
@@ -279,6 +290,8 @@ impl TooltipOverlay {
             pending: None,
             hide_task: None,
             popup_hovered: false,
+            trigger_detached: false,
+            trigger_lifetime: None,
             popup_hitbox: Rc::default(),
             renderer: Rc::new(|view, _, _, _| div().child(view).into_any_element()),
         }
@@ -310,6 +323,8 @@ impl TooltipOverlay {
         }
         self.hide_task = None;
         self.popup_hovered = false;
+        self.trigger_detached = false;
+        self.trigger_lifetime = None;
         self.popup_hitbox.borrow_mut().take();
         let restart_delay = content.restart_delay;
         let show_delay = content
@@ -387,13 +402,39 @@ impl TooltipOverlay {
     /// Updates the current trigger's anchor and layer without restarting its delay or motion.
     pub fn refresh_trigger(&mut self, request: TooltipRequest, cx: &mut Context<Self>) {
         if let Some(pending) = self.pending.as_mut() {
-            pending.request = request;
+            pending.request.update_presentation(request);
         } else if !self.leaving
+            && !self.popup_hovered
             && let Some(content) = self.content.as_mut()
         {
-            *content = request;
+            content.update_presentation(request);
             cx.notify();
         }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.content.is_some() || self.pending.is_some()
+    }
+
+    pub fn is_interactive_popup_hovered(&self, window: &Window) -> bool {
+        self.has_interactive_content()
+            && (self.popup_hovered || self.contains_interactive_popup(window.mouse_position()))
+    }
+
+    pub fn detach_trigger(&mut self) {
+        self.trigger_detached = true;
+    }
+
+    pub fn set_trigger_lifetime(&mut self, lifetime: Option<std::rc::Weak<()>>) {
+        self.trigger_lifetime = lifetime;
+    }
+
+    fn is_trigger_detached(&self) -> bool {
+        self.trigger_detached
+            || self
+                .trigger_lifetime
+                .as_ref()
+                .is_some_and(|lifetime| lifetime.upgrade().is_none())
     }
 
     /// Restart the delay only while the pointer is waiting to open this tooltip.
@@ -482,6 +523,8 @@ impl TooltipOverlay {
     /// Dismiss tips immediately when their containing surface changes.
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.hide(cx);
+        self.trigger_detached = false;
+        self.trigger_lifetime = None;
         if self.content.take().is_some() {
             self.motion = None;
             self.previous_bounds = None;
@@ -493,6 +536,8 @@ impl TooltipOverlay {
     pub fn hide(&mut self, cx: &mut Context<Self>) {
         self.had_recent_tooltip = false;
         self.popup_hovered = false;
+        self.trigger_detached = false;
+        self.trigger_lifetime = None;
         self.show_task = None;
         self.pending = None;
         self.hide_task = None;
@@ -575,30 +620,39 @@ impl Render for TooltipOverlay {
         };
         let anchor = content.trigger_bounds;
         let interactive = content.interactive && !self.leaving;
-        let popup = div().opacity(opacity).child(rendered);
+        let popup = div().relative().opacity(opacity).child(rendered);
         let popup = if interactive {
             let overlay = cx.weak_entity();
             let epoch = self.animation_epoch;
             let popup_hitbox = self.popup_hitbox.clone();
             popup
-                .id(("interactive-tooltip", epoch))
                 .on_prepaint(move |bounds, window, _| {
                     *popup_hitbox.borrow_mut() =
                         Some(window.insert_hitbox(bounds, HitboxBehavior::Normal));
                 })
-                .on_hover(move |hovered, window, cx| {
-                    _ = overlay.update(cx, |overlay, cx| {
-                        if overlay.animation_epoch != epoch || overlay.leaving {
-                            return;
-                        }
-                        overlay.popup_hovered = *hovered;
-                        if *hovered {
-                            overlay.hide_task = None;
-                        } else if !anchor.contains(&window.mouse_position()) {
-                            overlay.request_hide(window, cx);
-                        }
-                    });
-                })
+                .child(
+                    div()
+                        .id(("interactive-tooltip", epoch))
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .on_hover(move |hovered, window, cx| {
+                            _ = overlay.update(cx, |overlay, cx| {
+                                if overlay.animation_epoch != epoch || overlay.leaving {
+                                    return;
+                                }
+                                overlay.popup_hovered = *hovered;
+                                if *hovered {
+                                    overlay.hide_task = None;
+                                } else if overlay.is_trigger_detached()
+                                    || !anchor.contains(&window.mouse_position())
+                                {
+                                    overlay.request_hide(window, cx);
+                                }
+                            });
+                        }),
+                )
                 .into_any_element()
         } else {
             popup.into_any_element()
@@ -821,5 +875,151 @@ mod tests {
                 });
             });
         }
+    }
+
+    #[gpui::test]
+    fn refresh_trigger_preserves_loaded_view_and_locks_while_popup_hovered(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        cx.update(|cx| {
+            TooltipDefaults::new()
+                .with_show_delay(Duration::ZERO)
+                .install(cx)
+        });
+        let (state, cx) = cx.add_window_view(|_, _| TooltipOverlay::new());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let loads = Arc::new(AtomicUsize::new(0));
+        let loads_cb = loads.clone();
+        cx.update(|window, cx| {
+            state.update(cx, |tooltip, cx| {
+                tooltip.request_show(
+                    TooltipRequest::deferred(bounds(0., 0., 20., 20.), move |_, cx| {
+                        loads_cb.fetch_add(1, Ordering::SeqCst);
+                        gpui::Task::ready(Some(cx.new(|_| gpui::Empty).into()))
+                    })
+                    .interactive(),
+                    window,
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+        cx.update(|_, cx| assert!(state.read(cx).is_active()));
+
+        // Refreshing with a fresh deferred request must only update geometry, never
+        // overwrite the already-loaded `TooltipContent::Loaded` view with `Load`.
+        cx.update(|_, cx| {
+            state.update(cx, |tooltip, cx| {
+                tooltip.refresh_trigger(
+                    TooltipRequest::deferred(bounds(50., 0., 20., 20.), |_, _| {
+                        panic!("refresh_trigger must not reload a loaded view")
+                    })
+                    .interactive(),
+                    cx,
+                );
+            });
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+        cx.update(|_, cx| {
+            assert_eq!(
+                state.read(cx).content.as_ref().unwrap().trigger_bounds,
+                bounds(50., 0., 20., 20.)
+            );
+        });
+
+        // While the pointer is inside the interactive popup, trigger shifts lock geometry.
+        cx.update(|_, cx| {
+            state.update(cx, |tooltip, cx| {
+                tooltip.popup_hovered = true;
+                tooltip.refresh_trigger(
+                    TooltipRequest::deferred(bounds(120., 0., 20., 20.), |_, _| {
+                        panic!("locked popup must not reload")
+                    })
+                    .interactive(),
+                    cx,
+                );
+            });
+        });
+        cx.update(|_, cx| {
+            assert_eq!(
+                state.read(cx).content.as_ref().unwrap().trigger_bounds,
+                bounds(50., 0., 20., 20.)
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn detach_trigger_closes_on_leave_even_over_old_anchor(cx: &mut gpui::TestAppContext) {
+        struct PopupCard;
+        impl Render for PopupCard {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .debug_selector(|| "detached-interactive-popup".into())
+                    .w(px(140.))
+                    .h(px(40.))
+                    .child("preview")
+            }
+        }
+
+        let grace = Duration::from_millis(80);
+        cx.update(|cx| {
+            TooltipDefaults::new()
+                .with_show_delay(Duration::ZERO)
+                .with_grace_period(grace)
+                .install(cx)
+        });
+        let (state, cx) = cx.add_window_view(|_, _| TooltipOverlay::new());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        cx.update(|window, cx| {
+            state.update(cx, |tooltip, cx| {
+                tooltip.request_show(
+                    TooltipRequest::new(bounds(0., 0., 40., 20.), |_, cx| {
+                        cx.new(|_| PopupCard).into()
+                    })
+                    .with_placement(Placement::Bottom)
+                    .interactive(),
+                    window,
+                    cx,
+                );
+            });
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let popup_bounds = cx
+            .debug_bounds("detached-interactive-popup")
+            .expect("interactive popup rendered");
+        cx.update(|window, cx| {
+            window.simulate_mouse_move(popup_bounds.center(), cx);
+            window.draw(cx).clear(cx);
+        });
+        cx.update(|window, cx| {
+            let overlay = state.read(cx);
+            assert!(overlay.popup_hovered);
+            assert!(overlay.is_interactive_popup_hovered(window));
+            state.update(cx, |tooltip, _| tooltip.detach_trigger());
+        });
+
+        // Moving back onto the old anchor bounds after the trigger detached must still close.
+        cx.update(|window, cx| {
+            window.simulate_mouse_move(point(px(10.), px(10.)), cx);
+            window.draw(cx).clear(cx);
+        });
+        cx.executor()
+            .advance_clock(grace + Duration::from_millis(20));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.executor().advance_clock(Duration::from_millis(300));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|_, cx| assert!(!state.read(cx).is_active()));
     }
 }

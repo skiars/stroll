@@ -23,6 +23,7 @@ struct ActiveMenu {
     menu: Entity<PopupMenu>,
     position: Point<Pixels>,
     priority: usize,
+    deferred_context: Option<gpui_base::DeferredPopover>,
     _subscription: Subscription,
 }
 
@@ -67,13 +68,20 @@ impl FallbackMenuOverlay {
             menu.begin_open();
         });
 
-        let subscription = cx.subscribe(&menu, |_, _, _: &DismissEvent, cx| cx.notify());
+        let subscription = cx.subscribe(&menu, |this, _, _: &DismissEvent, cx| {
+            if let Some(active) = this.active.as_mut() {
+                active.deferred_context = None;
+            }
+            cx.notify();
+        });
         menu.focus_handle(cx).focus(window, cx);
         let priority = gpui_base::MODAL_POPUP_PRIORITY + gpui_base::POPUP_PRIORITY;
+        let deferred_context = Some(gpui_base::GlobalState::register_deferred_popover(cx));
         self.active = Some(ActiveMenu {
             menu,
             position,
             priority,
+            deferred_context,
             _subscription: subscription,
         });
         cx.notify();
