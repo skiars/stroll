@@ -4498,6 +4498,13 @@ fn status_bar_file_path_interactions_and_leader_overlay() -> anyhow::Result<()> 
             assert_eq!(status.top() - leader.bottom(), px(8.));
             assert!(visual.debug_bounds("vim-leader-key-g").is_some());
             assert!(visual.debug_bounds("vim-leader-key-Space").is_some());
+            let key_1 = visual.debug_bounds("vim-leader-key-1").unwrap();
+            let key_2 = visual.debug_bounds("vim-leader-key-2").unwrap();
+            let key_3 = visual.debug_bounds("vim-leader-key-3").unwrap();
+            let key_space = visual.debug_bounds("vim-leader-key-Space").unwrap();
+            assert!(key_1.top() < key_2.top());
+            assert!(key_2.top() < key_3.top());
+            assert!(key_3.top() < key_space.top());
             let space_code = visual.debug_bounds("vim-leader-key-code-Space").unwrap();
             let g_code = visual.debug_bounds("vim-leader-key-code-g").unwrap();
             let space_label = visual.debug_bounds("vim-leader-key-label-Space").unwrap();

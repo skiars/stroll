@@ -159,6 +159,21 @@ struct Binding {
 
 const LEADER_BINDINGS: &[Binding] = &[
     Binding {
+        keys: "1",
+        command: Command::View(WorkspaceView::Docs),
+        label: "common.docs",
+    },
+    Binding {
+        keys: "2",
+        command: Command::View(WorkspaceView::Editor),
+        label: "common.workspace",
+    },
+    Binding {
+        keys: "3",
+        command: Command::View(WorkspaceView::Git),
+        label: "vim.git",
+    },
+    Binding {
         keys: " ",
         command: Command::Files,
         label: "vim.files",
@@ -187,21 +202,6 @@ const LEADER_BINDINGS: &[Binding] = &[
         keys: "p",
         command: Command::Projects,
         label: "repository.switch",
-    },
-    Binding {
-        keys: "1",
-        command: Command::View(WorkspaceView::Docs),
-        label: "common.docs",
-    },
-    Binding {
-        keys: "2",
-        command: Command::View(WorkspaceView::Editor),
-        label: "common.workspace",
-    },
-    Binding {
-        keys: "3",
-        command: Command::View(WorkspaceView::Git),
-        label: "vim.git",
     },
     Binding {
         keys: "e",
