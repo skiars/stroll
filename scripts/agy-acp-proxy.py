@@ -45,6 +45,8 @@ SHUTDOWN_CANCEL_GRACE_SECONDS = 0.2
 MAX_COMPLETED_UPDATES = 20_000
 STDERR_TAIL_BYTES = 8192
 AUTO_START_TIMEOUT_SECONDS = 5.0
+DELETE_TIMEOUT_SECONDS = 15.0
+CLOSE_BEFORE_DELETE_TIMEOUT_SECONDS = 5.0
 
 
 def default_socket_path() -> Path:
@@ -377,6 +379,94 @@ def deep_copy_json(obj: Any) -> Any:
     return json.loads(json.dumps(obj))
 
 
+def _capability_enabled(val: Any) -> bool:
+    return val is not None and val is not False
+
+
+def _has_custom_agy_dir_flag(args: list[str]) -> bool:
+    flags = ("app-data-dir", "app_data_dir", "gemini-dir", "gemini_dir")
+    for arg in args:
+        trimmed = arg.strip()
+        if not trimmed.startswith("-"):
+            continue
+        name = trimmed.lstrip("-")
+        if any(name == flag or name.startswith(f"{flag}=") for flag in flags):
+            return True
+    return False
+
+
+def _has_meta_capability(meta_sources: list[Any], parts: tuple[str, ...]) -> bool:
+    dotted = ".".join(parts)
+    for meta in meta_sources:
+        if not isinstance(meta, dict):
+            continue
+        if _capability_enabled(meta.get(dotted)):
+            return True
+        cur: Any = meta
+        matched = True
+        for part in parts:
+            if not isinstance(cur, dict) or part not in cur:
+                matched = False
+                break
+            cur = cur[part]
+        if matched and _capability_enabled(cur):
+            return True
+    return False
+
+
+def _is_antigravity_init(result: dict[str, Any]) -> bool:
+    agent_caps = result.get("agentCapabilities")
+    if not isinstance(agent_caps, dict):
+        agent_caps = {}
+    sc = agent_caps.get("sessionCapabilities")
+    if not isinstance(sc, dict):
+        sc = {}
+    sc_snake = agent_caps.get("session_capabilities")
+    if not isinstance(sc_snake, dict):
+        sc_snake = {}
+    meta_sources = [
+        sc.get("_meta"),
+        sc_snake.get("_meta"),
+        agent_caps.get("_meta"),
+        result.get("_meta"),
+    ]
+    if _has_meta_capability(meta_sources, ("antigravity",)):
+        return True
+    agent_info = result.get("agentInfo")
+    if isinstance(agent_info, dict):
+        name = agent_info.get("name")
+        if isinstance(name, str) and "antigravity" in name.lower():
+            return True
+    return False
+
+
+def _has_native_session_delete(result: dict[str, Any]) -> bool:
+    agent_caps = result.get("agentCapabilities")
+    if not isinstance(agent_caps, dict):
+        return False
+    for key in ("sessionCapabilities", "session_capabilities"):
+        sc = agent_caps.get(key)
+        if isinstance(sc, dict) and _capability_enabled(sc.get("delete")):
+            return True
+    return False
+
+
+def _supports_upstream_session_close(result: dict[str, Any]) -> bool:
+    agent_caps = result.get("agentCapabilities")
+    if not isinstance(agent_caps, dict):
+        return False
+    for key in ("sessionCapabilities", "session_capabilities"):
+        sc = agent_caps.get(key)
+        if isinstance(sc, dict) and _capability_enabled(sc.get("close")):
+            return True
+    return False
+
+
+def _is_agy_conversation_not_found(output: str) -> bool:
+    lower = output.lower()
+    return "conversation" in lower and "not found" in lower
+
+
 def log_daemon(msg: str) -> None:
     ts = time.strftime("%Y-%m-%d %H:%M:%S")
     sys.stderr.write(f"[{ts}] [agy-acp-proxy] {msg}\n")
@@ -515,10 +605,15 @@ class AcpWorker:
         self.init_waiters: list[tuple[ClientConnection, Any]] = []
         self.init_in_flight = False
         self.negotiated_client_capabilities: dict[str, Any] = {}
+        self.cli_delete_enabled: bool = False
+        self.supports_upstream_close: bool = False
 
         self.sessions: dict[str, SessionState] = {}
         self.child_to_parent: dict[str, str] = {}
         self.recently_closed_sessions: dict[str, None] = {}
+        self.deleted_session_ids: set[str] = set()
+        self.pending_close_futures: dict[str, list[asyncio.Future[None]]] = {}
+        self.delete_tasks: set[asyncio.Task[None]] = set()
         self.pending_permissions: dict[str, tuple[str | None, dict[str, Any]]] = {}
         self.recently_answered_permissions: collections.deque[str] = collections.deque(
             maxlen=256
@@ -601,6 +696,10 @@ class AcpWorker:
         ]
 
     async def shutdown(self) -> None:
+        for task in list(self.delete_tasks):
+            task.cancel()
+        self.delete_tasks.clear()
+        self._resolve_all_close_futures()
         for client in list(self.clients):
             await client.close()
         self.clients.clear()
@@ -732,6 +831,22 @@ class AcpWorker:
             k for k, (sid, _) in self.pending_permissions.items() if sid == session_id
         ]:
             self.pending_permissions.pop(key, None)
+
+    def _register_close_future(self, session_id: str) -> asyncio.Future[None]:
+        loop = asyncio.get_running_loop()
+        fut = loop.create_future()
+        self.pending_close_futures.setdefault(session_id, []).append(fut)
+        return fut
+
+    def _resolve_close_futures(self, session_id: str) -> None:
+        futures = self.pending_close_futures.pop(session_id, [])
+        for fut in futures:
+            if not fut.done():
+                fut.set_result(None)
+
+    def _resolve_all_close_futures(self) -> None:
+        for session_id in list(self.pending_close_futures.keys()):
+            self._resolve_close_futures(session_id)
 
     def _mark_session_closed(self, session_id: str) -> None:
         to_close = [session_id] + self._collect_descendants(session_id)
@@ -894,16 +1009,52 @@ class AcpWorker:
 
         if method == "session/close":
             session_id = params.get("sessionId")
-            if isinstance(session_id, str) and session_id:
-                self._mark_session_closed(session_id)
-                await self._evict_session(session_id)
+            close_sid = session_id.strip() if isinstance(session_id, str) else ""
+            if close_sid:
+                self._mark_session_closed(close_sid)
+                await self._evict_session(close_sid)
+                self._register_close_future(close_sid)
+            sent = await self._forward_client_request(
+                client,
+                client_id,
+                method,
+                params,
+                raw_msg,
+                session_id=close_sid or None,
+            )
+            if not sent and close_sid:
+                self._resolve_close_futures(close_sid)
+            return
+
+        if method == "session/delete":
+            raw_sid = params.get("sessionId")
+            if self.cli_delete_enabled:
+                sid = raw_sid.strip() if isinstance(raw_sid, str) else ""
+                if not sid or has_control_chars(sid):
+                    await self._send_to_client(
+                        client,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": client_id,
+                            "error": {"code": -32602, "message": "Invalid sessionId"},
+                        },
+                    )
+                    return
+                task = asyncio.create_task(
+                    self._handle_cli_delete_session(client, client_id, sid)
+                )
+                self.delete_tasks.add(task)
+                task.add_done_callback(self.delete_tasks.discard)
+                return
             await self._forward_client_request(
                 client,
                 client_id,
                 method,
                 params,
                 raw_msg,
-                session_id=session_id if isinstance(session_id, str) else None,
+                session_id=raw_sid.strip()
+                if isinstance(raw_sid, str) and raw_sid.strip()
+                else None,
             )
             return
 
@@ -972,6 +1123,143 @@ class AcpWorker:
                     "error": {"code": -32000, "message": "Upstream agy process closed"},
                 },
             )
+            return False
+        return True
+
+    async def _handle_cli_delete_session(
+        self, client: ClientConnection, client_id: Any, sid: str
+    ) -> None:
+        if sid in self.sessions:
+            self._mark_session_closed(sid)
+            await self._evict_session(sid, reason="Session deleted")
+            if self.supports_upstream_close and self.alive:
+                upstream_id = self.next_upstream_id
+                self.next_upstream_id += 1
+                fut = self._register_close_future(sid)
+                self.pending_upstream[upstream_id] = PendingUpstream(
+                    client=None,
+                    client_id=None,
+                    method="session/close",
+                    session_id=sid,
+                    params={"sessionId": sid},
+                )
+                payload = {
+                    "jsonrpc": "2.0",
+                    "id": upstream_id,
+                    "method": "session/close",
+                    "params": {"sessionId": sid},
+                }
+                if await self._send_upstream(payload):
+                    try:
+                        await asyncio.wait_for(
+                            asyncio.shield(fut),
+                            timeout=CLOSE_BEFORE_DELETE_TIMEOUT_SECONDS,
+                        )
+                    except asyncio.TimeoutError:
+                        pass
+                else:
+                    self.pending_upstream.pop(upstream_id, None)
+                    self._resolve_close_futures(sid)
+        elif sid in self.pending_close_futures:
+            futs = self.pending_close_futures.get(sid)
+            if futs:
+                try:
+                    await asyncio.wait_for(
+                        asyncio.shield(futs[-1]),
+                        timeout=CLOSE_BEFORE_DELETE_TIMEOUT_SECONDS,
+                    )
+                except asyncio.TimeoutError:
+                    pass
+
+        proc: asyncio.subprocess.Process | None = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                self.agy_cmd,
+                "conversations",
+                "clean",
+                "-y",
+                "--",
+                sid,
+                cwd=self.cwd if os.path.isdir(self.cwd) else None,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout_bytes, stderr_bytes = await asyncio.wait_for(
+                proc.communicate(), timeout=DELETE_TIMEOUT_SECONDS
+            )
+        except asyncio.CancelledError:
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.kill()
+                    await proc.wait()
+                except ProcessLookupError:
+                    pass
+            raise
+        except asyncio.TimeoutError:
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.kill()
+                    await proc.wait()
+                except ProcessLookupError:
+                    pass
+            await self._send_to_client(
+                client,
+                {
+                    "jsonrpc": "2.0",
+                    "id": client_id,
+                    "error": {
+                        "code": -32000,
+                        "message": "Timed out deleting Antigravity session",
+                    },
+                },
+            )
+            return
+        except OSError as exc:
+            await self._send_to_client(
+                client,
+                {
+                    "jsonrpc": "2.0",
+                    "id": client_id,
+                    "error": {
+                        "code": -32000,
+                        "message": f"Failed to run Antigravity session cleanup: {exc}",
+                    },
+                },
+            )
+            return
+
+        stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
+        stdout_text = stdout_bytes.decode("utf-8", errors="replace").strip()
+        if stderr_text and stdout_text:
+            combined = f"{stderr_text}\n{stdout_text}"
+        else:
+            combined = stderr_text or stdout_text
+
+        if proc.returncode == 0 or _is_agy_conversation_not_found(combined):
+            self.deleted_session_ids.add(sid)
+            self._mark_session_closed(sid)
+            await self._send_to_client(
+                client,
+                {
+                    "jsonrpc": "2.0",
+                    "id": client_id,
+                    "result": {},
+                },
+            )
+        else:
+            detail = combined or f"exit status {proc.returncode}"
+            await self._send_to_client(
+                client,
+                {
+                    "jsonrpc": "2.0",
+                    "id": client_id,
+                    "error": {
+                        "code": -32000,
+                        "message": f"Failed to delete Antigravity session: {detail}",
+                    },
+                },
+            )
 
     async def _forward_client_request(
         self,
@@ -981,7 +1269,7 @@ class AcpWorker:
         params: dict[str, Any],
         raw_msg: dict[str, Any],
         session_id: str | None = None,
-    ) -> None:
+    ) -> bool:
         upstream_id = self.next_upstream_id
         self.next_upstream_id += 1
         self.pending_upstream[upstream_id] = PendingUpstream(
@@ -1019,6 +1307,8 @@ class AcpWorker:
                     "error": {"code": -32000, "message": "Upstream agy process closed"},
                 },
             )
+            return False
+        return True
 
     async def _replay_active_session_load(
         self,
@@ -1220,6 +1510,7 @@ class AcpWorker:
         assert self.proc is not None
         code = await self.proc.wait()
         self.exited = True
+        self._resolve_all_close_futures()
         tail = self.stderr_tail.decode("utf-8", errors="replace").strip()
         log_daemon(f"Worker for cwd={self.cwd!r} exited with code={code}")
         detail = f"agy acp exited with status {code}"
@@ -1413,16 +1704,42 @@ class AcpWorker:
         if pending.method == "initialize":
             self.init_in_flight = False
             if error is None and isinstance(result, dict):
-                self.init_result = deep_copy_json(result)
+                init_result = deep_copy_json(result)
+                self.supports_upstream_close = _supports_upstream_session_close(
+                    init_result
+                )
+                if (
+                    not _has_native_session_delete(init_result)
+                    and _is_antigravity_init(init_result)
+                    and not _has_custom_agy_dir_flag(self.agy_args)
+                ):
+                    self.cli_delete_enabled = True
+                    agent_caps = init_result.get("agentCapabilities")
+                    if not isinstance(agent_caps, dict):
+                        agent_caps = {}
+                        init_result["agentCapabilities"] = agent_caps
+                    sc = agent_caps.get("sessionCapabilities")
+                    if not isinstance(sc, dict):
+                        sc = {}
+                        agent_caps["sessionCapabilities"] = sc
+                    sc["delete"] = {}
+                    sc_snake = agent_caps.get("session_capabilities")
+                    if isinstance(sc_snake, dict):
+                        sc_snake["delete"] = {}
+                self.init_result = init_result
             waiters = list(self.init_waiters)
             self.init_waiters.clear()
             if pending.client is not None:
                 resp = dict(msg)
                 resp["id"] = pending.client_id
+                if error is None and self.init_result is not None:
+                    resp["result"] = self.init_result
                 await self._send_to_client(pending.client, resp)
             for w_client, w_id in waiters:
                 resp = dict(msg)
                 resp["id"] = w_id
+                if error is None and self.init_result is not None:
+                    resp["result"] = self.init_result
                 await self._send_to_client(w_client, resp)
             return
 
@@ -1477,6 +1794,36 @@ class AcpWorker:
         elif pending.method == "session/close":
             if pending.session_id:
                 await self._evict_session(pending.session_id)
+                self._resolve_close_futures(pending.session_id)
+
+        elif pending.method == "session/delete":
+            if error is None and pending.session_id:
+                self._mark_session_closed(pending.session_id)
+                await self._evict_session(pending.session_id, reason="Session deleted")
+
+        elif (
+            pending.method == "session/list"
+            and error is None
+            and isinstance(result, dict)
+            and self.deleted_session_ids
+        ):
+            sessions = result.get("sessions")
+            if isinstance(sessions, list):
+                filtered_result = dict(result)
+                filtered_result["sessions"] = [
+                    entry
+                    for entry in sessions
+                    if not (
+                        isinstance(entry, dict)
+                        and entry.get("sessionId") in self.deleted_session_ids
+                    )
+                ]
+                if pending.client is not None:
+                    resp = dict(msg)
+                    resp["id"] = pending.client_id
+                    resp["result"] = filtered_result
+                    await self._send_to_client(pending.client, resp)
+                return
 
         elif pending.method == "session/load":
             sid = None

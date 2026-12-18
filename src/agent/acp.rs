@@ -2633,6 +2633,11 @@ impl AcpSessionSlot {
         if (caps.supports_session_fork || caps.supports_jetbrains_fork)
             && let Some(message_id) = turn.prev_message_id.clone()
         {
+            let fork_meta = json!({
+                "version": 1,
+                "inclusive": true,
+                "messageId": message_id,
+            });
             rpc.send_rpc_request(
                 Some(self.slot_id),
                 PendingRpc::ForkAtMessage {
@@ -2648,10 +2653,11 @@ impl AcpSessionSlot {
                     "cwd": self.cwd,
                     "mcpServers": [],
                     "_meta": {
-                        "jetbrains.air.fork": {
-                            "version": 1,
-                            "inclusive": true,
-                            "messageId": message_id,
+                        "jetbrains.air.fork": fork_meta.clone(),
+                        "jetbrains": {
+                            "air": {
+                                "fork": fork_meta,
+                            }
                         }
                     }
                 }),

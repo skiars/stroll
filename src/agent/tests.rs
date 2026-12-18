@@ -3270,6 +3270,8 @@ for raw in sys.stdin.buffer:
         assert!(logged.iter().any(|r| {
             r["method"] == "session/fork"
                 && r["params"]["_meta"]["jetbrains.air.fork"]["messageId"] == "ra-0"
+                && r["params"]["_meta"]["jetbrains"]["air"]["fork"]["messageId"] == "ra-0"
+                && r["params"]["_meta"]["jetbrains"]["air"]["fork"]["inclusive"] == true
         }));
         assert!(
             logged.iter().any(|r| {
@@ -8241,5 +8243,327 @@ for raw in sys.stdin.buffer:
             v["kind"] == "cli_clean"
                 && v["argv"] == json!(["conversations", "clean", "-y", "--", "agy-active-1"])
         }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn acp_agy_proxy_delete_and_in_place_fork_across_reconnect() {
+        struct ProxyStopGuard {
+            proxy_script: PathBuf,
+            socket_path: PathBuf,
+        }
+
+        impl Drop for ProxyStopGuard {
+            fn drop(&mut self) {
+                _ = Command::new("python3")
+                    .arg(&self.proxy_script)
+                    .arg("stop")
+                    .arg("--socket")
+                    .arg(&self.socket_path)
+                    .output();
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let log_path = dir.path().join("proxy-agy.jsonl");
+        let proxy_log = dir.path().join("proxy-daemon.log");
+        let socket_path = dir.path().join("p.sock");
+        let proxy_script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/agy-acp-proxy.py");
+        let _guard = ProxyStopGuard {
+            proxy_script: proxy_script.clone(),
+            socket_path: socket_path.clone(),
+        };
+
+        let mock_agy = write_python_script(
+            dir.path(),
+            "mock_agy",
+            r#"#!/usr/bin/env python3
+import json
+import os
+import sys
+
+log_path = os.environ.get("MOCK_PROXY_AGY_LOG")
+repo_root = os.environ.get("MOCK_PROXY_AGY_ROOT", os.getcwd())
+fork_truncated = False
+
+def log(obj):
+    if log_path:
+        with open(log_path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(obj, ensure_ascii=False) + "\n")
+
+if len(sys.argv) >= 3 and sys.argv[1] == "conversations" and sys.argv[2] == "clean":
+    args = sys.argv[3:]
+    log({"kind": "cli_clean", "argv": sys.argv[1:]})
+    sid = args[-1] if args else ""
+    if sid == "already-gone":
+        sys.stderr.write(f'Error: conversation "{sid}" not found\n')
+        sys.exit(1)
+    sys.stdout.write(f"Deleted 1 conversation(s): {sid}\n")
+    sys.exit(0)
+
+if "--version" in sys.argv:
+    print("agy 1.5.32")
+    sys.exit(0)
+
+if "--help" in sys.argv:
+    print("usage: agy")
+    sys.exit(0)
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin.buffer:
+    line = raw.decode("utf-8").rstrip("\r\n")
+    if not line:
+        continue
+    msg = json.loads(line)
+    log({"kind": "rpc", "msg": msg})
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+
+    if method == "initialize":
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "Antigravity ACP Server", "version": "1.5.32"},
+                "agentCapabilities": {
+                    "loadSession": True,
+                    "sessionCapabilities": {"list": {}, "load": {}, "close": {}, "fork": {}},
+                    "_meta": {"antigravity": {"tier": True}},
+                },
+                "authMethods": [],
+            },
+        })
+    elif method == "session/new":
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": "agy-proxy-new-1"}})
+    elif method == "session/close":
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {}})
+    elif method == "session/list":
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "sessions": [
+                    {"sessionId": "agy-proxy-s1", "cwd": repo_root, "title": "Multi Turn"},
+                    {"sessionId": "agy-proxy-fork-1", "cwd": repo_root, "title": "Forked"},
+                    {"sessionId": "agy-proxy-new-1", "cwd": repo_root, "title": "Fresh"},
+                    {"sessionId": "already-gone", "cwd": repo_root, "title": "Gone"},
+                ],
+            },
+        })
+    elif method == "session/load":
+        sid = params.get("sessionId")
+        if sid == "agy-proxy-s1" or (sid == "agy-proxy-fork-1" and not fork_truncated):
+            for upd in [
+                {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "first prompt"}},
+                {"sessionUpdate": "agent_message_chunk", "messageId": "step-10", "content": {"type": "text", "text": "first answer"}},
+                {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "second prompt"}},
+                {"sessionUpdate": "agent_message_chunk", "messageId": "step-20", "content": {"type": "text", "text": "second answer"}},
+            ]:
+                emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": upd}})
+        elif sid == "agy-proxy-fork-1":
+            for upd in [
+                {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "first prompt"}},
+                {"sessionUpdate": "agent_message_chunk", "messageId": "step-10", "content": {"type": "text", "text": "first answer"}},
+            ]:
+                emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": upd}})
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": sid}})
+    elif method == "session/fork":
+        nested = (((params.get("_meta") or {}).get("jetbrains") or {}).get("air") or {}).get("fork") or {}
+        if nested.get("messageId") == "step-10" and nested.get("inclusive") is True:
+            fork_truncated = True
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": "agy-proxy-fork-1"}})
+"#,
+        );
+
+        let mut env = BTreeMap::new();
+        env.insert(
+            "MOCK_PROXY_AGY_LOG".into(),
+            log_path.to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "MOCK_PROXY_AGY_ROOT".into(),
+            repo.to_string_lossy().into_owned(),
+        );
+
+        let profile = AgentProfile {
+            id: "agy".into(),
+            label: "Antigravity".into(),
+            protocol: AgentProtocol::Acp,
+            command: proxy_script.to_string_lossy().into_owned(),
+            args: vec![
+                "attach".into(),
+                "--auto-start".into(),
+                "--socket".into(),
+                socket_path.to_string_lossy().into_owned(),
+                "--log-file".into(),
+                proxy_log.to_string_lossy().into_owned(),
+                "--agy-cmd".into(),
+                mock_agy.to_string_lossy().into_owned(),
+            ],
+            env,
+        };
+
+        let driver1 = AgentEndpoint::Local
+            .start_driver(AgentLaunch {
+                repository: repo.clone(),
+                cwd: repo.clone(),
+                profile: profile.clone(),
+                session_path: None,
+            })
+            .unwrap();
+        let events1 = driver1.events();
+
+        let caps = recv_until(&events1, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::CapabilitiesUpdated(caps) if caps.supports_session_delete => {
+                Some(caps.clone())
+            }
+            _ => None,
+        });
+        assert!(caps.supports_session_delete);
+        assert!(caps.supports_session_fork);
+        recv_until(&events1, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready { .. } => Some(()),
+            _ => None,
+        });
+
+        driver1
+            .send(AgentCommand::SwitchSession {
+                path: PathBuf::from("agy-proxy-s1"),
+            })
+            .unwrap();
+        let fork_msgs = recv_until(&events1, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::ForkMessagesUpdated(msgs) if msgs.len() == 2 => Some(msgs.clone()),
+            _ => None,
+        });
+
+        driver1
+            .send(AgentCommand::Fork {
+                entry_id: fork_msgs[1].entry_id.clone(),
+            })
+            .unwrap();
+        recv_until(&events1, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Forked { restored_text } if restored_text == "second prompt" => Some(()),
+            AgentEvent::Error(err) => panic!("unexpected fork error: {err}"),
+            _ => None,
+        });
+
+        // Delete active forked session -> proxy must close it on upstream before running CLI clean.
+        driver1
+            .send(AgentCommand::DeleteSession {
+                path: PathBuf::from("agy-proxy-fork-1"),
+            })
+            .unwrap();
+        recv_until(&events1, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::SessionDeleted {
+                session_id,
+                error: None,
+            } if session_id == "agy-proxy-fork-1" => Some(()),
+            _ => None,
+        });
+
+        // Delete already-closed session and nonexistent ("not found") session.
+        driver1
+            .send(AgentCommand::DeleteSession {
+                path: PathBuf::from("agy-proxy-s1"),
+            })
+            .unwrap();
+        recv_until(&events1, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::SessionDeleted {
+                session_id,
+                error: None,
+            } if session_id == "agy-proxy-s1" => Some(()),
+            _ => None,
+        });
+
+        driver1
+            .send(AgentCommand::DeleteSession {
+                path: PathBuf::from("already-gone"),
+            })
+            .unwrap();
+        recv_until(&events1, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::SessionDeleted {
+                session_id,
+                error: None,
+            } if session_id == "already-gone" => Some(()),
+            _ => None,
+        });
+
+        driver1.send(AgentCommand::ListSessions).unwrap();
+        let listed1 = recv_until(&events1, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::SessionsListed { sessions, .. } => Some(sessions.clone()),
+            _ => None,
+        });
+        let ids1: Vec<&str> = listed1.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids1, vec!["agy-proxy-new-1"]);
+
+        // Reconnect a brand-new driver to the same keepalive proxy daemon and confirm deleted IDs stay filtered.
+        drop(driver1);
+        let driver2 = AgentEndpoint::Local
+            .start_driver(AgentLaunch {
+                repository: repo.clone(),
+                cwd: repo.clone(),
+                profile,
+                session_path: None,
+            })
+            .unwrap();
+        let events2 = driver2.events();
+        recv_until(&events2, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::CapabilitiesUpdated(caps) if caps.supports_session_delete => Some(()),
+            _ => None,
+        });
+        recv_until(&events2, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready { .. } => Some(()),
+            _ => None,
+        });
+
+        driver2.send(AgentCommand::ListSessions).unwrap();
+        let listed2 = recv_until(&events2, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::SessionsListed { sessions, .. } => Some(sessions.clone()),
+            _ => None,
+        });
+        let ids2: Vec<&str> = listed2.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids2, vec!["agy-proxy-new-1"]);
+        drop(driver2);
+
+        let entries: Vec<Value> = fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(entries.iter().any(|v| {
+            v["kind"] == "rpc"
+                && v["msg"]["method"] == "session/fork"
+                && v["msg"]["params"]["_meta"]["jetbrains"]["air"]["fork"]["messageId"] == "step-10"
+                && v["msg"]["params"]["_meta"]["jetbrains"]["air"]["fork"]["inclusive"] == true
+                && v["msg"]["params"]["_meta"]["jetbrains.air.fork"]["messageId"] == "step-10"
+        }));
+
+        let close_fork_idx = entries
+            .iter()
+            .position(|v| {
+                v["kind"] == "rpc"
+                    && v["msg"]["method"] == "session/close"
+                    && v["msg"]["params"]["sessionId"] == "agy-proxy-fork-1"
+            })
+            .expect("expected session/close for active agy-proxy-fork-1");
+        let clean_fork_idx = entries
+            .iter()
+            .position(|v| {
+                v["kind"] == "cli_clean"
+                    && v["argv"]
+                        == json!(["conversations", "clean", "-y", "--", "agy-proxy-fork-1"])
+            })
+            .expect("expected cli_clean for agy-proxy-fork-1");
+        assert!(
+            close_fork_idx < clean_fork_idx,
+            "session/close must precede cli_clean for active session"
+        );
     }
 }
