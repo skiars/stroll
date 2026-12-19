@@ -35,8 +35,8 @@ use crate::{
     docs,
     locator::{
         self, FileHit, FileQuery, FileSearch, FileSearchPage, FileType, GLOBAL_PATH_BUDGET_BYTES,
-        GLOBAL_TITLE_BUDGET_BYTES, PathCache, ProbeCache, Results, TextHit, TextQuery, TextSearch,
-        TitleCache,
+        GLOBAL_TITLE_BUDGET_BYTES, OpenFileCandidate, PathCache, ProbeCache, Results, TextHit,
+        TextQuery, TextSearch, TitleCache,
     },
     lsp, paths,
     remote::{Request, SshSession},
@@ -494,19 +494,28 @@ impl TextContinuation {
     }
 }
 
-enum FileContinuation {
+enum FileContinuationKind {
     Local(Arc<Repository>, Box<FileSearch>),
     Remote(SshSession, u64),
 }
 
+struct FileContinuation {
+    kind: FileContinuationKind,
+    query: FileQuery,
+    open_files: Arc<Vec<OpenFileCandidate>>,
+}
+
 impl FileContinuation {
     fn next_page(mut self, cancelled: impl Fn() -> bool) -> Result<(Results<Entry>, Option<Self>)> {
-        let page: FileSearchPage = match &mut self {
-            Self::Local(repo, search) => search.next_page(repo, cancelled)?,
-            Self::Remote(ssh, id) => ssh.call(Request::ContinueWorkspaceFileSearch(*id))?,
+        let page: FileSearchPage = match &mut self.kind {
+            FileContinuationKind::Local(repo, search) => search.next_page(repo, cancelled)?,
+            FileContinuationKind::Remote(ssh, id) => {
+                ssh.call(Request::ContinueWorkspaceFileSearch(*id))?
+            }
         };
+        let merged = locator::merge_open_file_hits(page.results, &self.open_files, &self.query)?;
         let continuation = page.indexing.then_some(self);
-        Ok((map_results(page.results, Entry::file_hit), continuation))
+        Ok((map_results(merged, Entry::file_hit), continuation))
     }
 }
 
@@ -1052,9 +1061,7 @@ impl Workspace {
     }
 
     pub(super) fn locator_visit(&mut self, path: &Path) {
-        if !path.is_absolute()
-            && let Some(repo) = &self.repository
-        {
+        if let Some(repo) = &self.repository {
             let recent = &mut self
                 .locator
                 .sessions
@@ -1065,6 +1072,122 @@ impl Workspace {
             recent.insert(0, path.to_owned());
             recent.truncate(60);
         }
+    }
+
+    pub(super) fn locator_remap_visit(&mut self, from: &Path, to: &Path) {
+        if let Some(repo) = &self.repository
+            && let Some(session) = self.locator.sessions.get_mut(repo.storage_key())
+        {
+            let recent = &mut session.recent;
+            let mut seen = HashSet::new();
+            for item in recent.iter_mut() {
+                if item == from {
+                    *item = to.to_owned();
+                }
+            }
+            recent.retain(|item| seen.insert(item.clone()));
+            recent.truncate(60);
+        }
+    }
+
+    fn locator_open_files(&self, recent: &[PathBuf]) -> Vec<OpenFileCandidate> {
+        let recent_pos: HashMap<&Path, usize> = recent
+            .iter()
+            .enumerate()
+            .map(|(index, path)| (path.as_path(), index))
+            .collect();
+        let mut seen = HashSet::new();
+        let mut candidates = Vec::new();
+        let active: Option<&Path>;
+        if self.view == WorkspaceView::Docs {
+            active = self.session.document.as_deref();
+            for doc in self.session.open_documents.as_deref().unwrap_or(&[]) {
+                if !seen.insert(doc.path.clone()) {
+                    continue;
+                }
+                let title = doc.title.clone().or_else(|| {
+                    self.markdown_titles
+                        .cache
+                        .get(&doc.path)
+                        .and_then(|t| t.as_ref().map(|s| s.to_string()))
+                });
+                let tab_index = candidates.len();
+                candidates.push((doc.path.clone(), doc.path.clone(), title, tab_index));
+            }
+            if let Some(active_path) = active
+                && seen.insert(active_path.to_owned())
+            {
+                let title = self
+                    .markdown_titles
+                    .cache
+                    .get(active_path)
+                    .and_then(|t| t.as_ref().map(|s| s.to_string()));
+                let tab_index = candidates.len();
+                candidates.push((
+                    active_path.to_owned(),
+                    active_path.to_owned(),
+                    title,
+                    tab_index,
+                ));
+            }
+        } else {
+            active = self.tabs.active();
+            let doc_titles: HashMap<&Path, &str> = self
+                .session
+                .open_documents
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .filter_map(|doc| Some((doc.path.as_path(), doc.title.as_deref()?)))
+                .collect();
+            for path in self.tabs.paths() {
+                if !seen.insert(path.clone()) {
+                    continue;
+                }
+                let untitled = super::untitled::is_untitled(path);
+                let match_path =
+                    if let Some(dest) = self.standalone_state.untitled_destinations.get(path) {
+                        dest.clone()
+                    } else if untitled {
+                        PathBuf::from(self.display_file_name(path))
+                    } else {
+                        path.clone()
+                    };
+                let title = (!untitled && docs::is_markdown(path))
+                    .then(|| {
+                        self.markdown_titles
+                            .cache
+                            .get(path)
+                            .and_then(|t| t.as_ref().map(|s| s.to_string()))
+                            .or_else(|| doc_titles.get(path.as_path()).map(|t| (*t).to_owned()))
+                    })
+                    .flatten();
+                let tab_index = candidates.len();
+                candidates.push((path.clone(), match_path, title, tab_index));
+            }
+        }
+        candidates.sort_by_key(|(path, _, _, tab_index)| {
+            (
+                active != Some(path.as_path()),
+                recent_pos
+                    .get(path.as_path())
+                    .copied()
+                    .unwrap_or(usize::MAX),
+                *tab_index,
+            )
+        });
+        candidates
+            .into_iter()
+            .enumerate()
+            .map(
+                |(open_rank, (path, match_path, title, _))| OpenFileCandidate {
+                    path,
+                    match_path,
+                    title,
+                    open_rank,
+                },
+            )
+            .collect()
     }
 
     fn locator_session(&self) -> &Session {
@@ -1879,7 +2002,16 @@ impl Workspace {
             let targets = self.reference_targets(cx);
             (search, targets)
         });
-        let recent = self.locator_session().recent.clone();
+        let all_recent = self.locator_session().recent.clone();
+        let open_files = if mode == Mode::Files {
+            Arc::new(self.locator_open_files(&all_recent))
+        } else {
+            Arc::new(Vec::new())
+        };
+        let recent: Vec<PathBuf> = all_recent
+            .into_iter()
+            .filter(|path| !path.is_absolute() && !super::untitled::is_untitled(path))
+            .collect();
         let paths = self.locator_session().paths.clone();
         let titles = self.locator_session().titles.clone();
         let probe = self.locator_session().probe.clone();
@@ -1987,6 +2119,13 @@ impl Workspace {
                         file_type,
                         include_directories,
                     };
+                    let merge_query = FileQuery {
+                        query: query.query.clone(),
+                        scope: query.scope.clone(),
+                        recent: Vec::new(),
+                        file_type: query.file_type,
+                        include_directories: query.include_directories,
+                    };
                     let page: Result<_> = cx
                         .background_spawn(async move {
                             let cancelled = || cancelled.load(Ordering::Relaxed);
@@ -2003,14 +2142,19 @@ impl Workspace {
                                     .with_probe(probe, !docs_complete),
                                 );
                                 let page = search.next_page(&repo, &cancelled)?;
+                                let merged = locator::merge_open_file_hits(
+                                    page.results,
+                                    &open_files,
+                                    &merge_query,
+                                )?;
                                 let more = page.indexing.then(|| {
-                                    SearchContinuation::Files(FileContinuation::Local(repo, search))
+                                    SearchContinuation::Files(FileContinuation {
+                                        kind: FileContinuationKind::Local(repo, search),
+                                        query: merge_query,
+                                        open_files,
+                                    })
                                 });
-                                Ok((
-                                    map_results(page.results, Entry::file_hit),
-                                    more,
-                                    !docs_complete,
-                                ))
+                                Ok((map_results(merged, Entry::file_hit), more, !docs_complete))
                             } else if let Some((ssh, id)) = remote {
                                 if ssh.supports_markdown_titles() {
                                     let page: FileSearchPage =
@@ -2019,22 +2163,49 @@ impl Workspace {
                                             revision,
                                             query,
                                         })?;
+                                    let merged = locator::merge_open_file_hits(
+                                        page.results,
+                                        &open_files,
+                                        &merge_query,
+                                    )?;
                                     let more = page.indexing.then(|| {
-                                        SearchContinuation::Files(FileContinuation::Remote(ssh, id))
+                                        SearchContinuation::Files(FileContinuation {
+                                            kind: FileContinuationKind::Remote(ssh, id),
+                                            query: merge_query,
+                                            open_files,
+                                        })
                                     });
-                                    Ok((map_results(page.results, Entry::file_hit), more, false))
+                                    Ok((map_results(merged, Entry::file_hit), more, false))
                                 } else {
-                                    let result = ssh.call(Request::SearchWorkspaceFiles {
-                                        id,
-                                        revision,
-                                        query,
-                                    })?;
-                                    Ok((map_results(result, Entry::file), None, false))
+                                    let result: Results<PathBuf> =
+                                        ssh.call(Request::SearchWorkspaceFiles {
+                                            id,
+                                            revision,
+                                            query,
+                                        })?;
+                                    let hits = map_results(result, |path| FileHit {
+                                        path,
+                                        title: None,
+                                        directory: false,
+                                    });
+                                    let merged = locator::merge_open_file_hits(
+                                        hits,
+                                        &open_files,
+                                        &merge_query,
+                                    )?;
+                                    Ok((map_results(merged, Entry::file_hit), None, false))
                                 }
                             } else if repo.ssh.is_some() {
                                 let paths = paths.load(&repo, revision, &cancelled)?;
                                 let result = locator::search_files(&paths, &query, cancelled)?;
-                                Ok((map_results(result, Entry::file), None, false))
+                                let hits = map_results(result, |path| FileHit {
+                                    path,
+                                    title: None,
+                                    directory: false,
+                                });
+                                let merged =
+                                    locator::merge_open_file_hits(hits, &open_files, &merge_query)?;
+                                Ok((map_results(merged, Entry::file_hit), None, false))
                             } else {
                                 let snapshot = local_snapshot.expect("local files snapshot");
                                 let (catalog, incomplete_or_capped) = match snapshot.catalog {
@@ -2056,11 +2227,20 @@ impl Workspace {
                                     .with_probe(Some(probe), incomplete_or_capped),
                                 );
                                 let page = search.next_page(&repo, &cancelled)?;
+                                let merged = locator::merge_open_file_hits(
+                                    page.results,
+                                    &open_files,
+                                    &merge_query,
+                                )?;
                                 let more = page.indexing.then(|| {
-                                    SearchContinuation::Files(FileContinuation::Local(repo, search))
+                                    SearchContinuation::Files(FileContinuation {
+                                        kind: FileContinuationKind::Local(repo, search),
+                                        query: merge_query,
+                                        open_files,
+                                    })
                                 });
                                 Ok((
-                                    map_results(page.results, Entry::file_hit),
+                                    map_results(merged, Entry::file_hit),
                                     more,
                                     snapshot.needs_tier2,
                                 ))
@@ -2257,6 +2437,7 @@ impl Workspace {
     fn warm_markdown_titles_from_locator(&mut self, items: &[Entry]) {
         for item in items {
             if !item.path.is_absolute()
+                && !super::untitled::is_untitled(&item.path)
                 && item.title.is_some()
                 && docs::is_markdown(&item.path)
                 && !self.files.contains_key(&item.path)
@@ -3582,12 +3763,10 @@ impl Workspace {
                             && super::shortcuts::matches("locator.reveal", &event.keystroke, cx)
                         {
                             let selected = this.locator_tab().selected;
-                            if this
-                                .locator
-                                .items
-                                .get(selected)
-                                .is_some_and(|entry| !entry.path.is_absolute())
-                            {
+                            if this.locator.items.get(selected).is_some_and(|entry| {
+                                !entry.path.is_absolute()
+                                    && !super::untitled::is_untitled(&entry.path)
+                            }) {
                                 window.prevent_default();
                                 cx.stop_propagation();
                                 this.locator_reveal_row(selected, window, cx);
@@ -4467,14 +4646,16 @@ impl Workspace {
                 "{} · {} · {}",
                 symbol.container,
                 t!(&key),
-                path_with_line(entry)
+                self.locator_path_with_line(entry)
             )
         } else if entry.directory {
             format!("{}/", display_path(&entry.path))
         } else {
-            path_with_line(entry)
+            self.locator_path_with_line(entry)
         };
-        let can_reveal = !self.standalone_state.standalone && !entry.path.is_absolute();
+        let can_reveal = !self.standalone_state.standalone
+            && !entry.path.is_absolute()
+            && !super::untitled::is_untitled(&entry.path);
         let is_directory = entry.directory;
         let title = if let Some(hit) = &entry.hit {
             let accent = colors.accent;
@@ -4531,7 +4712,7 @@ impl Workspace {
                         .as_ref()
                         .map(|symbol| symbol.name.clone())
                         .or_else(|| entry.title.clone())
-                        .unwrap_or_else(|| file_name(&entry.path).to_owned()),
+                        .unwrap_or_else(|| self.display_file_name(&entry.path)),
                 )
                 .into_any_element()
         };
@@ -4715,7 +4896,7 @@ impl Workspace {
         let preview_header = match locator.preview.as_ref() {
             Some(Preview::File(preview)) => format!(
                 "{}:{}",
-                display_path(&preview.entry.path),
+                self.locator_display_path(&preview.entry.path),
                 preview.entry.line().unwrap_or(0) + 1
             ),
             Some(Preview::Directory(dir)) => format!("{}/", display_path(&dir.path)),
@@ -4965,7 +5146,10 @@ impl Workspace {
         let Some(entry) = self.locator.items.get(index).cloned() else {
             return;
         };
-        if self.standalone_state.standalone || entry.path.is_absolute() {
+        if self.standalone_state.standalone
+            || entry.path.is_absolute()
+            || super::untitled::is_untitled(&entry.path)
+        {
             return;
         }
         self.close_locator(false, window, cx);
@@ -4994,25 +5178,29 @@ impl Workspace {
         }
         self.locator_accept(window, cx);
     }
+    fn locator_display_path(&self, path: &Path) -> String {
+        self.display_file_path(path)
+            .replace(std::path::MAIN_SEPARATOR, "/")
+    }
+
+    fn locator_path_with_line(&self, entry: &Entry) -> String {
+        let path = self.locator_display_path(&entry.path);
+        if let Some(reference) = &entry.reference {
+            let Position { line, character } = reference.range.start;
+            return format!(
+                "{path}:{}:{}",
+                line.saturating_add(1),
+                character.saturating_add(1)
+            );
+        }
+        entry
+            .line()
+            .map_or(path.clone(), |line| format!("{path}:{}", line + 1))
+    }
 }
 
 fn display_path(path: &Path) -> String {
     paths::display(path).replace(std::path::MAIN_SEPARATOR, "/")
-}
-
-fn path_with_line(entry: &Entry) -> String {
-    let path = display_path(&entry.path);
-    if let Some(reference) = &entry.reference {
-        let Position { line, character } = reference.range.start;
-        return format!(
-            "{path}:{}:{}",
-            line.saturating_add(1),
-            character.saturating_add(1)
-        );
-    }
-    entry
-        .line()
-        .map_or(path.clone(), |line| format!("{path}:{}", line + 1))
 }
 
 #[cfg(all(test, unix))]

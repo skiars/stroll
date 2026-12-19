@@ -150,6 +150,7 @@ impl Workspace {
         let previous = self.tabs.active().map(Path::to_owned);
         self.tabs.open(path.clone(), false);
         self.finish_tab_selection(previous.as_deref(), window, cx);
+        self.locator_visit(&path);
         self.files[&path]
             .editor
             .update(cx, |editor, cx| editor.focus(window, cx));
@@ -483,6 +484,7 @@ impl Workspace {
             }
         };
         self.tabs.remap(map);
+        self.locator_remap_visit(source, path);
         if let Some(history) = self.source_history_mut() {
             history.remap(map);
         }

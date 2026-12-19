@@ -1409,3 +1409,422 @@ fn locator_fast_probe_non_blank_typing_and_docs_tree_search() -> Result<()> {
     })?;
     Ok(())
 }
+
+#[::core::prelude::v1::test]
+fn locator_files_prioritizes_open_tabs_including_external_and_untitled() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().canonicalize()?.join("repo");
+    let outside = fixture.path().canonicalize()?.join("outside");
+    fs::create_dir_all(root.join("src"))?;
+    fs::create_dir_all(root.join("bin"))?;
+    fs::create_dir_all(&outside)?;
+    fs::write(root.join(".gitignore"), "ignored.log\n")?;
+    fs::write(root.join("src/main.rs"), "fn main() {}\n")?;
+    fs::write(root.join("bin/main.rs"), "fn bin_main() {}\n")?;
+    fs::write(root.join("src/lib.rs"), "pub fn lib() {}\n")?;
+    fs::write(root.join("domain_notes.rs"), "// domain notes\n")?;
+    fs::write(root.join("ignored.log"), "secret log line\n")?;
+    let external = outside.join("external_note.txt");
+    fs::write(&external, "outside content\n")?;
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .arg(&root)
+            .status()?
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .current_dir(&root)
+            .args([
+                "add",
+                ".gitignore",
+                "src/main.rs",
+                "bin/main.rs",
+                "src/lib.rs",
+                "domain_notes.rs",
+            ])
+            .status()?
+            .success()
+    );
+
+    let mut cx = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        crate::test_support::text_system(true),
+    );
+    cx.update(gpui_component::init);
+    let store = Arc::new(Store::new(fixture.path().join("state"))?);
+    let config = ConfigFile::load(Some(fixture.path().join("config.toml")));
+    let mut workspace = None;
+    let (_, visual) = cx.add_window_view(|window, cx| {
+        let view =
+            cx.new(|cx| Workspace::with_config(store, config, WorkspaceView::Editor, window, cx));
+        workspace = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let workspace = workspace.unwrap();
+    visual.simulate_resize(size(px(960.), px(640.)));
+    visual.update(|window, cx| {
+        window.activate_window();
+        workspace.update(cx, |this, cx| {
+            this.open_repository(crate::workspace::Location { root, file: None }, window, cx);
+        });
+    });
+    wait_for(visual, "workspace ready", |visual| {
+        visual.update(|_, cx| {
+            let this = workspace.read(cx);
+            this.repository.is_some() && !this.rows.is_empty()
+        })
+    })?;
+
+    let open_and_wait = |visual: &mut VisualTestContext, path: PathBuf| -> Result<()> {
+        let expected = path.clone();
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.open_file(path, false, window, cx);
+            });
+        });
+        wait_for(visual, "tab opened", |visual| {
+            visual.update(|_, cx| {
+                let this = workspace.read(cx);
+                this.tabs.active() == Some(expected.as_path()) && this.files.contains_key(&expected)
+            })
+        })
+    };
+
+    // Open ignored, external, untitled (with unsaved text), domain_notes.rs, and bin/main.rs.
+    let ignored = PathBuf::from("ignored.log");
+    let domain_notes = PathBuf::from("domain_notes.rs");
+    let bin_main = PathBuf::from("bin/main.rs");
+    open_and_wait(visual, ignored.clone())?;
+    open_and_wait(visual, external.clone())?;
+    let untitled_path = visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            let path = this.create_untitled_tab(window, cx);
+            this.files[&path].editor.update(cx, |editor, cx| {
+                editor.replace_text_in_range(None, "unsaved draft text", window, cx);
+            });
+            path
+        })
+    });
+    open_and_wait(visual, domain_notes.clone())?;
+    open_and_wait(visual, bin_main.clone())?;
+
+    // Re-activate external so MRU order after active is: bin_main, domain_notes, untitled, ignored.
+    open_and_wait(visual, external.clone())?;
+    // Activate untitled so active=untitled, then MRU: external, bin_main, domain_notes, ignored.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.open_file(untitled_path.clone(), false, window, cx);
+        });
+    });
+    wait_for(visual, "untitled active", |visual| {
+        visual.update(|_, cx| workspace.read(cx).tabs.active() == Some(untitled_path.as_path()))
+    })?;
+
+    // Open Quick Locate with empty query.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| this.open_file_locator(window, cx));
+    });
+    wait_for(visual, "locator empty query ready", |visual| {
+        visual.update(|_, cx| {
+            let locator = &workspace.read(cx).locator;
+            locator.open
+                && !locator.busy
+                && !locator.streaming
+                && locator.pending.is_none()
+                && locator.preview.is_some()
+                && locator.items.len() >= 5
+        })
+    })?;
+    visual.run_until_parked();
+    visual.update(|window, _| window.refresh());
+
+    visual.update(|_, cx| {
+        let this = workspace.read(cx);
+        let items = &this.locator.items;
+        assert_eq!(
+            items
+                .iter()
+                .take(5)
+                .map(|entry| entry.path.as_path())
+                .collect::<Vec<_>>(),
+            vec![
+                untitled_path.as_path(),
+                external.as_path(),
+                bin_main.as_path(),
+                domain_notes.as_path(),
+                ignored.as_path(),
+            ]
+        );
+        // Closed repo files come after all open tabs.
+        assert!(items.len() > 5);
+
+        // Untitled preview shows unsaved text and display path never leaks stroll-untitled:.
+        match this.locator.preview.as_ref() {
+            Some(Preview::File(preview)) => {
+                assert_eq!(preview.text.to_string(), "unsaved draft text");
+                assert!(
+                    !this
+                        .locator_display_path(&preview.entry.path)
+                        .contains("stroll-untitled:")
+                );
+            }
+            _ => panic!("expected file preview for untitled tab"),
+        }
+    });
+    // Selected untitled row has no reveal button.
+    assert!(visual.debug_bounds("locator-result-reveal:0").is_none());
+
+    // External row (index 1) also has no reveal button when selected.
+    visual.simulate_keystrokes("down");
+    wait_for(visual, "external row selected", |visual| {
+        visual.update(|_, cx| {
+            let this = workspace.read(cx);
+            this.locator_tab().selected == 1 && this.locator.pending.is_none()
+        })
+    })?;
+    visual.run_until_parked();
+    visual.update(|window, _| window.refresh());
+    assert!(visual.debug_bounds("locator-result-reveal:1").is_none());
+
+    // Move back up to active tab (index 0) and press Enter: idempotent.
+    visual.simulate_keystrokes("up");
+    wait_for(visual, "untitled row re-selected", |visual| {
+        visual.update(|_, cx| {
+            let this = workspace.read(cx);
+            this.locator_tab().selected == 0 && this.locator.pending.is_none()
+        })
+    })?;
+    visual.simulate_keystrokes("enter");
+    wait_for(visual, "idempotent enter keeps untitled active", |visual| {
+        visual.update(|_, cx| {
+            let this = workspace.read(cx);
+            !this.locator.open && this.tabs.active() == Some(untitled_path.as_path())
+        })
+    })?;
+
+    // Query external filename and activate it.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| this.open_file_locator(window, cx));
+    });
+    wait_for(visual, "locator reopened", |visual| {
+        visual.update(|_, cx| workspace.read(cx).locator.open)
+    })?;
+    visual.simulate_keystrokes("ctrl-a");
+    visual.simulate_input("external_note");
+    wait_for(visual, "external query matched", |visual| {
+        visual.update(|_, cx| {
+            let locator = &workspace.read(cx).locator;
+            !locator.busy
+                && !locator.streaming
+                && locator.pending.is_none()
+                && locator
+                    .items
+                    .first()
+                    .is_some_and(|item| item.path == external)
+        })
+    })?;
+    visual.simulate_keystrokes("enter");
+    wait_for(visual, "external tab activated", |visual| {
+        visual.update(|_, cx| {
+            let this = workspace.read(cx);
+            !this.locator.open && this.tabs.active() == Some(external.as_path())
+        })
+    })?;
+
+    // Quality ranking: query "main.rs" -> open bin/main.rs (quality 5) beats closed src/main.rs (quality 5),
+    // and both beat open domain_notes.rs (subsequence quality 1).
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| this.open_file_locator(window, cx));
+    });
+    wait_for(visual, "locator reopened for ranking", |visual| {
+        visual.update(|_, cx| workspace.read(cx).locator.open)
+    })?;
+    visual.simulate_keystrokes("ctrl-a");
+    visual.simulate_input("main.rs");
+    wait_for(visual, "main.rs ranking ready", |visual| {
+        visual.update(|_, cx| {
+            let locator = &workspace.read(cx).locator;
+            !locator.busy
+                && !locator.streaming
+                && locator.pending.is_none()
+                && locator.items.len() >= 2
+        })
+    })?;
+    visual.update(|_, cx| {
+        let items = &workspace.read(cx).locator.items;
+        assert_eq!(items[0].path, bin_main);
+        assert_eq!(items[1].path, Path::new("src/main.rs"));
+        if let Some(domain_pos) = items.iter().position(|item| item.path == domain_notes) {
+            assert!(domain_pos > 1);
+        }
+    });
+
+    // Query "untitled" matches the untitled tab at index 0 and activates it.
+    visual.simulate_keystrokes("ctrl-a");
+    visual.simulate_input("untitled");
+    wait_for(visual, "untitled query matched", |visual| {
+        visual.update(|_, cx| {
+            let locator = &workspace.read(cx).locator;
+            !locator.busy
+                && !locator.streaming
+                && locator.pending.is_none()
+                && locator
+                    .items
+                    .first()
+                    .is_some_and(|item| item.path == untitled_path)
+        })
+    })?;
+    visual.simulate_keystrokes("enter");
+    wait_for(visual, "untitled activated from search", |visual| {
+        visual.update(|_, cx| {
+            let this = workspace.read(cx);
+            !this.locator.open && this.tabs.active() == Some(untitled_path.as_path())
+        })
+    })?;
+    Ok(())
+}
+
+#[::core::prelude::v1::test]
+fn locator_docs_prioritizes_open_documents_including_external() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().canonicalize()?.join("repo");
+    let outside = fixture.path().canonicalize()?.join("outside");
+    fs::create_dir_all(root.join("docs"))?;
+    fs::create_dir_all(root.join("src"))?;
+    fs::create_dir_all(&outside)?;
+    fs::write(root.join("src/code.rs"), "fn main() {}\n")?;
+    fs::write(root.join("docs/alpha.md"), "# Alpha\n")?;
+    fs::write(root.join("docs/beta.md"), "# Beta\n")?;
+    fs::write(root.join("docs/gamma.md"), "# Gamma\n")?;
+    let ext_doc = outside.join("ext_doc.md");
+    fs::write(&ext_doc, "# External Doc\n")?;
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .arg(&root)
+            .status()?
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .current_dir(&root)
+            .args([
+                "add",
+                "src/code.rs",
+                "docs/alpha.md",
+                "docs/beta.md",
+                "docs/gamma.md",
+            ])
+            .status()?
+            .success()
+    );
+
+    let mut cx = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        crate::test_support::text_system(true),
+    );
+    cx.update(gpui_component::init);
+    let store = Arc::new(Store::new(fixture.path().join("state"))?);
+    let config = ConfigFile::load(Some(fixture.path().join("config.toml")));
+    let mut workspace = None;
+    let (_, visual) = cx.add_window_view(|window, cx| {
+        let view =
+            cx.new(|cx| Workspace::with_config(store, config, WorkspaceView::Docs, window, cx));
+        workspace = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let workspace = workspace.unwrap();
+    visual.simulate_resize(size(px(960.), px(640.)));
+    visual.update(|window, cx| {
+        window.activate_window();
+        workspace.update(cx, |this, cx| {
+            this.open_repository(crate::workspace::Location { root, file: None }, window, cx);
+        });
+    });
+    wait_for(visual, "docs workspace ready", |visual| {
+        visual.update(|_, cx| {
+            let this = workspace.read(cx);
+            this.repository.is_some()
+                && this.view == WorkspaceView::Docs
+                && this.docs_state.docs_tree_complete
+        })
+    })?;
+
+    let open_doc_and_wait = |visual: &mut VisualTestContext, path: PathBuf| -> Result<()> {
+        let expected = path.clone();
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.open_doc(path, None, window, cx);
+            });
+        });
+        wait_for(visual, "doc opened", |visual| {
+            visual.update(|_, cx| {
+                let this = workspace.read(cx);
+                this.session.document.as_deref() == Some(expected.as_path())
+                    && this.doc.is_some()
+                    && this.docs_state.doc_loading.is_none()
+            })
+        })
+    };
+
+    let alpha = PathBuf::from("docs/alpha.md");
+    let beta = PathBuf::from("docs/beta.md");
+    let gamma = PathBuf::from("docs/gamma.md");
+    open_doc_and_wait(visual, beta.clone())?;
+    open_doc_and_wait(visual, ext_doc.clone())?;
+    open_doc_and_wait(visual, alpha.clone())?;
+
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| this.open_file_locator(window, cx));
+    });
+    wait_for(visual, "docs locator ready", |visual| {
+        visual.update(|_, cx| {
+            let locator = &workspace.read(cx).locator;
+            locator.open
+                && !locator.busy
+                && !locator.streaming
+                && locator.pending.is_none()
+                && locator.preview.is_some()
+                && locator.items.len() >= 4
+        })
+    })?;
+
+    visual.update(|_, cx| {
+        let items = &workspace.read(cx).locator.items;
+        assert_eq!(
+            items
+                .iter()
+                .take(3)
+                .map(|entry| entry.path.as_path())
+                .collect::<Vec<_>>(),
+            vec![alpha.as_path(), ext_doc.as_path(), beta.as_path()]
+        );
+        assert!(items.iter().any(|entry| entry.path == gamma));
+        assert!(
+            items
+                .iter()
+                .all(|entry| entry.directory || docs::is_markdown(&entry.path))
+        );
+    });
+
+    // Selecting the external document switches to it cleanly.
+    visual.simulate_keystrokes("down");
+    wait_for(visual, "external doc selected", |visual| {
+        visual.update(|_, cx| {
+            let this = workspace.read(cx);
+            this.locator_tab().selected == 1 && this.locator.pending.is_none()
+        })
+    })?;
+    visual.simulate_keystrokes("enter");
+    wait_for(visual, "external doc activated", |visual| {
+        visual.update(|_, cx| {
+            let this = workspace.read(cx);
+            !this.locator.open && this.session.document.as_deref() == Some(ext_doc.as_path())
+        })
+    })?;
+    Ok(())
+}

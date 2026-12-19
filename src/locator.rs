@@ -348,6 +348,206 @@ pub(crate) struct FileHit {
     pub directory: bool,
 }
 
+#[cfg(feature = "desktop")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct OpenFileCandidate {
+    pub path: PathBuf,
+    pub match_path: PathBuf,
+    pub title: Option<String>,
+    pub open_rank: usize,
+}
+
+#[cfg(feature = "desktop")]
+pub(crate) fn merge_open_file_hits(
+    repo_results: Results<FileHit>,
+    open_files: &[OpenFileCandidate],
+    query: &FileQuery,
+) -> Result<Results<FileHit>> {
+    const LIMIT: usize = 200;
+    if open_files.is_empty() {
+        return Ok(repo_results);
+    }
+    let (dirs_only, needle) = parse_file_query(&query.query);
+    let filter = PathFilter::new(&query.scope, query.file_type)?;
+    if dirs_only {
+        return Ok(repo_results);
+    }
+    let repo_titles: HashMap<&Path, &str> = repo_results
+        .items
+        .iter()
+        .filter(|hit| !hit.directory)
+        .filter_map(|hit| Some((hit.path.as_path(), hit.title.as_deref()?)))
+        .collect();
+    if needle.is_empty() {
+        let mut accepted_open: Vec<&OpenFileCandidate> = open_files
+            .iter()
+            .filter(|item| filter.accepts(&item.match_path))
+            .collect();
+        accepted_open.sort_by_key(|item| item.open_rank);
+        let mut seen = HashSet::new();
+        let mut items = Vec::with_capacity(accepted_open.len() + repo_results.items.len());
+        for item in accepted_open {
+            if !seen.insert(item.path.clone()) {
+                continue;
+            }
+            let title = item.title.clone().or_else(|| {
+                repo_titles
+                    .get(item.path.as_path())
+                    .map(|t| (*t).to_owned())
+            });
+            items.push(FileHit {
+                path: item.path.clone(),
+                title,
+                directory: false,
+            });
+        }
+        let open_count = items.len();
+        for hit in repo_results.items {
+            if !seen.insert(hit.path.clone()) {
+                continue;
+            }
+            items.push(hit);
+        }
+        let limit = LIMIT.max(open_count);
+        let truncated = repo_results.truncated || items.len() > limit;
+        if items.len() > limit {
+            items.truncate(limit);
+        }
+        return Ok(Results {
+            items,
+            truncated,
+            skipped: repo_results.skipped,
+        });
+    }
+
+    struct RankedOpen {
+        quality: u8,
+        score: isize,
+        open_rank: usize,
+        hit: FileHit,
+    }
+    struct RankedRepo {
+        quality: u8,
+        repo_idx: usize,
+        hit: FileHit,
+    }
+
+    let mut matched_open = Vec::new();
+    let mut matched_open_paths = HashSet::new();
+    let mut unmatched_open = Vec::new();
+    let mut seen_open = HashSet::new();
+    for item in open_files {
+        if !filter.accepts(&item.match_path) || !seen_open.insert(item.path.as_path()) {
+            continue;
+        }
+        let candidate = Candidate::new(Priority::Tracked, item.match_path.clone(), false, false);
+        let title = item.title.clone().or_else(|| {
+            repo_titles
+                .get(item.path.as_path())
+                .map(|t| (*t).to_owned())
+        });
+        let title_lower = title.as_deref().map(str::to_lowercase);
+        if let Some((quality, score)) = score_candidate(&candidate, title_lower.as_deref(), &needle)
+        {
+            matched_open_paths.insert(item.path.clone());
+            matched_open.push(RankedOpen {
+                quality,
+                score,
+                open_rank: item.open_rank,
+                hit: FileHit {
+                    path: item.path.clone(),
+                    title,
+                    directory: false,
+                },
+            });
+        } else {
+            unmatched_open.push((item, candidate, title));
+        }
+    }
+
+    let mut repo_ranked = Vec::new();
+    let mut direct_repo_count = 0usize;
+    let mut seen_repo = HashSet::new();
+    for (repo_idx, hit) in repo_results.items.into_iter().enumerate() {
+        if matched_open_paths.contains(hit.path.as_path()) || !seen_repo.insert(hit.path.clone()) {
+            continue;
+        }
+        let candidate = Candidate::new(Priority::Tracked, hit.path.clone(), hit.directory, false);
+        let title_lower = (!hit.directory)
+            .then(|| hit.title.as_deref().map(str::to_lowercase))
+            .flatten();
+        let score_hit = if hit.directory {
+            candidate_score(&candidate, &needle)
+        } else {
+            score_candidate(&candidate, title_lower.as_deref(), &needle)
+        };
+        let (quality, is_typo) = match score_hit {
+            Some((quality, _)) => (quality, false),
+            None => (0, true),
+        };
+        if !is_typo {
+            direct_repo_count += 1;
+        }
+        repo_ranked.push(RankedRepo {
+            quality,
+            repo_idx,
+            hit,
+        });
+    }
+
+    if matched_open.len() + direct_repo_count < 10 && typo_query_eligible(&needle) {
+        for (item, candidate, title) in unmatched_open {
+            if let Some((quality, score)) = candidate_typo_score(&candidate, &needle) {
+                matched_open_paths.insert(item.path.clone());
+                matched_open.push(RankedOpen {
+                    quality,
+                    score,
+                    open_rank: item.open_rank,
+                    hit: FileHit {
+                        path: item.path.clone(),
+                        title,
+                        directory: false,
+                    },
+                });
+            }
+        }
+        repo_ranked.retain(|entry| !matched_open_paths.contains(entry.hit.path.as_path()));
+    }
+
+    let matched_open_count = matched_open.len();
+    let mut merged: Vec<((Reverse<u8>, bool, Reverse<isize>, usize, usize), FileHit)> =
+        Vec::with_capacity(matched_open_count + repo_ranked.len());
+    for entry in matched_open {
+        merged.push((
+            (
+                Reverse(entry.quality),
+                false,
+                Reverse(entry.score),
+                entry.open_rank,
+                0,
+            ),
+            entry.hit,
+        ));
+    }
+    for entry in repo_ranked {
+        merged.push((
+            (Reverse(entry.quality), true, Reverse(0), 0, entry.repo_idx),
+            entry.hit,
+        ));
+    }
+    merged.sort_unstable_by_key(|(key, _)| *key);
+    let limit = LIMIT.max(matched_open_count);
+    let truncated = repo_results.truncated || merged.len() > limit;
+    if merged.len() > limit {
+        merged.truncate(limit);
+    }
+    Ok(Results {
+        items: merged.into_iter().map(|(_, hit)| hit).collect(),
+        truncated,
+        skipped: repo_results.skipped,
+    })
+}
+
 #[derive(Serialize, Deserialize)]
 pub(crate) struct FileSearchPage {
     pub results: Results<FileHit>,
@@ -2140,6 +2340,306 @@ mod tests {
                 title: Some("用户鉴权与会话设计方案".into()),
                 directory: false,
             }
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(feature = "desktop")]
+    fn merge_open_file_hits_orders_empty_query_with_active_first_and_mru() -> Result<()> {
+        let query = FileQuery {
+            query: String::new(),
+            scope: Scope::default(),
+            recent: Vec::new(),
+            file_type: FileType::All,
+            include_directories: false,
+        };
+        let repo = Results {
+            items: vec![
+                FileHit {
+                    path: PathBuf::from("src/a.rs"),
+                    title: None,
+                    directory: false,
+                },
+                FileHit {
+                    path: PathBuf::from("src/b.rs"),
+                    title: None,
+                    directory: false,
+                },
+                FileHit {
+                    path: PathBuf::from("docs/guide.md"),
+                    title: Some("Guide Title".into()),
+                    directory: false,
+                },
+            ],
+            truncated: false,
+            skipped: 1,
+        };
+        let open = vec![
+            OpenFileCandidate {
+                path: PathBuf::from("/outside/notes.txt"),
+                match_path: PathBuf::from("/outside/notes.txt"),
+                title: None,
+                open_rank: 2,
+            },
+            OpenFileCandidate {
+                path: PathBuf::from("stroll-untitled:1"),
+                match_path: PathBuf::from("Untitled"),
+                title: None,
+                open_rank: 0,
+            },
+            OpenFileCandidate {
+                path: PathBuf::from("docs/guide.md"),
+                match_path: PathBuf::from("docs/guide.md"),
+                title: None,
+                open_rank: 1,
+            },
+            OpenFileCandidate {
+                path: PathBuf::from(".env"),
+                match_path: PathBuf::from(".env"),
+                title: None,
+                open_rank: 3,
+            },
+        ];
+        let merged = merge_open_file_hits(repo, &open, &query)?;
+        assert_eq!(merged.skipped, 1);
+        assert!(!merged.truncated);
+        assert_eq!(
+            merged
+                .items
+                .iter()
+                .map(|hit| hit.path.as_path())
+                .collect::<Vec<_>>(),
+            vec![
+                Path::new("stroll-untitled:1"),
+                Path::new("docs/guide.md"),
+                Path::new("/outside/notes.txt"),
+                Path::new(".env"),
+                Path::new("src/a.rs"),
+                Path::new("src/b.rs"),
+            ]
+        );
+        assert_eq!(merged.items[1].title.as_deref(), Some("Guide Title"));
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(feature = "desktop")]
+    fn merge_open_file_hits_respects_quality_and_filters() -> Result<()> {
+        let query = FileQuery {
+            query: "main.rs".into(),
+            scope: Scope::default(),
+            recent: Vec::new(),
+            file_type: FileType::All,
+            include_directories: false,
+        };
+        let repo = Results {
+            items: vec![
+                FileHit {
+                    path: PathBuf::from("src/main.rs"),
+                    title: None,
+                    directory: false,
+                },
+                FileHit {
+                    path: PathBuf::from("bin/main.rs"),
+                    title: None,
+                    directory: false,
+                },
+            ],
+            truncated: false,
+            skipped: 0,
+        };
+        let open = vec![
+            // Subsequence match only (quality 1) should stay below exact filename matches (quality 5).
+            OpenFileCandidate {
+                path: PathBuf::from("domain_notes.rs"),
+                match_path: PathBuf::from("domain_notes.rs"),
+                title: None,
+                open_rank: 0,
+            },
+            // Same quality (5) as src/main.rs should win above closed repo match.
+            OpenFileCandidate {
+                path: PathBuf::from("bin/main.rs"),
+                match_path: PathBuf::from("bin/main.rs"),
+                title: None,
+                open_rank: 1,
+            },
+        ];
+        let merged = merge_open_file_hits(repo, &open, &query)?;
+        assert_eq!(
+            merged
+                .items
+                .iter()
+                .map(|hit| hit.path.as_path())
+                .collect::<Vec<_>>(),
+            vec![
+                Path::new("bin/main.rs"),
+                Path::new("src/main.rs"),
+                Path::new("domain_notes.rs"),
+            ]
+        );
+
+        // Trailing slash (dirs_only) excludes open files.
+        let dirs_query = FileQuery {
+            query: "src/".into(),
+            ..query.clone()
+        };
+        let dir_repo = Results {
+            items: vec![FileHit {
+                path: PathBuf::from("src"),
+                title: None,
+                directory: true,
+            }],
+            truncated: false,
+            skipped: 0,
+        };
+        let dir_merged = merge_open_file_hits(dir_repo, &open, &dirs_query)?;
+        assert_eq!(dir_merged.items.len(), 1);
+        assert!(dir_merged.items[0].directory);
+
+        // Markdown filter + scope exclude apply to open files.
+        let md_query = FileQuery {
+            query: String::new(),
+            scope: Scope {
+                include: String::new(),
+                exclude: "ignored/**".into(),
+            },
+            recent: Vec::new(),
+            file_type: FileType::Markdown,
+            include_directories: false,
+        };
+        let md_open = vec![
+            OpenFileCandidate {
+                path: PathBuf::from("src/main.rs"),
+                match_path: PathBuf::from("src/main.rs"),
+                title: None,
+                open_rank: 0,
+            },
+            OpenFileCandidate {
+                path: PathBuf::from("ignored/draft.md"),
+                match_path: PathBuf::from("ignored/draft.md"),
+                title: None,
+                open_rank: 1,
+            },
+            OpenFileCandidate {
+                path: PathBuf::from("/outside/notes.md"),
+                match_path: PathBuf::from("/outside/notes.md"),
+                title: Some("External Notes".into()),
+                open_rank: 2,
+            },
+        ];
+        let md_merged = merge_open_file_hits(Results::default(), &md_open, &md_query)?;
+        assert_eq!(
+            md_merged
+                .items
+                .iter()
+                .map(|hit| hit.path.as_path())
+                .collect::<Vec<_>>(),
+            vec![Path::new("/outside/notes.md")]
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(feature = "desktop")]
+    fn merge_open_file_hits_matches_titles_and_typo_fallback() -> Result<()> {
+        let open = vec![
+            OpenFileCandidate {
+                path: PathBuf::from("/outside/spec.md"),
+                match_path: PathBuf::from("/outside/spec.md"),
+                title: Some("Architecture Overview".into()),
+                open_rank: 0,
+            },
+            OpenFileCandidate {
+                path: PathBuf::from("docs/guide.md"),
+                match_path: PathBuf::from("docs/guide.md"),
+                title: None,
+                open_rank: 1,
+            },
+        ];
+        // Pre-supplied title matches external doc; repo-supplied title matches in-repo doc.
+        let title_query = FileQuery {
+            query: "architecture".into(),
+            scope: Scope::default(),
+            recent: Vec::new(),
+            file_type: FileType::Markdown,
+            include_directories: false,
+        };
+        let merged = merge_open_file_hits(Results::default(), &open, &title_query)?;
+        assert_eq!(merged.items.len(), 1);
+        assert_eq!(merged.items[0].path, Path::new("/outside/spec.md"));
+
+        let repo_with_title = Results {
+            items: vec![FileHit {
+                path: PathBuf::from("docs/guide.md"),
+                title: Some("Getting Started".into()),
+                directory: false,
+            }],
+            truncated: false,
+            skipped: 0,
+        };
+        let inherited_query = FileQuery {
+            query: "started".into(),
+            scope: Scope::default(),
+            recent: Vec::new(),
+            file_type: FileType::Markdown,
+            include_directories: false,
+        };
+        let inherited = merge_open_file_hits(repo_with_title, &open, &inherited_query)?;
+        assert_eq!(inherited.items.len(), 1);
+        assert_eq!(inherited.items[0].path, Path::new("docs/guide.md"));
+
+        // Typo fallback matches open file when total direct hits < 10.
+        let typo_query = FileQuery {
+            query: "guied".into(),
+            scope: Scope::default(),
+            recent: Vec::new(),
+            file_type: FileType::Markdown,
+            include_directories: false,
+        };
+        let typo_repo = Results {
+            items: vec![FileHit {
+                path: PathBuf::from("docs/guide.md"),
+                title: None,
+                directory: false,
+            }],
+            truncated: false,
+            skipped: 0,
+        };
+        let typo_merged = merge_open_file_hits(typo_repo, &open, &typo_query)?;
+        assert_eq!(typo_merged.items.len(), 1);
+        assert_eq!(typo_merged.items[0].path, Path::new("docs/guide.md"));
+
+        // Open ties broken by tighter score then open_rank.
+        let tie_query = FileQuery {
+            query: "note".into(),
+            scope: Scope::default(),
+            recent: Vec::new(),
+            file_type: FileType::All,
+            include_directories: false,
+        };
+        let tie_open = vec![
+            OpenFileCandidate {
+                path: PathBuf::from("a/notes_long_name.rs"),
+                match_path: PathBuf::from("a/notes_long_name.rs"),
+                title: None,
+                open_rank: 0,
+            },
+            OpenFileCandidate {
+                path: PathBuf::from("b/note1.rs"),
+                match_path: PathBuf::from("b/note1.rs"),
+                title: None,
+                open_rank: 1,
+            },
+        ];
+        let tie_merged = merge_open_file_hits(Results::default(), &tie_open, &tie_query)?;
+        assert_eq!(
+            tie_merged
+                .items
+                .iter()
+                .map(|hit| hit.path.as_path())
+                .collect::<Vec<_>>(),
+            vec![Path::new("b/note1.rs"), Path::new("a/notes_long_name.rs")]
         );
         Ok(())
     }
