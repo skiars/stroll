@@ -462,6 +462,66 @@ def _supports_upstream_session_close(result: dict[str, Any]) -> bool:
     return False
 
 
+def _sync_session_config_state(session: SessionState, config_options: Any) -> None:
+    session.last_session_result["configOptions"] = deep_copy_json(config_options)
+    if not isinstance(config_options, list):
+        return
+    model_val: str | None = None
+    thought_val: str | None = None
+    mode_val: str | None = None
+    for option in config_options:
+        if not isinstance(option, dict):
+            continue
+        opt_id = option.get("id")
+        category = option.get("category")
+        current = option.get("currentValue")
+        if not isinstance(current, str):
+            continue
+        if category == "model" or opt_id == "model":
+            model_val = current
+        elif category == "thought_level" or opt_id in (
+            "thought_level",
+            "reasoning_effort",
+            "thinking_level",
+        ):
+            thought_val = current
+        elif category == "mode" or opt_id == "mode":
+            mode_val = current
+    if isinstance(mode_val, str) and mode_val:
+        modes = session.last_session_result.get("modes")
+        if isinstance(modes, dict):
+            modes["currentModeId"] = mode_val
+    if isinstance(model_val, str) and model_val:
+        models = session.last_session_result.get("models")
+        if isinstance(models, dict):
+            available_ids = {
+                entry.get("modelId") or entry.get("id")
+                for entry in (models.get("availableModels") or [])
+                if isinstance(entry, dict)
+            }
+            if (
+                isinstance(thought_val, str)
+                and thought_val
+                and f"{model_val}-{thought_val}" in available_ids
+            ):
+                models["currentModelId"] = f"{model_val}-{thought_val}"
+            else:
+                models["currentModelId"] = model_val
+
+
+def _sync_session_mode_state(session: SessionState, mode_id: str) -> None:
+    modes = session.last_session_result.get("modes")
+    if isinstance(modes, dict):
+        modes["currentModeId"] = mode_id
+    config_options = session.last_session_result.get("configOptions")
+    if isinstance(config_options, list):
+        for option in config_options:
+            if not isinstance(option, dict):
+                continue
+            if option.get("category") == "mode" or option.get("id") == "mode":
+                option["currentValue"] = mode_id
+
+
 def _is_agy_conversation_not_found(output: str) -> bool:
     lower = output.lower()
     return "conversation" in lower and "not found" in lower
@@ -1642,23 +1702,30 @@ class AcpWorker:
                     elif kind in ("config_option_update", "config_options_update"):
                         options = update.get("configOptions")
                         if options is not None:
-                            session.last_session_result["configOptions"] = deep_copy_json(
-                                options
-                            )
+                            _sync_session_config_state(session, options)
                     elif kind == "current_mode_update":
                         mode_id = update.get("currentModeId") or update.get("modeId")
                         if isinstance(mode_id, str) and mode_id:
-                            modes = session.last_session_result.get("modes")
-                            if isinstance(modes, dict):
-                                modes["currentModeId"] = mode_id
+                            _sync_session_mode_state(session, mode_id)
                     if session.loading_replay is not None:
-                        session.loading_replay.append(msg)
+                        if kind not in (
+                            "config_option_update",
+                            "config_options_update",
+                            "current_mode_update",
+                        ):
+                            session.loading_replay.append(msg)
                         targets = session.loading_clients or session.clients
                         await self._send_to_clients(targets, msg)
                         return
                     ancestor_loading = self._ancestor_loading_session(session_id)
                     if ancestor_loading is not None:
-                        if kind not in ("available_commands_update", "plan"):
+                        if kind not in (
+                            "available_commands_update",
+                            "plan",
+                            "config_option_update",
+                            "config_options_update",
+                            "current_mode_update",
+                        ):
                             session.append_completed([msg])
                         targets = (
                             ancestor_loading.loading_clients
@@ -1667,9 +1734,21 @@ class AcpWorker:
                         await self._send_to_clients(targets, msg)
                         return
                     if session.active_turn is not None:
-                        if kind not in ("available_commands_update", "plan"):
+                        if kind not in (
+                            "available_commands_update",
+                            "plan",
+                            "config_option_update",
+                            "config_options_update",
+                            "current_mode_update",
+                        ):
                             session.active_turn.updates.append(msg)
-                    elif kind not in ("available_commands_update", "plan") and (
+                    elif kind not in (
+                        "available_commands_update",
+                        "plan",
+                        "config_option_update",
+                        "config_options_update",
+                        "current_mode_update",
+                    ) and (
                         session_id in self.child_to_parent
                         or kind
                         in (
@@ -1915,19 +1994,16 @@ class AcpWorker:
         ):
             session = self.sessions[pending.session_id]
             if "configOptions" in result:
-                session.last_session_result["configOptions"] = deep_copy_json(
-                    result["configOptions"]
-                )
-            if pending.method == "session/set_model":
+                _sync_session_config_state(session, result["configOptions"])
+            elif pending.method == "session/set_model":
                 model_id = pending.params.get("modelId")
                 models = session.last_session_result.get("models")
                 if isinstance(model_id, str) and isinstance(models, dict):
                     models["currentModelId"] = model_id
             elif pending.method == "session/set_mode":
                 mode_id = pending.params.get("modeId")
-                modes = session.last_session_result.get("modes")
-                if isinstance(mode_id, str) and isinstance(modes, dict):
-                    modes["currentModeId"] = mode_id
+                if isinstance(mode_id, str) and mode_id:
+                    _sync_session_mode_state(session, mode_id)
 
         if pending.client is not None:
             resp = dict(msg)

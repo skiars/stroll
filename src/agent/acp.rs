@@ -730,9 +730,35 @@ struct ReplayState {
     pending_before_cursor_rewindable: bool,
     available_commands: Option<Vec<AgentCommandInfo>>,
     plan_entries: Vec<AgentPlanEntry>,
+    config_options: Option<Value>,
+    current_mode_id: Option<String>,
     session_messages: HashMap<String, usize>,
     subagents: BTreeMap<String, ReplaySubagentState>,
     subagent_order: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ConfigOptionsApplyResult {
+    applied: bool,
+    found_model: bool,
+    found_thinking: bool,
+    found_mode: bool,
+}
+
+enum DeferredConfigCommand {
+    SetThinkingLevel { level: String },
+    SetConfigOption { config_id: String, value: String },
+}
+
+#[derive(Default)]
+struct ReplayedSessionState {
+    messages: Vec<TranscriptItem>,
+    title: Option<String>,
+    usage: Option<AgentUsage>,
+    commands: Option<Vec<AgentCommandInfo>>,
+    plan: Vec<AgentPlanEntry>,
+    config_options: Option<Value>,
+    current_mode_id: Option<String>,
 }
 
 struct ReplaySubagentState {
@@ -1938,6 +1964,8 @@ struct AcpSessionSlot {
     modes: Vec<AgentModeInfo>,
     current_mode_id: Option<String>,
     extra_config_options: Vec<AgentConfigOption>,
+    in_flight_set_model: usize,
+    deferred_after_model_switch: Vec<DeferredConfigCommand>,
     transcript: Vec<TranscriptItem>,
     streaming_assistant: Option<StreamingAssistant>,
     last_usage: Option<AgentUsage>,
@@ -1990,6 +2018,8 @@ impl AcpSessionSlot {
             modes: Vec::new(),
             current_mode_id: None,
             extra_config_options: Vec::new(),
+            in_flight_set_model: 0,
+            deferred_after_model_switch: Vec::new(),
             transcript: Vec::new(),
             streaming_assistant: None,
             last_usage: None,
@@ -2097,6 +2127,9 @@ impl AcpSessionSlot {
         caps.supports_compaction = self.supports_compaction || host_caps.supports_compaction;
         caps.supports_session_fork = host_caps.supports_session_fork;
         caps.supports_session_rename = host_caps.supports_set_title;
+        caps.supports_model_selection = !self.models.is_empty() || self.model_config_id.is_some();
+        caps.supports_thinking_level = self.thinking_config_id.is_some()
+            && (!self.thinking_levels.is_empty() || !self.thinking_level_choices.is_empty());
         caps.supports_modes = !self.modes.is_empty() || self.mode_config_id.is_some();
         caps.supports_session_delete = host_caps.supports_session_delete();
         caps.supports_session_close = host_caps.supports_session_close;
@@ -2332,7 +2365,8 @@ impl AcpSessionSlot {
                 let Some(session_id) = self.session_id.clone() else {
                     return;
                 };
-                if let Some(config_id) = self.model_config_id.clone() {
+                self.deferred_after_model_switch.clear();
+                let sent = if let Some(config_id) = self.model_config_id.clone() {
                     rpc.send_rpc_request(
                         Some(self.slot_id),
                         PendingRpc::SetModel {
@@ -2346,7 +2380,7 @@ impl AcpSessionSlot {
                             "value": model_id,
                         }),
                         Some(&self.events),
-                    );
+                    )
                 } else {
                     rpc.send_rpc_request(
                         Some(self.slot_id),
@@ -2360,13 +2394,29 @@ impl AcpSessionSlot {
                             "modelId": model_id,
                         }),
                         Some(&self.events),
-                    );
+                    )
+                };
+                if sent {
+                    self.in_flight_set_model += 1;
                 }
             }
             AgentCommand::SetThinkingLevel { level } => {
                 let Some(session_id) = self.session_id.clone() else {
                     return;
                 };
+                if self.in_flight_set_model > 0 {
+                    if let Some(slot) = self
+                        .deferred_after_model_switch
+                        .iter_mut()
+                        .find(|cmd| matches!(cmd, DeferredConfigCommand::SetThinkingLevel { .. }))
+                    {
+                        *slot = DeferredConfigCommand::SetThinkingLevel { level };
+                    } else {
+                        self.deferred_after_model_switch
+                            .push(DeferredConfigCommand::SetThinkingLevel { level });
+                    }
+                    return;
+                }
                 if let Some(config_id) = self.thinking_config_id.clone() {
                     rpc.send_rpc_request(
                         Some(self.slot_id),
@@ -2381,6 +2431,8 @@ impl AcpSessionSlot {
                         }),
                         Some(&self.events),
                     );
+                } else {
+                    self.emit_config_updates(caps);
                 }
             }
             AgentCommand::SetMode { mode_id } => {
@@ -2420,6 +2472,20 @@ impl AcpSessionSlot {
                 let Some(session_id) = self.session_id.clone() else {
                     return;
                 };
+                if self.in_flight_set_model > 0 {
+                    if let Some(slot) = self.deferred_after_model_switch.iter_mut().find(|cmd| {
+                        matches!(
+                            cmd,
+                            DeferredConfigCommand::SetConfigOption { config_id: id, .. } if id == &config_id
+                        )
+                    }) {
+                        *slot = DeferredConfigCommand::SetConfigOption { config_id, value };
+                    } else {
+                        self.deferred_after_model_switch
+                            .push(DeferredConfigCommand::SetConfigOption { config_id, value });
+                    }
+                    return;
+                }
                 rpc.send_rpc_request(
                     Some(self.slot_id),
                     PendingRpc::SetConfigOption,
@@ -3251,7 +3317,7 @@ impl AcpSessionSlot {
                 self.latest_cursor_id = None;
                 self.last_assistant_message_id = None;
                 self.active_prompt_turn_idx = None;
-                self.finish_session_start(session_id, result, Vec::new(), rpc, caps);
+                self.finish_session_start(session_id, result, Vec::new(), None, None, rpc, caps);
             }
             PendingRpc::LoadSession {
                 requested_id,
@@ -3311,12 +3377,11 @@ impl AcpSessionSlot {
                 self.reset_conversation_state(caps);
                 self.emit(AgentEvent::PlanUpdated(Vec::new()));
                 self.replay_buffer = saved_replay;
-                let (replayed, replay_title, replay_usage, replay_commands, replay_plan) =
-                    self.take_replayed_state();
-                if let Some(title) = replay_title {
+                let replayed = self.take_replayed_state();
+                if let Some(title) = replayed.title {
                     self.session_name = Some(title);
                 }
-                if let Some(cmds) = replay_commands {
+                if let Some(cmds) = replayed.commands {
                     self.supports_compaction = cmds.iter().any(|cmd| {
                         cmd.name
                             .trim()
@@ -3325,16 +3390,24 @@ impl AcpSessionSlot {
                     });
                     self.available_commands = cmds;
                 }
-                self.finish_session_start(session_id.clone(), result, replayed, rpc, caps);
-                if !replay_plan.is_empty() {
-                    self.emit(AgentEvent::PlanUpdated(replay_plan));
+                self.finish_session_start(
+                    session_id.clone(),
+                    result,
+                    replayed.messages,
+                    replayed.config_options,
+                    replayed.current_mode_id,
+                    rpc,
+                    caps,
+                );
+                if !replayed.plan.is_empty() {
+                    self.emit(AgentEvent::PlanUpdated(replayed.plan));
                 }
                 if !self.available_commands.is_empty() {
                     self.emit(AgentEvent::AvailableCommandsUpdated(
                         self.available_commands.clone(),
                     ));
                 }
-                if let Some(usage) = replay_usage {
+                if let Some(usage) = replayed.usage {
                     self.last_usage = Some(usage.clone());
                     self.emit(AgentEvent::UsageUpdated(usage));
                 }
@@ -3620,18 +3693,21 @@ impl AcpSessionSlot {
                 }
             }
             PendingRpc::SetModel { model_id, provider } => {
+                self.in_flight_set_model = self.in_flight_set_model.saturating_sub(1);
                 if let Some(err) = error {
+                    self.deferred_after_model_switch.clear();
                     self.emit(AgentEvent::Error(format_rpc_error(
                         "Failed to set ACP model",
                         &err,
                     )));
+                    self.emit_config_updates(caps);
                     return;
                 }
-                let mut config_updated = false;
-                if let Some(options) = result.and_then(|r| r.get("configOptions")) {
-                    config_updated = self.apply_config_options(options);
-                }
-                if !config_updated {
+                let cfg = result
+                    .and_then(|r| r.get("configOptions"))
+                    .map(|options| self.apply_config_options(options))
+                    .unwrap_or_default();
+                if !cfg.found_model {
                     self.current_model = self
                         .models
                         .iter()
@@ -3647,12 +3723,15 @@ impl AcpSessionSlot {
                             })
                         });
                 }
-                if config_updated {
+                if cfg.applied {
                     self.emit_config_updates(caps);
                 } else {
                     self.emit(AgentEvent::ModelChanged {
                         model: self.current_model.clone(),
                     });
+                }
+                if self.in_flight_set_model == 0 {
+                    self.flush_deferred_after_model_switch(rpc, caps);
                 }
             }
             PendingRpc::SetThinkingLevel { level } => {
@@ -3661,19 +3740,20 @@ impl AcpSessionSlot {
                         "Failed to set ACP thinking level",
                         &err,
                     )));
+                    self.emit_config_updates(caps);
                     return;
                 }
-                let mut config_updated = false;
-                if let Some(options) = result.and_then(|r| r.get("configOptions")) {
-                    config_updated = self.apply_config_options(options);
-                }
-                if !config_updated {
+                let cfg = result
+                    .and_then(|r| r.get("configOptions"))
+                    .map(|options| self.apply_config_options(options))
+                    .unwrap_or_default();
+                if !cfg.found_thinking {
                     self.current_thinking_level = Some(level.clone());
                 }
-                if config_updated {
+                if cfg.applied {
                     self.emit_config_updates(caps);
                 } else {
-                    let final_level = self.current_thinking_level.clone().unwrap_or(level);
+                    let final_level = self.current_thinking_level.clone().or(Some(level));
                     self.emit(AgentEvent::ThinkingLevelChanged { level: final_level });
                 }
             }
@@ -3683,16 +3763,17 @@ impl AcpSessionSlot {
                         "Failed to set ACP mode",
                         &err,
                     )));
+                    self.emit_config_updates(caps);
                     return;
                 }
-                let mut config_updated = false;
-                if let Some(options) = result.and_then(|r| r.get("configOptions")) {
-                    config_updated = self.apply_config_options(options);
-                }
-                if !config_updated || self.current_mode_id.is_none() {
+                let cfg = result
+                    .and_then(|r| r.get("configOptions"))
+                    .map(|options| self.apply_config_options(options))
+                    .unwrap_or_default();
+                if !cfg.found_mode || self.current_mode_id.is_none() {
                     self.current_mode_id = Some(mode_id);
                 }
-                if config_updated {
+                if cfg.applied {
                     self.emit_config_updates(caps);
                 }
                 if let Some(current) = &self.current_mode_id {
@@ -3707,6 +3788,7 @@ impl AcpSessionSlot {
                         "Failed to set ACP config option",
                         &err,
                     )));
+                    self.emit_config_updates(caps);
                     return;
                 }
                 if let Some(options) = result.and_then(|r| r.get("configOptions")) {
@@ -3754,6 +3836,7 @@ impl AcpSessionSlot {
                 self.read_only_session_id = None;
                 self.is_ready = true;
                 self.session_name = None;
+                self.clear_session_config_state();
                 self.apply_session_payload(result);
                 self.close_previous_session_if_needed(
                     previous_session_id,
@@ -3802,6 +3885,7 @@ impl AcpSessionSlot {
                 self.last_assistant_message_id = None;
                 self.streaming_assistant = None;
                 self.active_prompt_turn_idx = None;
+                self.clear_session_config_state();
                 self.apply_session_payload(result);
                 self.close_previous_session_if_needed(
                     previous_session_id,
@@ -3880,6 +3964,7 @@ impl AcpSessionSlot {
                 self.last_assistant_message_id = prev_message_id;
                 self.streaming_assistant = None;
                 self.active_prompt_turn_idx = None;
+                self.clear_session_config_state();
                 self.apply_session_payload(result);
                 self.close_previous_session_if_needed(
                     previous_session_id,
@@ -4020,17 +4105,7 @@ impl AcpSessionSlot {
         }
     }
 
-    fn finish_session_start(
-        &mut self,
-        session_id: String,
-        result: &Value,
-        replayed_messages: Vec<TranscriptItem>,
-        rpc: &mut RpcMessenger,
-        caps: &HostCapabilities,
-    ) {
-        self.session_id = Some(session_id);
-        self.is_ready = true;
-        self.is_streaming = false;
+    fn clear_session_config_state(&mut self) {
         self.model_config_id = None;
         self.thinking_config_id = None;
         self.mode_config_id = None;
@@ -4042,9 +4117,99 @@ impl AcpSessionSlot {
         self.modes.clear();
         self.current_mode_id = None;
         self.extra_config_options.clear();
+        self.in_flight_set_model = 0;
+        self.deferred_after_model_switch.clear();
+    }
+
+    fn flush_deferred_after_model_switch(
+        &mut self,
+        rpc: &mut RpcMessenger,
+        caps: &HostCapabilities,
+    ) {
+        let Some(session_id) = self.session_id.clone() else {
+            self.deferred_after_model_switch.clear();
+            return;
+        };
+        let deferred = std::mem::take(&mut self.deferred_after_model_switch);
+        for cmd in deferred {
+            match cmd {
+                DeferredConfigCommand::SetThinkingLevel { level } => {
+                    let Some(config_id) = self.thinking_config_id.clone() else {
+                        continue;
+                    };
+                    let valid = self.thinking_levels.is_empty()
+                        || self.thinking_levels.iter().any(|l| l == &level);
+                    if !valid || self.current_thinking_level.as_deref() == Some(level.as_str()) {
+                        continue;
+                    }
+                    rpc.send_rpc_request(
+                        Some(self.slot_id),
+                        PendingRpc::SetThinkingLevel {
+                            level: level.clone(),
+                        },
+                        "session/set_config_option",
+                        json!({
+                            "sessionId": session_id,
+                            "configId": config_id,
+                            "value": level,
+                        }),
+                        Some(&self.events),
+                    );
+                }
+                DeferredConfigCommand::SetConfigOption { config_id, value } => {
+                    let Some(opt) = self.extra_config_options.iter().find(|o| o.id == config_id)
+                    else {
+                        continue;
+                    };
+                    let valid =
+                        opt.options.is_empty() || opt.options.iter().any(|c| c.value == value);
+                    if !valid || opt.current_value == value {
+                        continue;
+                    }
+                    rpc.send_rpc_request(
+                        Some(self.slot_id),
+                        PendingRpc::SetConfigOption,
+                        "session/set_config_option",
+                        json!({
+                            "sessionId": session_id,
+                            "configId": config_id,
+                            "value": value,
+                        }),
+                        Some(&self.events),
+                    );
+                }
+            }
+        }
+        let _ = caps;
+    }
+
+    fn finish_session_start(
+        &mut self,
+        session_id: String,
+        result: &Value,
+        replayed_messages: Vec<TranscriptItem>,
+        replay_config_options: Option<Value>,
+        replay_current_mode_id: Option<String>,
+        rpc: &mut RpcMessenger,
+        caps: &HostCapabilities,
+    ) {
+        self.session_id = Some(session_id);
+        self.is_ready = true;
+        self.is_streaming = false;
+        self.clear_session_config_state();
         self.last_usage = None;
 
         self.apply_session_payload(result);
+        if result.get("configOptions").is_none()
+            && let Some(options) = replay_config_options
+        {
+            self.apply_config_options(&options);
+        }
+        if self.current_mode_id.is_none()
+            && let Some(mode_id) = replay_current_mode_id
+        {
+            self.current_mode_id = Some(mode_id);
+        }
 
         self.transcript = replayed_messages.clone();
         self.emit(AgentEvent::Ready {
@@ -4079,14 +4244,16 @@ impl AcpSessionSlot {
     }
 
     fn apply_session_payload(&mut self, result: &Value) {
-        if let Some(modes_obj) = result.get("modes") {
+        let cfg = result
+            .get("configOptions")
+            .map(|options| self.apply_config_options(options))
+            .unwrap_or_default();
+        if (!cfg.found_mode || self.modes.is_empty())
+            && let Some(modes_obj) = result.get("modes")
+        {
             self.apply_legacy_modes(modes_obj);
         }
-        let mut parsed_model_from_config = false;
-        if let Some(config_options) = result.get("configOptions") {
-            parsed_model_from_config = self.apply_config_options(config_options);
-        }
-        if (!parsed_model_from_config || self.models.is_empty())
+        if (!cfg.found_model || self.models.is_empty())
             && let Some(models_obj) = result.get("models")
         {
             self.apply_legacy_models(models_obj);
@@ -4094,21 +4261,24 @@ impl AcpSessionSlot {
     }
 
     fn emit_config_updates(&self, caps: &HostCapabilities) {
-        self.emit(AgentEvent::ModelsUpdated(self.models.clone()));
         self.emit(AgentEvent::ModelChanged {
             model: self.current_model.clone(),
         });
+        self.emit(AgentEvent::ThinkingLevelChanged {
+            level: self.current_thinking_level.clone(),
+        });
+        if let Some(mode_id) = &self.current_mode_id {
+            self.emit(AgentEvent::ModeChanged {
+                mode_id: mode_id.clone(),
+            });
+        }
+        self.emit(AgentEvent::ModelsUpdated(self.models.clone()));
         self.emit(AgentEvent::ThinkingLevelsUpdated(
             self.thinking_levels.clone(),
         ));
         self.emit(AgentEvent::ThinkingLevelChoicesUpdated(
             self.thinking_level_choices.clone(),
         ));
-        if let Some(level) = &self.current_thinking_level {
-            self.emit(AgentEvent::ThinkingLevelChanged {
-                level: level.clone(),
-            });
-        }
         self.emit(AgentEvent::ModesUpdated {
             modes: self.modes.clone(),
             current_mode_id: self.current_mode_id.clone(),
@@ -4121,15 +4291,7 @@ impl AcpSessionSlot {
         ));
     }
 
-    fn take_replayed_state(
-        &mut self,
-    ) -> (
-        Vec<TranscriptItem>,
-        Option<String>,
-        Option<AgentUsage>,
-        Option<Vec<AgentCommandInfo>>,
-        Vec<AgentPlanEntry>,
-    ) {
+    fn take_replayed_state(&mut self) -> ReplayedSessionState {
         let Some(mut replay) = self.replay_buffer.take() else {
             self.user_turns.clear();
             self.latest_cursor_id = None;
@@ -4137,7 +4299,7 @@ impl AcpSessionSlot {
             self.session_messages.clear();
             self.subagents.clear();
             self.subagent_order.clear();
-            return (Vec::new(), None, None, None, Vec::new());
+            return ReplayedSessionState::default();
         };
         flush_replay_user(&mut replay, &mut self.next_message_seq);
         flush_replay_assistant(&mut replay, &mut self.next_message_seq, &self.current_model);
@@ -4161,13 +4323,15 @@ impl AcpSessionSlot {
             slot.session_messages = sub_replay.session_messages;
             self.subagents.insert(sid, slot);
         }
-        (
-            replay.messages,
-            replay.title,
-            replay.last_usage,
-            replay.available_commands,
-            replay.plan_entries,
-        )
+        ReplayedSessionState {
+            messages: replay.messages,
+            title: replay.title,
+            usage: replay.last_usage,
+            commands: replay.available_commands,
+            plan: replay.plan_entries,
+            config_options: replay.config_options,
+            current_mode_id: replay.current_mode_id,
+        }
     }
 
     fn handle_session_update(
@@ -4354,6 +4518,10 @@ impl AcpSessionSlot {
             }
             "config_option_update" | "config_options_update" => {
                 if let Some(options) = update.get("configOptions") {
+                    if let Some(replay) = self.replay_buffer.as_mut() {
+                        replay.config_options = Some(options.clone());
+                        return;
+                    }
                     self.apply_config_options(options);
                     self.emit_config_updates(caps);
                 }
@@ -4366,6 +4534,10 @@ impl AcpSessionSlot {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
+                    if let Some(replay) = self.replay_buffer.as_mut() {
+                        replay.current_mode_id = Some(mode_id.to_owned());
+                        return;
+                    }
                     self.current_mode_id = Some(mode_id.to_owned());
                     self.emit(AgentEvent::ModeChanged {
                         mode_id: mode_id.to_owned(),
@@ -5467,11 +5639,15 @@ impl AcpSessionSlot {
         }
     }
 
-    fn apply_config_options(&mut self, value: &Value) -> bool {
+    fn apply_config_options(&mut self, value: &Value) -> ConfigOptionsApplyResult {
         let Some(options_array) = value.as_array() else {
-            return false;
+            return ConfigOptionsApplyResult::default();
         };
+        let had_model_config = self.model_config_id.is_some();
+        let had_mode_config = self.mode_config_id.is_some();
         let mut found_model = false;
+        let mut found_thinking = false;
+        let mut found_mode = false;
         self.extra_config_options.clear();
 
         for option in options_array {
@@ -5506,6 +5682,7 @@ impl AcpSessionSlot {
             } else if category == Some("thought_level")
                 || matches!(id, "thought_level" | "reasoning_effort" | "thinking_level")
             {
+                found_thinking = true;
                 self.thinking_config_id = Some(id.to_owned());
                 self.thinking_level_choices = parse_config_choices(choices);
                 self.thinking_levels = self
@@ -5515,6 +5692,7 @@ impl AcpSessionSlot {
                     .collect();
                 self.current_thinking_level = current_value;
             } else if category == Some("mode") || id == "mode" {
+                found_mode = true;
                 self.mode_config_id = Some(id.to_owned());
                 self.modes = parse_config_modes(choices);
                 self.current_mode_id = current_value;
@@ -5546,7 +5724,29 @@ impl AcpSessionSlot {
             }
         }
 
-        found_model
+        if !found_thinking {
+            self.thinking_config_id = None;
+            self.thinking_levels.clear();
+            self.thinking_level_choices.clear();
+            self.current_thinking_level = None;
+        }
+        if !found_mode && had_mode_config {
+            self.mode_config_id = None;
+            self.modes.clear();
+            self.current_mode_id = None;
+        }
+        if !found_model && had_model_config {
+            self.model_config_id = None;
+            self.models.clear();
+            self.current_model = None;
+        }
+
+        ConfigOptionsApplyResult {
+            applied: true,
+            found_model,
+            found_thinking,
+            found_mode,
+        }
     }
 
     fn apply_legacy_modes(&mut self, modes_obj: &Value) {
@@ -5792,6 +5992,7 @@ fn apply_subagent_config_options(info: &mut SubagentInfo, value: &Value) -> bool
         return false;
     };
     let mut changed = false;
+    let mut found_thinking = false;
     for option in options_array {
         let Some(id) = option.get("id").and_then(Value::as_str) else {
             continue;
@@ -5826,11 +6027,16 @@ fn apply_subagent_config_options(info: &mut SubagentInfo, value: &Value) -> bool
         } else if category == Some("thought_level")
             || matches!(id, "thought_level" | "reasoning_effort" | "thinking_level")
         {
+            found_thinking = true;
             if info.thinking_level != current_value {
                 info.thinking_level = current_value;
                 changed = true;
             }
         }
+    }
+    if !found_thinking && info.thinking_level.is_some() {
+        info.thinking_level = None;
+        changed = true;
     }
     changed
 }

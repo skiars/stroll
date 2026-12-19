@@ -1165,7 +1165,9 @@ for raw in sys.stdin.buffer:
             })
             .unwrap();
         recv_until(&events, Duration::from_secs(5), |ev| match ev {
-            AgentEvent::ThinkingLevelChanged { level } if level == "high" => Some(()),
+            AgentEvent::ThinkingLevelChanged { level } if level.as_deref() == Some("high") => {
+                Some(())
+            }
             _ => None,
         });
 
@@ -1972,7 +1974,9 @@ for raw in sys.stdin.buffer:
             })
             .unwrap();
         recv_until(&events, Duration::from_secs(5), |ev| match ev {
-            AgentEvent::ThinkingLevelChanged { level } if level == "high" => Some(()),
+            AgentEvent::ThinkingLevelChanged { level } if level.as_deref() == Some("high") => {
+                Some(())
+            }
             _ => None,
         });
 
@@ -10150,5 +10154,804 @@ for line in sys.stdin:
         }
 
         driver.send(AgentCommand::Shutdown).unwrap();
+    }
+
+    #[test]
+    fn acp_dynamic_config_options_orchestrator_sequencing_rollback_fork_and_replay() {
+        use crate::agent::protocol::AgentDriver as _;
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let log_path = dir.path().join("dynamic-acp.jsonl");
+        let script_path = write_python_script(
+            dir.path(),
+            "mock_dynamic_acp.py",
+            r#"#!/usr/bin/env python3
+import json
+import os
+import sys
+
+log_path = os.environ["MOCK_DYNAMIC_ACP_LOG"]
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def log(obj):
+    with open(log_path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(obj) + "\n")
+
+MODEL_OPTIONS = [
+    {"value": "gemini-4-neon", "name": "Gemini Neon"},
+    {"value": "gemini-4-carbon", "name": "Gemini Carbon"},
+    {"value": "gemini-pro-orchestrator-neon", "name": "Orchestrator (Neon)"},
+    {"value": "claude-opus-5-5", "name": "Claude Opus 5.5"},
+]
+
+MODEL_THOUGHTS = {
+    "gemini-4-neon": (["low", "medium", "high", "xhigh"], "high"),
+    "gemini-4-carbon": (["low", "medium", "high"], "high"),
+    "gemini-pro-orchestrator-neon": ([], None),
+    "claude-opus-5-5": (["low", "medium", "high"], "medium"),
+}
+
+current_model = "gemini-4-neon"
+current_thought = "high"
+current_mode = "default"
+next_fork_id = 1
+
+def build_config_options(include_model=True):
+    opts = []
+    if include_model:
+        opts.append({
+            "id": "model",
+            "name": "Model",
+            "category": "model",
+            "type": "select",
+            "currentValue": current_model,
+            "options": MODEL_OPTIONS,
+        })
+    levels, _ = MODEL_THOUGHTS[current_model]
+    if levels:
+        opts.append({
+            "id": "thought_level",
+            "name": "Thinking Level",
+            "category": "thought_level",
+            "type": "select",
+            "currentValue": current_thought,
+            "options": [{"value": v, "name": v.title()} for v in levels],
+        })
+    opts.append({
+        "id": "mode",
+        "name": "Mode",
+        "category": "mode",
+        "type": "select",
+        "currentValue": current_mode,
+        "options": [
+            {"value": "default", "name": "Default"},
+            {"value": "plan", "name": "Plan"},
+        ],
+    })
+    return opts
+
+for raw in sys.stdin.buffer:
+    line = raw.decode("utf-8").rstrip("\r\n")
+    if not line:
+        continue
+    msg = json.loads(line)
+    log(msg)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+
+    if method == "initialize":
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "Mock Dynamic ACP", "version": "1.0"},
+                "agentCapabilities": {
+                    "loadSession": True,
+                    "sessionCapabilities": {"list": {}, "load": {}, "fork": {}},
+                },
+                "authMethods": [],
+            },
+        })
+    elif method == "session/new":
+        current_model = "gemini-4-neon"
+        current_thought = "high"
+        current_mode = "default"
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "sessionId": "dyn-1",
+                "configOptions": build_config_options(),
+            },
+        })
+    elif method == "session/load":
+        sid = params.get("sessionId")
+        # Replay emits a stale Neon config_option_update, while session/load result is Orchestrator.
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "config_option_update",
+                    "configOptions": [
+                        {
+                            "id": "model",
+                            "category": "model",
+                            "currentValue": "gemini-4-neon",
+                            "options": MODEL_OPTIONS,
+                        },
+                        {
+                            "id": "thought_level",
+                            "category": "thought_level",
+                            "currentValue": "xhigh",
+                            "options": [{"value": "xhigh", "name": "Extra"}],
+                        },
+                    ],
+                },
+            },
+        })
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "user_message_chunk",
+                    "content": {"type": "text", "text": "hello"},
+                },
+            },
+        })
+        current_model = "gemini-pro-orchestrator-neon"
+        current_thought = None
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "sessionId": sid,
+                "configOptions": build_config_options(),
+            },
+        })
+    elif method == "session/fork":
+        fid = f"fork-{next_fork_id}"
+        next_fork_id += 1
+        current_model = "gemini-pro-orchestrator-neon"
+        current_thought = None
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "sessionId": fid,
+                "configOptions": build_config_options(),
+            },
+        })
+    elif method == "session/set_config_option":
+        cid = params.get("configId")
+        val = params.get("value")
+        if cid == "model":
+            current_model = val
+            levels, default_level = MODEL_THOUGHTS[val]
+            current_thought = default_level
+            emit({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {"configOptions": build_config_options()},
+            })
+        elif cid == "thought_level":
+            levels, _ = MODEL_THOUGHTS[current_model]
+            if val not in levels or val == "reject-me":
+                emit({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {
+                        "code": -32602,
+                        "message": f'Thinking level "{val}" is not offered for model "{current_model}"',
+                    },
+                })
+            else:
+                current_thought = val
+                # Intentionally omit "model" to test that config_updated is still recognized.
+                emit({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {"configOptions": build_config_options(include_model=False)},
+                })
+        elif cid == "mode":
+            if val == "bad-mode":
+                emit({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32602, "message": "Invalid mode"},
+                })
+            else:
+                current_mode = val
+                emit({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {"configOptions": build_config_options()},
+                })
+    elif method == "session/prompt":
+        sid = params.get("sessionId")
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "subagent_update",
+                    "sessionId": "sub-1",
+                    "parentSessionId": sid,
+                    "state": {"state": "running"},
+                    "configOptions": [
+                        {
+                            "id": "model",
+                            "category": "model",
+                            "currentValue": "gemini-4-neon",
+                            "options": MODEL_OPTIONS,
+                        },
+                        {
+                            "id": "thought_level",
+                            "category": "thought_level",
+                            "currentValue": "high",
+                            "options": [{"value": "high", "name": "High"}],
+                        },
+                    ],
+                },
+            },
+        })
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sub-1",
+                "update": {
+                    "sessionUpdate": "config_option_update",
+                    "configOptions": [
+                        {
+                            "id": "model",
+                            "category": "model",
+                            "currentValue": "gemini-pro-orchestrator-neon",
+                            "options": MODEL_OPTIONS,
+                        },
+                    ],
+                },
+            },
+        })
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"stopReason": "end_turn"},
+        })
+"#,
+        );
+        let mut env = BTreeMap::new();
+        env.insert(
+            "MOCK_DYNAMIC_ACP_LOG".into(),
+            log_path.to_string_lossy().into_owned(),
+        );
+        let driver = AcpDriver::start(
+            AgentEndpoint::Local,
+            AgentLaunch {
+                profile: AgentProfile {
+                    id: "dyn-acp".into(),
+                    label: "Dynamic ACP".into(),
+                    protocol: AgentProtocol::Acp,
+                    command: script_path.to_string_lossy().into_owned(),
+                    args: Vec::new(),
+                    env,
+                },
+                cwd: repo.clone(),
+                repository: repo.clone(),
+                session_path: None,
+            },
+        )
+        .unwrap();
+        let events = driver.events();
+
+        // Ready on Neon with thought_level = high
+        let ready = recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready {
+                state,
+                thinking_levels,
+                ..
+            } => Some((state.clone(), thinking_levels.clone())),
+            _ => None,
+        });
+        assert_eq!(ready.0.thinking_level.as_deref(), Some("high"));
+        assert_eq!(ready.1, vec!["low", "medium", "high", "xhigh"]);
+
+        // 1. Switch to Orchestrator and immediately queue SetThinkingLevel("low") behind it.
+        //    It must be deferred and dropped with NO error and NO thought_level RPC sent.
+        driver
+            .send(AgentCommand::SetModel {
+                provider: String::new(),
+                model_id: "gemini-pro-orchestrator-neon".into(),
+            })
+            .unwrap();
+        driver
+            .send(AgentCommand::SetThinkingLevel {
+                level: "low".into(),
+            })
+            .unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::ThinkingLevelChanged { level: None } => Some(()),
+            _ => None,
+        });
+        let levels = recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::ThinkingLevelsUpdated(levels) => Some(levels.clone()),
+            _ => None,
+        });
+        assert!(levels.is_empty());
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::CapabilitiesUpdated(caps) if !caps.supports_thinking_level => Some(()),
+            _ => None,
+        });
+
+        // 2. Sending SetThinkingLevel while on Orchestrator must NOT hit upstream.
+        driver
+            .send(AgentCommand::SetThinkingLevel {
+                level: "high".into(),
+            })
+            .unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::ThinkingLevelChanged { level: None } => Some(()),
+            _ => None,
+        });
+
+        // 3. Switch to Carbon and immediately queue SetThinkingLevel("xhigh") behind it -> dropped.
+        driver
+            .send(AgentCommand::SetModel {
+                provider: String::new(),
+                model_id: "gemini-4-carbon".into(),
+            })
+            .unwrap();
+        driver
+            .send(AgentCommand::SetThinkingLevel {
+                level: "xhigh".into(),
+            })
+            .unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::ModelChanged { model: Some(m) } if m.id == "gemini-4-carbon" => Some(()),
+            _ => None,
+        });
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::ThinkingLevelChanged { level } if level.as_deref() == Some("high") => {
+                Some(())
+            }
+            _ => None,
+        });
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::CapabilitiesUpdated(caps) if caps.supports_thinking_level => Some(()),
+            _ => None,
+        });
+
+        // 4. Setting thought_level = "low" on Carbon returns configOptions WITHOUT "model" -> still updates.
+        driver
+            .send(AgentCommand::SetThinkingLevel {
+                level: "low".into(),
+            })
+            .unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::ThinkingLevelChanged { level } if level.as_deref() == Some("low") => {
+                Some(())
+            }
+            _ => None,
+        });
+
+        // 5. Rejected thought_level emits Error AND re-emits actual server state ("low").
+        driver
+            .send(AgentCommand::SetThinkingLevel {
+                level: "reject-me".into(),
+            })
+            .unwrap();
+        let err = recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Error(msg) => Some(msg.clone()),
+            _ => None,
+        });
+        assert!(err.contains("reject-me"), "unexpected error: {err}");
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::ThinkingLevelChanged { level } if level.as_deref() == Some("low") => {
+                Some(())
+            }
+            _ => None,
+        });
+
+        // 6. Subagent config_option_update omitting thought_level clears info.thinking_level to None.
+        driver
+            .send(AgentCommand::Prompt {
+                text: "spawn".into(),
+                delivery: DeliveryMode::Normal,
+                images: Vec::new(),
+            })
+            .unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::SubagentUpdated(info)
+                if info.session_id == "sub-1"
+                    && info
+                        .model
+                        .as_ref()
+                        .is_some_and(|m| m.id == "gemini-pro-orchestrator-neon")
+                    && info.thinking_level.is_none() =>
+            {
+                Some(())
+            }
+            _ => None,
+        });
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::AgentSettled { .. } => Some(()),
+            _ => None,
+        });
+
+        // 7. Fork clears stale thinking_level when forked session omits thought_level.
+        driver.send(AgentCommand::ForkSession).unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::SessionForked { session_id, .. } if session_id == "fork-1" => Some(()),
+            _ => None,
+        });
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::ThinkingLevelChanged { level: None } => Some(()),
+            _ => None,
+        });
+
+        // 8. session/load buffers stale replay config_option_update and lets result configOptions win.
+        driver
+            .send(AgentCommand::SwitchSession {
+                path: PathBuf::from("loaded-orch"),
+            })
+            .unwrap();
+        let loaded = recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready {
+                state,
+                thinking_levels,
+                ..
+            } if state.session_id.as_deref() == Some("loaded-orch") => {
+                Some((state.clone(), thinking_levels.clone()))
+            }
+            _ => None,
+        });
+        assert_eq!(
+            loaded.0.model.as_ref().map(|m| m.id.as_str()),
+            Some("gemini-pro-orchestrator-neon")
+        );
+        assert!(loaded.0.thinking_level.is_none());
+        assert!(loaded.1.is_empty());
+
+        // Confirm no invalid thought_level RPCs were ever sent for Orchestrator or Carbon xhigh.
+        let logged: Vec<Value> = fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .collect();
+        let bad_calls: Vec<&Value> = logged
+            .iter()
+            .filter(|v| {
+                v.get("method") == Some(&json!("session/set_config_option"))
+                    && v.pointer("/params/configId") == Some(&json!("thought_level"))
+                    && v.pointer("/params/value") == Some(&json!("xhigh"))
+            })
+            .collect();
+        assert!(bad_calls.is_empty(), "unexpected xhigh call: {bad_calls:?}");
+
+        driver.send(AgentCommand::Shutdown).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn acp_agy_proxy_syncs_config_cache_and_skips_stale_config_replay() {
+        struct ProxyStopGuard {
+            proxy_script: PathBuf,
+            socket_path: PathBuf,
+        }
+
+        impl Drop for ProxyStopGuard {
+            fn drop(&mut self) {
+                _ = Command::new("python3")
+                    .arg(&self.proxy_script)
+                    .arg("stop")
+                    .arg("--socket")
+                    .arg(&self.socket_path)
+                    .output();
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let proxy_log = dir.path().join("proxy-daemon.log");
+        let socket_path = dir.path().join("cfg.sock");
+        let proxy_script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/agy-acp-proxy.py");
+        let _guard = ProxyStopGuard {
+            proxy_script: proxy_script.clone(),
+            socket_path: socket_path.clone(),
+        };
+
+        let mock_agy = write_python_script(
+            dir.path(),
+            "mock_agy_cfg",
+            r#"#!/usr/bin/env python3
+import json
+import sys
+import threading
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+MODEL_OPTIONS = [
+    {"value": "gemini-4-neon", "name": "Gemini Neon"},
+    {"value": "gemini-pro-orchestrator-neon", "name": "Orchestrator (Neon)"},
+]
+AVAILABLE_MODELS = [
+    {"modelId": "gemini-4-neon-high", "name": "Gemini Neon (High)"},
+    {"modelId": "gemini-4-neon-low", "name": "Gemini Neon (Low)"},
+    {"modelId": "gemini-pro-orchestrator-neon", "name": "Orchestrator (Neon)"},
+]
+AVAILABLE_MODES = [
+    {"id": "default", "name": "Default"},
+    {"id": "plan", "name": "Plan"},
+]
+
+cur_model = "gemini-4-neon"
+cur_thought = "high"
+cur_mode = "default"
+turn_num = 0
+turn2_gate = threading.Event()
+
+def cfg_opts():
+    opts = [{"id": "model", "category": "model", "currentValue": cur_model, "options": MODEL_OPTIONS}]
+    if cur_model == "gemini-4-neon":
+        opts.append({
+            "id": "thought_level",
+            "category": "thought_level",
+            "currentValue": cur_thought,
+            "options": [{"value": "low", "name": "Low"}, {"value": "high", "name": "High"}],
+        })
+    opts.append({
+        "id": "mode",
+        "category": "mode",
+        "currentValue": cur_mode,
+        "options": [{"value": "default", "name": "Default"}, {"value": "plan", "name": "Plan"}],
+    })
+    return opts
+
+for raw in sys.stdin.buffer:
+    line = raw.decode("utf-8").rstrip("\r\n")
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+
+    if method == "initialize":
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "Antigravity ACP Server", "version": "1.6.1"},
+                "agentCapabilities": {
+                    "loadSession": True,
+                    "sessionCapabilities": {"list": {}, "load": {}, "close": {}},
+                    "_meta": {"antigravity": {"tier": True}},
+                },
+                "authMethods": [],
+            },
+        })
+    elif method == "session/new":
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "sessionId": "cfg-s1",
+                "models": {"availableModels": AVAILABLE_MODELS, "currentModelId": "gemini-4-neon-high"},
+                "modes": {"availableModes": AVAILABLE_MODES, "currentModeId": "default"},
+                "configOptions": cfg_opts(),
+            },
+        })
+    elif method == "session/set_config_option":
+        cid = params.get("configId")
+        val = params.get("value")
+        if cid == "model":
+            cur_model = val
+            cur_thought = "high" if val == "gemini-4-neon" else None
+        elif cid == "thought_level":
+            cur_thought = val
+        elif cid == "mode":
+            cur_mode = val
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": cfg_opts()}})
+    elif method == "session/prompt":
+        turn_num += 1
+        sid = params.get("sessionId")
+        if turn_num == 1:
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {"sessionUpdate": "config_option_update", "configOptions": cfg_opts()},
+                },
+            })
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "t1"}},
+                },
+            })
+            emit({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+        else:
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "t2"}},
+                },
+            })
+            def finish(rid=req_id):
+                turn2_gate.wait(timeout=5.0)
+                emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+            threading.Thread(target=finish, daemon=True).start()
+    elif method == "session/cancel":
+        turn2_gate.set()
+"#,
+        );
+
+        let spawn_proxy = || -> std::process::Child {
+            Command::new("python3")
+                .arg(&proxy_script)
+                .arg("attach")
+                .arg("--auto-start")
+                .arg("--socket")
+                .arg(&socket_path)
+                .arg("--log-file")
+                .arg(&proxy_log)
+                .arg("--cwd")
+                .arg(&repo)
+                .arg("--agy-cmd")
+                .arg(&mock_agy)
+                .arg("--")
+                .arg("acp")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
+
+        let send_json = |stdin: &mut std::process::ChildStdin, val: &Value| {
+            use std::io::Write as _;
+            writeln!(stdin, "{}", serde_json::to_string(val).unwrap()).unwrap();
+            stdin.flush().unwrap();
+        };
+
+        let recv_until_id =
+            |lines: &mut std::io::Lines<std::io::BufReader<std::process::ChildStdout>>,
+             target_id: u64|
+             -> (Value, Vec<Value>) {
+                let mut notifs = Vec::new();
+                for line in lines.by_ref() {
+                    let msg: Value = serde_json::from_str(&line.unwrap()).unwrap();
+                    if msg.get("id").and_then(Value::as_u64) == Some(target_id) {
+                        return (msg, notifs);
+                    }
+                    notifs.push(msg);
+                }
+                panic!("EOF waiting for id {target_id}");
+            };
+
+        // Client 1: run Turn 1 on Neon (emits config_option_update), then switch to Orchestrator + plan, then start Turn 2 and disconnect.
+        use std::io::BufRead as _;
+        let mut c1 = spawn_proxy();
+        let mut c1_in = c1.stdin.take().unwrap();
+        let mut c1_lines = std::io::BufReader::new(c1.stdout.take().unwrap()).lines();
+
+        send_json(
+            &mut c1_in,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1, "clientCapabilities": {}}}),
+        );
+        let _ = recv_until_id(&mut c1_lines, 1);
+
+        send_json(
+            &mut c1_in,
+            &json!({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": repo, "mcpServers": []}}),
+        );
+        let _ = recv_until_id(&mut c1_lines, 2);
+
+        send_json(
+            &mut c1_in,
+            &json!({"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": {"sessionId": "cfg-s1", "prompt": [{"type": "text", "text": "one"}]}}),
+        );
+        let _ = recv_until_id(&mut c1_lines, 3);
+
+        // Idle switches via session/set_config_option -> should sync legacy models & modes too.
+        send_json(
+            &mut c1_in,
+            &json!({"jsonrpc": "2.0", "id": 4, "method": "session/set_config_option", "params": {"sessionId": "cfg-s1", "configId": "model", "value": "gemini-pro-orchestrator-neon"}}),
+        );
+        let _ = recv_until_id(&mut c1_lines, 4);
+
+        send_json(
+            &mut c1_in,
+            &json!({"jsonrpc": "2.0", "id": 5, "method": "session/set_config_option", "params": {"sessionId": "cfg-s1", "configId": "mode", "value": "plan"}}),
+        );
+        let _ = recv_until_id(&mut c1_lines, 5);
+
+        send_json(
+            &mut c1_in,
+            &json!({"jsonrpc": "2.0", "id": 6, "method": "session/prompt", "params": {"sessionId": "cfg-s1", "prompt": [{"type": "text", "text": "two"}]}}),
+        );
+        // Wait for Turn 2 chunk before detaching.
+        for line in c1_lines.by_ref() {
+            let msg: Value = serde_json::from_str(&line.unwrap()).unwrap();
+            if msg.pointer("/params/update/content/text") == Some(&json!("t2")) {
+                break;
+            }
+        }
+        drop(c1_in);
+        drop(c1_lines);
+        let _ = c1.wait();
+
+        // Client 2: reconnect during Turn 2, verify no stale config_option_update is replayed, then cancel Turn 2 to receive last_session_result.
+        let mut c2 = spawn_proxy();
+        let mut c2_in = c2.stdin.take().unwrap();
+        let mut c2_lines = std::io::BufReader::new(c2.stdout.take().unwrap()).lines();
+
+        send_json(
+            &mut c2_in,
+            &json!({"jsonrpc": "2.0", "id": 10, "method": "initialize", "params": {"protocolVersion": 1, "clientCapabilities": {}}}),
+        );
+        let _ = recv_until_id(&mut c2_lines, 10);
+
+        send_json(
+            &mut c2_in,
+            &json!({"jsonrpc": "2.0", "id": 11, "method": "session/load", "params": {"sessionId": "cfg-s1", "cwd": repo, "mcpServers": []}}),
+        );
+        send_json(
+            &mut c2_in,
+            &json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": "cfg-s1"}}),
+        );
+        let (load_resp, notifs) = recv_until_id(&mut c2_lines, 11);
+
+        assert!(
+            !notifs.iter().any(|n| {
+                matches!(
+                    n.pointer("/params/update/sessionUpdate")
+                        .and_then(Value::as_str),
+                    Some("config_option_update" | "config_options_update" | "current_mode_update")
+                )
+            }),
+            "stale config/mode notification replayed: {notifs:?}"
+        );
+        assert_eq!(
+            load_resp.pointer("/result/models/currentModelId"),
+            Some(&json!("gemini-pro-orchestrator-neon"))
+        );
+        assert_eq!(
+            load_resp.pointer("/result/modes/currentModeId"),
+            Some(&json!("plan"))
+        );
+        let opts = load_resp
+            .pointer("/result/configOptions")
+            .and_then(Value::as_array)
+            .unwrap();
+        assert!(
+            !opts
+                .iter()
+                .any(|o| o.get("id") == Some(&json!("thought_level"))),
+            "expected no thought_level in last_session_result: {opts:?}"
+        );
+
+        drop(c2_in);
+        drop(c2_lines);
+        let _ = c2.wait();
     }
 }

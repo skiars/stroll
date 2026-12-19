@@ -633,7 +633,7 @@ pub(crate) enum AgentEvent {
         model: Option<AgentModelInfo>,
     },
     ThinkingLevelChanged {
-        level: String,
+        level: Option<String>,
     },
     ModelsUpdated(Vec<AgentModelInfo>),
     ThinkingLevelsUpdated(Vec<String>),

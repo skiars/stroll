@@ -18985,3 +18985,370 @@ args = ["--mode", "rpc"]
 
     Ok(())
 }
+
+#[test]
+fn agent_panel_dynamic_config_options_orchestrator_prefs_and_rollback() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(&root)?;
+    fs::write(root.join("README.md"), "# Demo\n")?;
+    init_git_repo(&root)?;
+
+    let acp_log = fixture.path().join("mock_agy_dyn.jsonl");
+    let script_path = fixture.path().join("mock_agy_dyn.py");
+    fs::write(
+        &script_path,
+        r#"#!/usr/bin/env python3
+import json
+import os
+import sys
+
+log_path = os.environ["MOCK_AGY_DYN_LOG"]
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def log(obj):
+    with open(log_path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(obj) + "\n")
+
+MODELS = [
+    {"value": "gemini-4-neon", "name": "Gemini Neon"},
+    {"value": "gemini-4-carbon", "name": "Gemini Carbon"},
+    {"value": "gemini-pro-orchestrator-neon", "name": "Orchestrator (Neon)"},
+    {"value": "claude-opus-5-5", "name": "Claude Opus 5.5"},
+]
+THOUGHTS = {
+    "gemini-4-neon": (["low", "medium", "high", "xhigh"], "high"),
+    "gemini-4-carbon": (["low", "medium", "high"], "high"),
+    "gemini-pro-orchestrator-neon": ([], None),
+    "claude-opus-5-5": (["low", "medium", "high"], "medium"),
+}
+
+cur_model = "gemini-4-neon"
+cur_thought = "high"
+reject_next_thought = False
+session_seq = 0
+
+def opts():
+    out = [{"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": cur_model, "options": MODELS}]
+    levels, _ = THOUGHTS[cur_model]
+    if levels:
+        out.append({
+            "id": "thought_level",
+            "name": "Thinking Level",
+            "category": "thought_level",
+            "type": "select",
+            "currentValue": cur_thought,
+            "options": [{"value": v, "name": v.title()} for v in levels],
+        })
+    return out
+
+for raw in sys.stdin.buffer:
+    line = raw.decode("utf-8").rstrip("\r\n")
+    if not line:
+        continue
+    msg = json.loads(line)
+    log(msg)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "Antigravity ACP Server", "version": "1.6.1"},
+                "agentCapabilities": {"loadSession": True, "sessionCapabilities": {"list": {}, "load": {}}},
+                "authMethods": [],
+            },
+        })
+    elif method == "session/new":
+        session_seq += 1
+        cur_model = "gemini-4-neon"
+        cur_thought = "high"
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"sessionId": f"s-{session_seq}", "configOptions": opts()},
+        })
+    elif method == "session/list":
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {"sessions": []}})
+    elif method == "session/set_config_option":
+        cid = params.get("configId")
+        val = params.get("value")
+        if cid == "model":
+            cur_model = val
+            _, cur_thought = THOUGHTS[val]
+            emit({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": opts()}})
+        elif cid == "thought_level":
+            levels, _ = THOUGHTS[cur_model]
+            if val not in levels or reject_next_thought or os.environ.get("REJECT_THOUGHT_FILE") and os.path.exists(os.environ["REJECT_THOUGHT_FILE"]):
+                emit({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32602, "message": f'Thinking level "{val}" is not offered for model "{cur_model}"'},
+                })
+            else:
+                cur_thought = val
+                emit({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": opts()}})
+"#,
+    )?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut perms = fs::metadata(&script_path)?.permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script_path, perms)?;
+    }
+
+    let reject_flag = fixture.path().join("reject_thought");
+    let config_toml = format!(
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"agy\"\n[agent.profiles.agy]\nlabel = \"Antigravity\"\nprotocol = \"acp\"\ncommand = {:?}\n[agent.profiles.agy.env]\nMOCK_AGY_DYN_LOG = {:?}\nREJECT_THOUGHT_FILE = {:?}\n",
+        script_path.to_string_lossy(),
+        acp_log.to_string_lossy(),
+        reject_flag.to_string_lossy(),
+    );
+    let config_path = fixture.path().join("config.toml");
+    fs::write(&config_path, &config_toml)?;
+    let state_dir = fixture.path().join("state");
+
+    let open_workspace = || -> Result<(TestAppContext, Entity<Workspace>, AnyWindowHandle)> {
+        let config = ConfigFile::load(Some(config_path.clone()));
+        let store = Arc::new(Store::new(state_dir.clone())?);
+        let mut app = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            crate::test_support::text_system(cfg!(target_os = "linux")),
+        );
+        app.update(|cx| {
+            gpui_component::init(cx);
+            crate::workspace::clipboard_images::init(cx);
+        });
+        let mut workspace = None;
+        let (_, mut visual) = app.add_window_view(|window, cx| {
+            let view = cx
+                .new(|cx| Workspace::with_config(store, config, WorkspaceView::Editor, window, cx));
+            workspace = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workspace = workspace.unwrap();
+        let handle = visual.update(|window, _| window.window_handle());
+        visual.simulate_resize(size(px(1100.), px(720.)));
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.open_repository(
+                    Location {
+                        root: root.clone(),
+                        file: None,
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        frame(&mut visual);
+        Ok((app, workspace, handle))
+    };
+
+    let (app, workspace, handle) = open_workspace()?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    // 1. Open agent panel on Neon -> thinking picker is visible.
+    visual.update(|window, cx| window.dispatch_action(Box::new(ToggleAgentPanel), cx));
+    wait(visual, "neon ready with thinking picker", |visual| {
+        visual.debug_bounds("agent-model-picker").is_some()
+            && visual.debug_bounds("agent-thinking-picker").is_some()
+            && visual.update(|_, cx| {
+                let ws = workspace.read(cx);
+                ws.agent_panel.snapshot.thinking_level.as_deref() == Some("high")
+                    && ws.agent_panel.capabilities.supports_thinking_level
+            })
+    })?;
+
+    // 2. Switch to Orchestrator -> thinking picker disappears and thinking_level clears.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.set_agent_model(
+                String::new(),
+                "gemini-pro-orchestrator-neon".into(),
+                window,
+                cx,
+            );
+        });
+    });
+    wait(visual, "orchestrator hides thinking picker", |visual| {
+        visual.debug_bounds("agent-thinking-picker").is_none()
+            && visual.update(|_, cx| {
+                let ws = workspace.read(cx);
+                ws.agent_panel
+                    .snapshot
+                    .model
+                    .as_ref()
+                    .map(|m| m.id.as_str())
+                    == Some("gemini-pro-orchestrator-neon")
+                    && ws.agent_panel.snapshot.thinking_level.is_none()
+                    && !ws.agent_panel.capabilities.supports_thinking_level
+                    && ws.agent_panel.last_error.is_none()
+            })
+    })?;
+
+    // 3. Guarded set_agent_thinking_level on Orchestrator is a no-op (no error, no RPC).
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.set_agent_thinking_level("low".into(), window, cx);
+        });
+    });
+    frame(visual);
+    visual.update(|_, cx| {
+        let ws = workspace.read(cx);
+        assert!(ws.agent_panel.snapshot.thinking_level.is_none());
+        assert!(ws.agent_panel.last_error.is_none());
+    });
+
+    // 4. Saved prefs (Orchestrator, low) restore cleanly on new session with no error.
+    visual.update(|_, cx| {
+        workspace.update(cx, |this, cx| {
+            this.save_agent_profile_preferences("agy", |prefs| {
+                prefs.model_provider = Some(String::new());
+                prefs.model_id = Some("gemini-pro-orchestrator-neon".into());
+                prefs.thinking_level = Some("low".into());
+            });
+            let _ = cx;
+        });
+    });
+    let new_btn = visual.debug_bounds("agent-new-session").unwrap();
+    visual.simulate_click(new_btn.center(), Modifiers::none());
+    wait(
+        visual,
+        "new session restores orchestrator without error",
+        |visual| {
+            visual.update(|_, cx| {
+                let ws = workspace.read(cx);
+                ws.agent_panel.snapshot.session_id.as_deref() == Some("s-2")
+                    && ws
+                        .agent_panel
+                        .snapshot
+                        .model
+                        .as_ref()
+                        .map(|m| m.id.as_str())
+                        == Some("gemini-pro-orchestrator-neon")
+                    && ws.agent_panel.snapshot.thinking_level.is_none()
+                    && ws.agent_panel.last_error.is_none()
+            })
+        },
+    )?;
+
+    // 5. Saved prefs (Claude Opus 5.5, high) on Neon-defaulting new session apply Claude AND then high.
+    visual.update(|_, cx| {
+        workspace.update(cx, |this, cx| {
+            this.save_agent_profile_preferences("agy", |prefs| {
+                prefs.model_provider = Some(String::new());
+                prefs.model_id = Some("claude-opus-5-5".into());
+                prefs.thinking_level = Some("high".into());
+            });
+            let _ = cx;
+        });
+    });
+    let new_btn = visual.debug_bounds("agent-new-session").unwrap();
+    visual.simulate_click(new_btn.center(), Modifiers::none());
+    wait(visual, "new session restores claude + high", |visual| {
+        visual.debug_bounds("agent-thinking-picker").is_some()
+            && visual.update(|_, cx| {
+                let ws = workspace.read(cx);
+                ws.agent_panel.snapshot.session_id.as_deref() == Some("s-3")
+                    && ws
+                        .agent_panel
+                        .snapshot
+                        .model
+                        .as_ref()
+                        .map(|m| m.id.as_str())
+                        == Some("claude-opus-5-5")
+                    && ws.agent_panel.snapshot.thinking_level.as_deref() == Some("high")
+                    && ws.agent_panel.last_error.is_none()
+            })
+    })?;
+
+    // 6. Saved prefs (Carbon, xhigh) restore cleanly without error.
+    visual.update(|_, cx| {
+        workspace.update(cx, |this, cx| {
+            this.save_agent_profile_preferences("agy", |prefs| {
+                prefs.model_provider = Some(String::new());
+                prefs.model_id = Some("gemini-4-carbon".into());
+                prefs.thinking_level = Some("xhigh".into());
+            });
+            let _ = cx;
+        });
+    });
+    let new_btn = visual.debug_bounds("agent-new-session").unwrap();
+    visual.simulate_click(new_btn.center(), Modifiers::none());
+    wait(
+        visual,
+        "new session restores carbon without xhigh error",
+        |visual| {
+            visual.update(|_, cx| {
+                let ws = workspace.read(cx);
+                ws.agent_panel.snapshot.session_id.as_deref() == Some("s-4")
+                    && ws
+                        .agent_panel
+                        .snapshot
+                        .model
+                        .as_ref()
+                        .map(|m| m.id.as_str())
+                        == Some("gemini-4-carbon")
+                    && ws.agent_panel.snapshot.thinking_level.as_deref() == Some("high")
+                    && ws.agent_panel.last_error.is_none()
+            })
+        },
+    )?;
+
+    // 7. RPC error on set_agent_thinking_level rolls back BOTH snapshot.thinking_level AND SQLite prefs.
+    visual.update(|_, cx| {
+        workspace.update(cx, |this, cx| {
+            this.save_agent_profile_preferences("agy", |prefs| {
+                prefs.thinking_level = Some("high".into());
+            });
+            let _ = cx;
+        });
+    });
+    fs::write(&reject_flag, "1")?;
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.set_agent_thinking_level("low".into(), window, cx);
+        });
+    });
+    wait(visual, "rejected thinking level rolled back", |visual| {
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            ws.agent_panel.last_error.is_some()
+                && ws.agent_panel.snapshot.thinking_level.as_deref() == Some("high")
+                && ws
+                    .store
+                    .agent_profile_preferences("agy")
+                    .ok()
+                    .flatten()
+                    .and_then(|p| p.thinking_level)
+                    .as_deref()
+                    == Some("high")
+        })
+    })?;
+
+    // Ensure no invalid thought_level=xhigh RPC was ever sent to Carbon.
+    let logged: Vec<serde_json::Value> = fs::read_to_string(&acp_log)?
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    assert!(
+        !logged.iter().any(|v| {
+            v.get("method") == Some(&serde_json::json!("session/set_config_option"))
+                && v.pointer("/params/configId") == Some(&serde_json::json!("thought_level"))
+                && v.pointer("/params/value") == Some(&serde_json::json!("xhigh"))
+        }),
+        "unexpected xhigh RPC sent: {logged:?}"
+    );
+
+    Ok(())
+}

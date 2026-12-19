@@ -724,7 +724,7 @@ impl PiSession {
             "thinking_level_changed" => {
                 if let Some(level) = record.get("level").and_then(Value::as_str) {
                     self.emit(AgentEvent::ThinkingLevelChanged {
-                        level: level.to_owned(),
+                        level: Some(level.to_owned()),
                     });
                 }
             }
@@ -941,9 +941,9 @@ impl PiSession {
                     self.emit(AgentEvent::ModelChanged {
                         model: snapshot.model,
                     });
-                    if let Some(level) = snapshot.thinking_level {
-                        self.emit(AgentEvent::ThinkingLevelChanged { level });
-                    }
+                    self.emit(AgentEvent::ThinkingLevelChanged {
+                        level: snapshot.thinking_level,
+                    });
                     self.emit(AgentEvent::RunStateChanged(run_state_from_flags(
                         snapshot.is_streaming,
                         snapshot.is_compacting,
@@ -1105,7 +1105,7 @@ impl PiSession {
                     self.emit(AgentEvent::Error(error.to_owned()));
                     return;
                 }
-                self.emit(AgentEvent::ThinkingLevelChanged { level });
+                self.emit(AgentEvent::ThinkingLevelChanged { level: Some(level) });
             }
             PendingKind::ForkMessages => {
                 if success && let Some(data) = data {

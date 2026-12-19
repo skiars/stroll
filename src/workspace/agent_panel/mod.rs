@@ -210,6 +210,65 @@ impl SubagentViewState {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PendingPrefRollbacks {
+    pub(crate) error_seen: bool,
+    pub(crate) model: Option<(String, Option<String>, Option<String>, String, String)>,
+    pub(crate) thinking_level: Option<(String, Option<String>, String)>,
+    pub(crate) mode_id: Option<(String, Option<String>, String)>,
+    pub(crate) config_options: HashMap<String, (String, Option<String>, String)>,
+}
+
+impl PendingPrefRollbacks {
+    fn is_empty(&self) -> bool {
+        self.model.is_none()
+            && self.thinking_level.is_none()
+            && self.mode_id.is_none()
+            && self.config_options.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.error_seen = false;
+        self.model = None;
+        self.thinking_level = None;
+        self.mode_id = None;
+        self.config_options.clear();
+    }
+
+    fn mark_error(&mut self) {
+        if !self.is_empty() {
+            self.error_seen = true;
+        }
+    }
+
+    fn clear_error_if_empty(&mut self) {
+        if self.is_empty() {
+            self.error_seen = false;
+        }
+    }
+}
+
+enum PrefRestoreOp {
+    Model {
+        profile_id: String,
+        provider: Option<String>,
+        model_id: Option<String>,
+    },
+    ThinkingLevel {
+        profile_id: String,
+        level: Option<String>,
+    },
+    ModeId {
+        profile_id: String,
+        mode_id: Option<String>,
+    },
+    ConfigOption {
+        profile_id: String,
+        config_id: String,
+        value: Option<String>,
+    },
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct IdleSwitchBackup {
     pub(crate) capabilities: AgentCapabilities,
@@ -235,6 +294,8 @@ pub(crate) struct IdleSwitchBackup {
     pub(crate) title_override: Option<String>,
     pub(crate) tool_repo_paths: HashMap<String, Vec<String>>,
     pub(crate) applied_prefs_mask: u8,
+    pub(crate) pref_model_in_flight: bool,
+    pub(crate) pending_pref_rollbacks: PendingPrefRollbacks,
     pub(crate) subagents: BTreeMap<String, SubagentViewState>,
     pub(crate) subagent_order: Vec<String>,
     pub(crate) focused_subagent_id: Option<String>,
@@ -269,6 +330,8 @@ pub(crate) struct BackgroundAgentSession {
     pub(crate) draft_text: String,
     pub(crate) draft_attachments: Vec<ContextAttachment>,
     pub(crate) applied_prefs_mask: u8,
+    pub(crate) pref_model_in_flight: bool,
+    pub(crate) pending_pref_rollbacks: PendingPrefRollbacks,
     pub(crate) abort_in_flight: bool,
     pub(crate) prompt_in_flight: bool,
     pub(crate) session_loading: bool,
@@ -724,6 +787,8 @@ pub(in crate::workspace) struct AgentPanelState {
     pub(crate) abort_in_flight: bool,
     pub(crate) prompt_in_flight: bool,
     pub(crate) applied_prefs_mask: u8,
+    pub(crate) pref_model_in_flight: bool,
+    pub(crate) pending_pref_rollbacks: PendingPrefRollbacks,
     pub(crate) last_submitted_draft: Option<(String, Vec<ContextAttachment>)>,
     pub(crate) prompt_history: Vec<String>,
     pub(crate) prompt_history_cursor: Option<usize>,
@@ -987,6 +1052,8 @@ impl AgentPanelState {
             abort_in_flight: false,
             prompt_in_flight: false,
             applied_prefs_mask: 0,
+            pref_model_in_flight: false,
+            pending_pref_rollbacks: PendingPrefRollbacks::default(),
             last_submitted_draft: None,
             prompt_history: Vec::new(),
             prompt_history_cursor: None,
@@ -1150,6 +1217,8 @@ impl AgentPanelState {
         self.abort_in_flight = false;
         self.prompt_in_flight = false;
         self.applied_prefs_mask = 0;
+        self.pref_model_in_flight = false;
+        self.pending_pref_rollbacks.clear();
         self.last_submitted_draft = None;
         self.prompt_history.clear();
         self.prompt_history_cursor = None;
@@ -3429,6 +3498,8 @@ impl Workspace {
             draft_text: root_draft_text.clone(),
             draft_attachments: root_draft_attachments.clone(),
             applied_prefs_mask: std::mem::take(&mut self.agent_panel.applied_prefs_mask),
+            pref_model_in_flight: std::mem::take(&mut self.agent_panel.pref_model_in_flight),
+            pending_pref_rollbacks: std::mem::take(&mut self.agent_panel.pending_pref_rollbacks),
             abort_in_flight: std::mem::take(&mut self.agent_panel.abort_in_flight),
             prompt_in_flight: std::mem::take(&mut self.agent_panel.prompt_in_flight),
             session_loading: std::mem::take(&mut self.agent_panel.session_loading),
@@ -3522,6 +3593,8 @@ impl Workspace {
         self.agent_panel.event_task = bg.event_task;
         self.agent_panel.active_session_key = bg.session_key;
         self.agent_panel.applied_prefs_mask = bg.applied_prefs_mask;
+        self.agent_panel.pref_model_in_flight = bg.pref_model_in_flight;
+        self.agent_panel.pending_pref_rollbacks = bg.pending_pref_rollbacks;
         self.agent_panel.abort_in_flight = bg.abort_in_flight;
         self.agent_panel.prompt_in_flight = bg.prompt_in_flight;
         self.agent_panel.session_loading = bg.session_loading;
@@ -4142,6 +4215,8 @@ impl Workspace {
                 title_override: self.agent_panel.title_override.clone(),
                 tool_repo_paths: self.agent_panel.tool_repo_paths.clone(),
                 applied_prefs_mask: self.agent_panel.applied_prefs_mask,
+                pref_model_in_flight: self.agent_panel.pref_model_in_flight,
+                pending_pref_rollbacks: self.agent_panel.pending_pref_rollbacks.clone(),
                 subagents: self.agent_panel.subagents.clone(),
                 subagent_order: self.agent_panel.subagent_order.clone(),
                 focused_subagent_id: self.agent_panel.focused_subagent_id.clone(),
@@ -5845,11 +5920,21 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let profile_id = self.active_agent_profile().id;
+        let prev = self.load_agent_profile_preferences(&profile_id);
         self.save_agent_profile_preferences(&profile_id, |prefs| {
             prefs.model_provider = Some(provider.clone());
             prefs.model_id = Some(model_id.clone());
         });
         self.agent_panel.applied_prefs_mask |= PREF_MODEL;
+        self.agent_panel.pref_model_in_flight = false;
+        self.agent_panel.pending_pref_rollbacks.error_seen = false;
+        self.agent_panel.pending_pref_rollbacks.model = Some((
+            profile_id,
+            prev.model_provider,
+            prev.model_id,
+            provider.clone(),
+            model_id.clone(),
+        ));
         if let Some(handle) = &self.agent_panel.active_handle {
             if let Err(error) = handle.driver.send(AgentCommand::SetModel {
                 provider: provider.clone(),
@@ -5877,11 +5962,30 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.agent_panel.capabilities.supports_thinking_level {
+            return;
+        }
+        let offered = !self.agent_panel.thinking_levels.is_empty()
+            || !self.agent_panel.thinking_level_choices.is_empty();
+        let valid = offered
+            && (self.agent_panel.thinking_levels.iter().any(|l| l == &level)
+                || self
+                    .agent_panel
+                    .thinking_level_choices
+                    .iter()
+                    .any(|c| c.value == level));
+        if !valid {
+            return;
+        }
         let profile_id = self.active_agent_profile().id;
+        let prev = self.load_agent_profile_preferences(&profile_id);
         self.save_agent_profile_preferences(&profile_id, |prefs| {
             prefs.thinking_level = Some(level.clone());
         });
         self.agent_panel.applied_prefs_mask |= PREF_THINKING;
+        self.agent_panel.pending_pref_rollbacks.error_seen = false;
+        self.agent_panel.pending_pref_rollbacks.thinking_level =
+            Some((profile_id, prev.thinking_level, level.clone()));
         if let Some(handle) = &self.agent_panel.active_handle {
             if let Err(error) = handle.driver.send(AgentCommand::SetThinkingLevel {
                 level: level.clone(),
@@ -5903,10 +6007,14 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let profile_id = self.active_agent_profile().id;
+        let prev = self.load_agent_profile_preferences(&profile_id);
         self.save_agent_profile_preferences(&profile_id, |prefs| {
             prefs.mode_id = Some(mode_id.clone());
         });
         self.agent_panel.applied_prefs_mask |= PREF_MODE;
+        self.agent_panel.pending_pref_rollbacks.error_seen = false;
+        self.agent_panel.pending_pref_rollbacks.mode_id =
+            Some((profile_id, prev.mode_id, mode_id.clone()));
         if let Some(handle) = &self.agent_panel.active_handle {
             if let Err(error) = handle.driver.send(AgentCommand::SetMode {
                 mode_id: mode_id.clone(),
@@ -5929,12 +6037,19 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let profile_id = self.active_agent_profile().id;
+        let prev = self.load_agent_profile_preferences(&profile_id);
+        let prev_value = prev.config_options.get(&config_id).cloned();
         self.save_agent_profile_preferences(&profile_id, |prefs| {
             prefs
                 .config_options
                 .insert(config_id.clone(), value.clone());
         });
         self.agent_panel.applied_prefs_mask |= PREF_CONFIG;
+        self.agent_panel.pending_pref_rollbacks.error_seen = false;
+        self.agent_panel
+            .pending_pref_rollbacks
+            .config_options
+            .insert(config_id.clone(), (profile_id, prev_value, value.clone()));
         if let Some(handle) = &self.agent_panel.active_handle {
             if let Err(error) = handle.driver.send(AgentCommand::SetConfigOption {
                 config_id: config_id.clone(),
@@ -5952,6 +6067,48 @@ impl Workspace {
         }
         self.focus_agent_composer(window, cx);
         cx.notify();
+    }
+
+    fn apply_pref_restore_op(&mut self, op: PrefRestoreOp) {
+        match op {
+            PrefRestoreOp::Model {
+                profile_id,
+                provider,
+                model_id,
+            } => {
+                self.save_agent_profile_preferences(&profile_id, |prefs| {
+                    prefs.model_provider = provider;
+                    prefs.model_id = model_id;
+                });
+            }
+            PrefRestoreOp::ThinkingLevel { profile_id, level } => {
+                self.save_agent_profile_preferences(&profile_id, |prefs| {
+                    prefs.thinking_level = level;
+                });
+            }
+            PrefRestoreOp::ModeId {
+                profile_id,
+                mode_id,
+            } => {
+                self.save_agent_profile_preferences(&profile_id, |prefs| {
+                    prefs.mode_id = mode_id;
+                });
+            }
+            PrefRestoreOp::ConfigOption {
+                profile_id,
+                config_id,
+                value,
+            } => {
+                self.save_agent_profile_preferences(&profile_id, |prefs| match value {
+                    Some(v) => {
+                        prefs.config_options.insert(config_id, v);
+                    }
+                    None => {
+                        prefs.config_options.remove(&config_id);
+                    }
+                });
+            }
+        }
     }
 
     fn apply_saved_preferences_if_needed(&mut self) {
@@ -5972,6 +6129,7 @@ impl Workspace {
             self.agent_panel.current_mode_id.as_deref(),
             &self.agent_panel.config_options,
             &mut self.agent_panel.applied_prefs_mask,
+            &mut self.agent_panel.pref_model_in_flight,
         );
     }
 
@@ -6000,6 +6158,7 @@ impl Workspace {
             bg.current_mode_id.as_deref(),
             &bg.config_options,
             &mut bg.applied_prefs_mask,
+            &mut bg.pref_model_in_flight,
         );
     }
 
@@ -7583,10 +7742,32 @@ impl Workspace {
                 self.maybe_run_pending_edit_cleanup(window, cx);
             }
             AgentEvent::ModelChanged { model } => {
+                if self.agent_panel.pref_model_in_flight {
+                    let profile_id = self.active_agent_profile().id;
+                    let prefs = self.load_agent_profile_preferences(&profile_id);
+                    if model
+                        .as_ref()
+                        .is_some_and(|m| prefs.model_id.as_deref() == Some(m.id.as_str()))
+                    {
+                        self.agent_panel.pref_model_in_flight = false;
+                    }
+                }
+                if let Some(op) = reconcile_model_rollback(
+                    &mut self.agent_panel.pending_pref_rollbacks,
+                    model.as_ref(),
+                ) {
+                    self.apply_pref_restore_op(op);
+                }
                 self.agent_panel.snapshot.model = model;
             }
             AgentEvent::ThinkingLevelChanged { level } => {
-                self.agent_panel.snapshot.thinking_level = Some(level);
+                if let Some(op) = reconcile_thinking_rollback(
+                    &mut self.agent_panel.pending_pref_rollbacks,
+                    level.as_deref(),
+                ) {
+                    self.apply_pref_restore_op(op);
+                }
+                self.agent_panel.snapshot.thinking_level = level;
             }
             AgentEvent::ModelsUpdated(models) => {
                 self.agent_panel.models = models;
@@ -7885,14 +8066,31 @@ impl Workspace {
                 modes,
                 current_mode_id,
             } => {
+                if let Some(op) = reconcile_mode_rollback(
+                    &mut self.agent_panel.pending_pref_rollbacks,
+                    current_mode_id.as_deref(),
+                ) {
+                    self.apply_pref_restore_op(op);
+                }
                 self.agent_panel.modes = modes;
                 self.agent_panel.current_mode_id = current_mode_id;
                 self.apply_saved_preferences_if_needed();
             }
             AgentEvent::ModeChanged { mode_id } => {
+                if let Some(op) = reconcile_mode_rollback(
+                    &mut self.agent_panel.pending_pref_rollbacks,
+                    Some(mode_id.as_str()),
+                ) {
+                    self.apply_pref_restore_op(op);
+                }
                 self.agent_panel.current_mode_id = Some(mode_id);
             }
             AgentEvent::ConfigOptionsUpdated(opts) => {
+                let ops =
+                    reconcile_config_rollbacks(&mut self.agent_panel.pending_pref_rollbacks, &opts);
+                for op in ops {
+                    self.apply_pref_restore_op(op);
+                }
                 self.agent_panel.config_options = opts;
                 self.apply_saved_preferences_if_needed();
             }
@@ -7940,6 +8138,8 @@ impl Workspace {
                         self.agent_panel.title_override = backup.title_override;
                         self.agent_panel.tool_repo_paths = backup.tool_repo_paths;
                         self.agent_panel.applied_prefs_mask = backup.applied_prefs_mask;
+                        self.agent_panel.pref_model_in_flight = backup.pref_model_in_flight;
+                        self.agent_panel.pending_pref_rollbacks = backup.pending_pref_rollbacks;
                         self.agent_panel.active_session_key = backup.active_session_key;
                         self.agent_panel.subagents = backup.subagents;
                         self.agent_panel.subagent_order = backup.subagent_order;
@@ -8261,6 +8461,8 @@ impl Workspace {
             }
             AgentEvent::Error(message) => {
                 self.agent_panel.session_loading = false;
+                self.agent_panel.pref_model_in_flight = false;
+                self.agent_panel.pending_pref_rollbacks.mark_error();
                 if let Some(ro) = &mut self.agent_panel.read_only_session {
                     ro.refreshing = false;
                 }
@@ -8314,6 +8516,7 @@ impl Workspace {
         let mut needs_rescan = false;
         let mut deleted_session_id: Option<(String, Option<String>)> = None;
         let mut index_bg_bump: Option<bool> = None;
+        let mut pref_restores: Vec<PrefRestoreOp> = Vec::new();
         let mut next_img_id = self.agent_panel.next_image_attachment_id;
         let mut bg_edit_cleanup: Option<(Option<PathBuf>, Option<String>)> = None;
 
@@ -8677,11 +8880,24 @@ impl Workspace {
                 index_bg_bump = Some(true);
             }
             AgentEvent::ModelChanged { model } => {
+                if bg.pref_model_in_flight {
+                    bg.pref_model_in_flight = false;
+                }
+                if let Some(op) =
+                    reconcile_model_rollback(&mut bg.pending_pref_rollbacks, model.as_ref())
+                {
+                    pref_restores.push(op);
+                }
                 bg.snapshot.model = model;
                 notify_workspace = true;
             }
             AgentEvent::ThinkingLevelChanged { level } => {
-                bg.snapshot.thinking_level = Some(level);
+                if let Some(op) =
+                    reconcile_thinking_rollback(&mut bg.pending_pref_rollbacks, level.as_deref())
+                {
+                    pref_restores.push(op);
+                }
+                bg.snapshot.thinking_level = level;
                 notify_workspace = true;
             }
             AgentEvent::ModelsUpdated(models) => {
@@ -8907,16 +9123,31 @@ impl Workspace {
                 modes,
                 current_mode_id,
             } => {
+                if let Some(op) = reconcile_mode_rollback(
+                    &mut bg.pending_pref_rollbacks,
+                    current_mode_id.as_deref(),
+                ) {
+                    pref_restores.push(op);
+                }
                 bg.modes = modes;
                 bg.current_mode_id = current_mode_id;
                 check_prefs = true;
                 notify_workspace = true;
             }
             AgentEvent::ModeChanged { mode_id } => {
+                if let Some(op) =
+                    reconcile_mode_rollback(&mut bg.pending_pref_rollbacks, Some(mode_id.as_str()))
+                {
+                    pref_restores.push(op);
+                }
                 bg.current_mode_id = Some(mode_id);
                 notify_workspace = true;
             }
             AgentEvent::ConfigOptionsUpdated(opts) => {
+                pref_restores.extend(reconcile_config_rollbacks(
+                    &mut bg.pending_pref_rollbacks,
+                    &opts,
+                ));
                 bg.config_options = opts;
                 check_prefs = true;
                 notify_workspace = true;
@@ -8968,6 +9199,8 @@ impl Workspace {
                         bg.title_override = backup.title_override;
                         bg.tool_repo_paths = backup.tool_repo_paths;
                         bg.applied_prefs_mask = backup.applied_prefs_mask;
+                        bg.pref_model_in_flight = backup.pref_model_in_flight;
+                        bg.pending_pref_rollbacks = backup.pending_pref_rollbacks;
                         bg.session_key = backup.active_session_key;
                         bg.subagents = backup.subagents;
                         bg.subagent_order = backup.subagent_order;
@@ -9091,6 +9324,8 @@ impl Workspace {
             }
             AgentEvent::Error(message) => {
                 bg.session_loading = false;
+                bg.pref_model_in_flight = false;
+                bg.pending_pref_rollbacks.mark_error();
                 bg.last_error = Some(message);
                 notify_workspace = true;
             }
@@ -9193,6 +9428,9 @@ impl Workspace {
         {
             self.session.agent_last_sessions.insert(profile_id, path);
             self.window_session.session_revision += 1;
+        }
+        for op in pref_restores {
+            self.apply_pref_restore_op(op);
         }
         if check_prefs {
             self.apply_saved_preferences_for_background(handle_id);
@@ -10506,6 +10744,114 @@ fn merge_agent_usage(prev: Option<&AgentUsage>, usage: AgentUsage) -> AgentUsage
 }
 
 #[allow(clippy::too_many_arguments)]
+fn reconcile_model_rollback(
+    rollbacks: &mut PendingPrefRollbacks,
+    model: Option<&AgentModelInfo>,
+) -> Option<PrefRestoreOp> {
+    let (profile_id, prev_provider, prev_model_id, attempted_provider, attempted_model_id) =
+        rollbacks.model.take()?;
+    let matches_attempted = model.is_some_and(|m| {
+        m.id == attempted_model_id
+            && (attempted_provider.is_empty() || m.provider == attempted_provider)
+    });
+    let restore = if !matches_attempted && rollbacks.error_seen {
+        Some(PrefRestoreOp::Model {
+            profile_id,
+            provider: prev_provider,
+            model_id: prev_model_id,
+        })
+    } else if !matches_attempted {
+        rollbacks.model = Some((
+            profile_id,
+            prev_provider,
+            prev_model_id,
+            attempted_provider,
+            attempted_model_id,
+        ));
+        None
+    } else {
+        None
+    };
+    rollbacks.clear_error_if_empty();
+    restore
+}
+
+fn reconcile_thinking_rollback(
+    rollbacks: &mut PendingPrefRollbacks,
+    level: Option<&str>,
+) -> Option<PrefRestoreOp> {
+    let (profile_id, prev_level, attempted_level) = rollbacks.thinking_level.take()?;
+    let matches_attempted = level == Some(attempted_level.as_str());
+    let restore = if !matches_attempted && rollbacks.error_seen {
+        Some(PrefRestoreOp::ThinkingLevel {
+            profile_id,
+            level: prev_level,
+        })
+    } else if !matches_attempted {
+        rollbacks.thinking_level = Some((profile_id, prev_level, attempted_level));
+        None
+    } else {
+        None
+    };
+    rollbacks.clear_error_if_empty();
+    restore
+}
+
+fn reconcile_mode_rollback(
+    rollbacks: &mut PendingPrefRollbacks,
+    mode_id: Option<&str>,
+) -> Option<PrefRestoreOp> {
+    let (profile_id, prev_mode_id, attempted_mode_id) = rollbacks.mode_id.take()?;
+    let matches_attempted = mode_id == Some(attempted_mode_id.as_str());
+    let restore = if !matches_attempted && rollbacks.error_seen {
+        Some(PrefRestoreOp::ModeId {
+            profile_id,
+            mode_id: prev_mode_id,
+        })
+    } else if !matches_attempted {
+        rollbacks.mode_id = Some((profile_id, prev_mode_id, attempted_mode_id));
+        None
+    } else {
+        None
+    };
+    rollbacks.clear_error_if_empty();
+    restore
+}
+
+fn reconcile_config_rollbacks(
+    rollbacks: &mut PendingPrefRollbacks,
+    options: &[AgentConfigOption],
+) -> Vec<PrefRestoreOp> {
+    if rollbacks.config_options.is_empty() {
+        return Vec::new();
+    }
+    let mut restores = Vec::new();
+    let error_seen = rollbacks.error_seen;
+    rollbacks
+        .config_options
+        .retain(|config_id, (profile_id, prev_value, attempted_value)| {
+            let current = options
+                .iter()
+                .find(|opt| opt.id == *config_id)
+                .map(|opt| opt.current_value.as_str());
+            if current == Some(attempted_value.as_str()) {
+                return false;
+            }
+            if error_seen {
+                restores.push(PrefRestoreOp::ConfigOption {
+                    profile_id: profile_id.clone(),
+                    config_id: config_id.clone(),
+                    value: prev_value.clone(),
+                });
+                return false;
+            }
+            true
+        });
+    rollbacks.clear_error_if_empty();
+    restores
+}
+
+#[allow(clippy::too_many_arguments)]
 fn apply_saved_preferences_with_mask(
     prefs: &AgentProfilePreferences,
     handle: &AgentSessionHandle,
@@ -10518,6 +10864,7 @@ fn apply_saved_preferences_with_mask(
     current_mode_id: Option<&str>,
     config_options: &[AgentConfigOption],
     applied_prefs_mask: &mut u8,
+    pref_model_in_flight: &mut bool,
 ) {
     if (*applied_prefs_mask & PREF_MODEL) == 0
         && capabilities.supports_model_selection
@@ -10539,15 +10886,23 @@ fn apply_saved_preferences_with_mask(
                     .as_ref()
                     .is_some_and(|cur| cur.id == target.id && cur.provider == target.provider);
                 if !matches_current {
-                    _ = handle.driver.send(AgentCommand::SetModel {
-                        provider: target.provider.clone(),
-                        model_id: target.id.clone(),
-                    });
+                    if handle
+                        .driver
+                        .send(AgentCommand::SetModel {
+                            provider: target.provider.clone(),
+                            model_id: target.id.clone(),
+                        })
+                        .is_ok()
+                    {
+                        *pref_model_in_flight = true;
+                    }
                 }
             }
         }
         *applied_prefs_mask |= PREF_MODEL;
     }
+
+    let model_pending = *pref_model_in_flight;
 
     if (*applied_prefs_mask & PREF_THINKING) == 0
         && capabilities.supports_thinking_level
@@ -10562,9 +10917,13 @@ fn apply_saved_preferences_with_mask(
                 _ = handle.driver.send(AgentCommand::SetThinkingLevel {
                     level: pref_level.to_owned(),
                 });
+                *applied_prefs_mask |= PREF_THINKING;
+            } else if !model_pending {
+                *applied_prefs_mask |= PREF_THINKING;
             }
+        } else {
+            *applied_prefs_mask |= PREF_THINKING;
         }
-        *applied_prefs_mask |= PREF_THINKING;
     }
 
     if (*applied_prefs_mask & PREF_MODE) == 0 && !modes.is_empty() {
@@ -10580,6 +10939,7 @@ fn apply_saved_preferences_with_mask(
     }
 
     if (*applied_prefs_mask & PREF_CONFIG) == 0 && !config_options.is_empty() {
+        let mut dispatched_all = true;
         for (config_id, pref_value) in &prefs.config_options {
             if let Some(opt) = config_options.iter().find(|opt| &opt.id == config_id)
                 && opt.options.iter().any(|choice| &choice.value == pref_value)
@@ -10589,9 +10949,13 @@ fn apply_saved_preferences_with_mask(
                     config_id: config_id.clone(),
                     value: pref_value.clone(),
                 });
+            } else {
+                dispatched_all = false;
             }
         }
-        *applied_prefs_mask |= PREF_CONFIG;
+        if !model_pending || prefs.config_options.is_empty() || dispatched_all {
+            *applied_prefs_mask |= PREF_CONFIG;
+        }
     }
 }
 
