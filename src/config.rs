@@ -730,41 +730,51 @@ impl Config {
                 t!("config.invalid_lsp_command", key = key)
             );
         }
-        ensure!(
-            !self.agent.default.trim().is_empty() && !self.agent.default.contains(char::is_control),
-            "agent.default must not be empty or contain control characters"
-        );
-        for (key, profile) in &self.agent.profiles {
-            ensure!(
-                !key.trim().is_empty() && !key.contains(char::is_control),
-                "agent.profiles keys must not be empty or contain control characters"
-            );
-            ensure!(
-                !profile.id.contains(char::is_control)
-                    && !profile.label.contains(char::is_control)
-                    && !profile.command.contains(char::is_control),
-                "agent.profiles.{key} contains control characters"
-            );
-            ensure!(
-                key == "pi" || !profile.command.trim().is_empty(),
-                "agent.profiles.{key}.command must not be empty"
-            );
-            ensure!(
-                profile.args.iter().all(|arg| !arg.contains('\0')),
-                "agent.profiles.{key}.args must not contain NUL bytes"
-            );
-            ensure!(
-                profile.env.iter().all(|(env_key, env_value)| {
-                    !env_key.is_empty()
-                        && !env_key.contains(['=', '\0'])
-                        && !env_key.contains(char::is_control)
-                        && !env_value.contains('\0')
-                }),
-                "agent.profiles.{key}.env contains an invalid environment entry"
-            );
-        }
+        validate_agent_default(&self.agent.default)?;
+        validate_agent_profiles(&self.agent.profiles)?;
         Ok(())
     }
+}
+
+fn validate_agent_default(default: &str) -> Result<()> {
+    ensure!(
+        !default.trim().is_empty() && !default.contains(char::is_control),
+        "agent.default must not be empty or contain control characters"
+    );
+    Ok(())
+}
+
+fn validate_agent_profiles(profiles: &BTreeMap<String, crate::agent::AgentProfile>) -> Result<()> {
+    for (key, profile) in profiles {
+        ensure!(
+            !key.trim().is_empty() && !key.contains(char::is_control),
+            "agent.profiles keys must not be empty or contain control characters"
+        );
+        ensure!(
+            !profile.id.contains(char::is_control)
+                && !profile.label.contains(char::is_control)
+                && !profile.command.contains(char::is_control),
+            "agent.profiles.{key} contains control characters"
+        );
+        ensure!(
+            key == "pi" || !profile.command.trim().is_empty(),
+            "agent.profiles.{key}.command must not be empty"
+        );
+        ensure!(
+            profile.args.iter().all(|arg| !arg.contains('\0')),
+            "agent.profiles.{key}.args must not contain NUL bytes"
+        );
+        ensure!(
+            profile.env.iter().all(|(env_key, env_value)| {
+                !env_key.is_empty()
+                    && !env_key.contains(['=', '\0'])
+                    && !env_key.contains(char::is_control)
+                    && !env_value.contains('\0')
+            }),
+            "agent.profiles.{key}.env contains an invalid environment entry"
+        );
+    }
+    Ok(())
 }
 
 /// Owns the last successfully loaded configuration and the bytes it came from.
@@ -914,6 +924,36 @@ fn read_file(path: &Path) -> Result<Option<Vec<u8>>> {
             Err(error).with_context(|| t!("common.read_failed", path = path.display()).into_owned())
         }
     }
+}
+
+pub(crate) fn parse_remote_agent_config(bytes: &[u8]) -> Result<crate::agent::RemoteAgentConfig> {
+    #[derive(Deserialize)]
+    struct RawRemoteConfig {
+        #[serde(default)]
+        agent: Option<RawRemoteAgent>,
+    }
+
+    #[derive(Deserialize)]
+    struct RawRemoteAgent {
+        #[serde(default)]
+        default: Option<String>,
+        #[serde(default)]
+        profiles: BTreeMap<String, crate::agent::AgentProfile>,
+    }
+
+    let source = std::str::from_utf8(bytes)?;
+    let raw: RawRemoteConfig = toml_edit::de::from_str(source)?;
+    let Some(agent) = raw.agent else {
+        return Ok(crate::agent::RemoteAgentConfig::default());
+    };
+    if let Some(default) = &agent.default {
+        validate_agent_default(default)?;
+    }
+    validate_agent_profiles(&agent.profiles)?;
+    Ok(crate::agent::RemoteAgentConfig {
+        default: agent.default,
+        profiles: agent.profiles,
+    })
 }
 
 fn decode(bytes: &[u8]) -> Result<Config> {
@@ -1594,6 +1634,55 @@ PI_LOG = "1"
             "[agent.profiles.bad_env]\ncommand = \"pi\"\n[agent.profiles.bad_env.env]\n\"A=B\" = \"1\"\n",
         ] {
             assert!(decode(invalid.as_bytes()).is_err(), "{invalid}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn parse_remote_agent_config_parses_valid_and_rejects_invalid() -> Result<()> {
+        // Missing [agent] section returns empty RemoteAgentConfig with omitted default.
+        let no_agent = parse_remote_agent_config(b"[editor]\nfont_size = 18\n")?;
+        assert_eq!(no_agent, crate::agent::RemoteAgentConfig::default());
+
+        // [agent] without explicit default keeps default as None and ignores font_size & unrelated sections.
+        let omitted_default = parse_remote_agent_config(
+            br#"version = 1
+[editor]
+font_size = 20
+
+[agent]
+font_size = 24
+
+[agent.profiles.remote_codex]
+label = "Remote Codex"
+protocol = "acp"
+command = "codex-acp"
+"#,
+        )?;
+        assert_eq!(omitted_default.default, None);
+        assert_eq!(omitted_default.profiles.len(), 1);
+        assert_eq!(
+            omitted_default.profiles["remote_codex"].command,
+            "codex-acp"
+        );
+
+        // Explicit default = "pi" is preserved distinctly from omitted default.
+        let explicit_pi = parse_remote_agent_config(b"[agent]\ndefault = \"pi\"\n")?;
+        assert_eq!(explicit_pi.default.as_deref(), Some("pi"));
+        assert!(explicit_pi.profiles.is_empty());
+
+        // Invalid profiles or defaults are rejected cleanly.
+        for invalid in [
+            "[agent]\ndefault = \"\"\n",
+            "[agent]\ndefault = \"bad\\u0000id\"\n",
+            "[agent.profiles.empty_cmd]\nprotocol = \"acp\"\ncommand = \"\"\n",
+            "[agent.profiles.ctrl]\ncommand = \"pi\\n\"\n",
+            "[agent.profiles.bad_env]\ncommand = \"pi\"\n[agent.profiles.bad_env.env]\n\"A=B\" = \"1\"\n",
+        ] {
+            assert!(
+                parse_remote_agent_config(invalid.as_bytes()).is_err(),
+                "{invalid}"
+            );
         }
         Ok(())
     }

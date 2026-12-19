@@ -194,7 +194,7 @@ impl Workspace {
         let running = self.agent_panel.any_session_running();
         let attention = self.agent_panel.any_session_needs_attention();
         let active_profile = self.active_agent_profile();
-        let profiles = self.config.current().agent.effective_profiles();
+        let profiles = self.effective_agent_settings().effective_profiles();
         let workspace = cx.weak_entity();
         let expanded = self.session.agent_expanded == Some(true);
         let renaming = self.agent_panel.renaming_session;

@@ -32,7 +32,7 @@ use base64::Engine as _;
 use crate::{
     agent::{
         AgentEndpoint, AgentLaunch, AgentProbeResult, AgentProfile, AgentProtocol,
-        AgentSessionHandle, AgentSessionSummary, ProjectAgentHub,
+        AgentSessionHandle, AgentSessionSummary, AgentSettings, ProjectAgentHub,
         protocol::{
             AgentCapabilities, AgentCommand, AgentCommandInfo, AgentConfigChoice,
             AgentConfigOption, AgentEvent, AgentImage, AgentModeInfo, AgentModelInfo,
@@ -646,6 +646,7 @@ pub(in crate::workspace) struct AgentPanelState {
     pub(crate) probing: bool,
     pub(crate) remote_unsupported: bool,
     pub(crate) remote_disconnected: bool,
+    pub(crate) remote_agent_config: Option<crate::agent::RemoteAgentConfig>,
     pub(crate) probed_project_key: Option<PathBuf>,
     pub(crate) probed_remote: Option<bool>,
 
@@ -916,6 +917,7 @@ impl AgentPanelState {
             probing: false,
             remote_unsupported: false,
             remote_disconnected: false,
+            remote_agent_config: None,
             probed_project_key: None,
             probed_remote: None,
             sessions: Vec::new(),
@@ -1342,8 +1344,45 @@ impl Workspace {
         }
     }
 
+    fn remote_agent_config(&self) -> Option<&crate::agent::RemoteAgentConfig> {
+        let repo = self.repository.as_ref()?;
+        if repo.ssh.is_none() {
+            return None;
+        }
+        self.agent_panel
+            .remote_agent_config
+            .as_ref()
+            .or(repo.remote_agent_config.as_ref())
+    }
+
+    pub(in crate::workspace) fn effective_agent_settings(&self) -> AgentSettings {
+        let local = &self.config.current().agent;
+        match self.remote_agent_config() {
+            Some(remote) => local.for_remote(remote),
+            None => local.clone(),
+        }
+    }
+
+    fn invalidate_acp_pool_for_profiles(
+        &self,
+        endpoint_key: &crate::agent::acp::AcpEndpointKey,
+        profiles: &[AgentProfile],
+    ) {
+        let acp_configs: Vec<_> = profiles
+            .iter()
+            .filter(|profile| profile.protocol == AgentProtocol::Acp)
+            .map(|profile| (&profile.command, &profile.args, &profile.env))
+            .collect();
+        self.agent_panel.hub.acp_pool().invalidate_matching(|key| {
+            key.endpoint == *endpoint_key
+                && !acp_configs.iter().any(|(cmd, args, env)| {
+                    key.command == **cmd && key.args == **args && key.env == **env
+                })
+        });
+    }
+
     pub(in crate::workspace) fn active_agent_profile(&self) -> AgentProfile {
-        let settings = &self.config.current().agent;
+        let settings = self.effective_agent_settings();
         self.session
             .agent_profile
             .as_deref()
@@ -2085,6 +2124,7 @@ impl Workspace {
             self.agent_panel.probed_remote = None;
             self.agent_panel.remote_unsupported = false;
             self.agent_panel.remote_disconnected = false;
+            self.agent_panel.remote_agent_config = None;
             let default_langs =
                 crate::language::resources::LanguageResources::installed().code_languages();
             self.agent_panel.transcript_view.update(cx, |view, cx| {
@@ -2145,9 +2185,11 @@ impl Workspace {
         if let Some(ssh) = &repo.ssh {
             self.agent_panel.remote_unsupported = !ssh.supports_agent();
             self.agent_panel.remote_disconnected = ssh.failure().is_some();
+            self.agent_panel.remote_agent_config = repo.remote_agent_config.clone();
         } else {
             self.agent_panel.remote_unsupported = false;
             self.agent_panel.remote_disconnected = false;
+            self.agent_panel.remote_agent_config = None;
         }
 
         if same_project && self.agent_panel.active_handle.is_none() {
@@ -2169,17 +2211,18 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let profiles = self.config.current().agent.effective_profiles();
-        let acp_configs: Vec<_> = profiles
-            .iter()
-            .filter(|profile| profile.protocol == AgentProtocol::Acp)
-            .map(|profile| (&profile.command, &profile.args, &profile.env))
-            .collect();
-        self.agent_panel.hub.acp_pool().invalidate_matching(|key| {
-            !acp_configs.iter().any(|(cmd, args, env)| {
-                key.command == **cmd && key.args == **args && key.env == **env
+        let settings = self.effective_agent_settings();
+        let profiles = settings.effective_profiles();
+        let endpoint_key = self
+            .repository
+            .as_ref()
+            .map(|repo| {
+                crate::agent::acp::AcpEndpointKey::from_endpoint(&AgentEndpoint::from_repository(
+                    repo,
+                ))
             })
-        });
+            .unwrap_or(crate::agent::acp::AcpEndpointKey::Local);
+        self.invalidate_acp_pool_for_profiles(&endpoint_key, &profiles);
 
         let selected_deleted = self
             .session
@@ -2187,7 +2230,7 @@ impl Workspace {
             .as_deref()
             .is_some_and(|id| !profiles.iter().any(|profile| profile.id == id));
         if selected_deleted {
-            let default_id = self.config.current().agent.default_profile().id;
+            let default_id = settings.default_profile().id;
             let had_active = self.agent_panel.active_handle.is_some();
             if !self.agent_panel.session_is_fresh_empty_acp
                 && let Some(current_profile_id) = self
@@ -2467,20 +2510,48 @@ impl Workspace {
             }
         }
         let endpoint = AgentEndpoint::from_repository(&repo);
-        let profiles = self.config.current().agent.effective_profiles();
+        let endpoint_key = crate::agent::acp::AcpEndpointKey::from_endpoint(&endpoint);
+        let local_agent_settings = self.config.current().agent.clone();
+        let fallback_remote_config = self.remote_agent_config().cloned();
         let project_key = ProjectAgentHub::project_key(&repo);
         let is_remote = repo.ssh.is_some();
 
         self.agent_panel.probing = true;
         self.agent_panel.probe_error = None;
         self.agent_panel.probe_task = cx.spawn_in(window, async move |workspace, cx| {
-            let result = cx
-                .background_spawn(async move { endpoint.probe_profiles(&profiles) })
+            let (refreshed_remote_config, result) = cx
+                .background_spawn(async move {
+                    let remote_config = match &endpoint {
+                        AgentEndpoint::Remote(ssh) => match ssh.remote_agent_config() {
+                            Ok(config) => config,
+                            Err(_) => fallback_remote_config,
+                        },
+                        AgentEndpoint::Local => None,
+                    };
+                    let settings = match &remote_config {
+                        Some(remote) => local_agent_settings.for_remote(remote),
+                        None => local_agent_settings,
+                    };
+                    let profiles = settings.effective_profiles();
+                    (remote_config, endpoint.probe_profiles(&profiles))
+                })
                 .await;
             _ = workspace.update_in(cx, |this, window, cx| {
+                let same_repo = this.repository.as_ref().is_some_and(|repo| {
+                    ProjectAgentHub::project_key(repo) == project_key
+                        && repo.ssh.is_some() == is_remote
+                });
+                if !same_repo {
+                    return;
+                }
                 this.agent_panel.probing = false;
                 this.agent_panel.probed_project_key = Some(project_key);
                 this.agent_panel.probed_remote = Some(is_remote);
+                if is_remote && this.agent_panel.remote_agent_config != refreshed_remote_config {
+                    this.agent_panel.remote_agent_config = refreshed_remote_config;
+                    let profiles = this.effective_agent_settings().effective_profiles();
+                    this.invalidate_acp_pool_for_profiles(&endpoint_key, &profiles);
+                }
                 match result {
                     Ok(probes) => {
                         this.agent_panel.probes = probes;
@@ -5005,7 +5076,7 @@ impl Workspace {
         }
 
         let target_profile =
-            profile_id.filter(|id| self.config.current().agent.profile(id).is_some());
+            profile_id.filter(|id| self.effective_agent_settings().profile(id).is_some());
         let profile_changed = target_profile
             .as_deref()
             .is_some_and(|id| self.active_agent_profile().id != id);

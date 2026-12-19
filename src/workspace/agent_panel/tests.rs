@@ -1395,12 +1395,14 @@ fn agent_panel_remote_ssh_never_falls_back_to_local() -> Result<()> {
     )?;
     fs::set_permissions(&login_shell, fs::Permissions::from_mode(0o755))?;
 
+    let missing_remote_config = fixture.path().join("missing-remote-config.toml");
     let wrapper = fixture.path().join("stroll-remote-wrap");
     fs::write(
         &wrapper,
         format!(
-            "#!/bin/sh\nexport SHELL=\"{}\"\nexec \"{}\" \"$@\"\n",
+            "#!/bin/sh\nexport SHELL=\"{}\"\nexport STROLL_CONFIG=\"{}\"\nexec \"{}\" \"$@\"\n",
             login_shell.display(),
+            missing_remote_config.display(),
             stroll_remote.display()
         ),
     )?;
@@ -18724,6 +18726,262 @@ fn agent_panel_form_draft_persists_across_session_switch_and_subagent_cancel() -
         c,
         AgentCommand::CancelSubagent { session_id } if session_id == "sub-1"
     )));
+
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn agent_panel_remote_ssh_loads_remote_agent_config() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fixture = tempfile::tempdir()?;
+    let raw_remote_repo = fixture.path().join("remote-repo");
+    let raw_local_repo = fixture.path().join("local-repo");
+    fs::create_dir_all(&raw_remote_repo)?;
+    fs::create_dir_all(&raw_local_repo)?;
+    fs::write(raw_remote_repo.join("README.md"), "# Remote\n")?;
+    fs::write(raw_local_repo.join("README.md"), "# Local\n")?;
+    init_git_repo(&raw_remote_repo)?;
+    init_git_repo(&raw_local_repo)?;
+    let remote_repo = raw_remote_repo.canonicalize()?;
+    let local_repo = raw_local_repo.canonicalize()?;
+
+    let stroll_remote = find_stroll_remote_binary()?;
+
+    let remote_log = fixture.path().join("remote-pi.jsonl");
+    let remote_mock_pi = write_mock_pi_script(fixture.path(), &remote_log, &remote_repo)?;
+    let remote_bin = fixture.path().join("remote-bin");
+    fs::create_dir_all(&remote_bin)?;
+    let remote_agent_exe = remote_bin.join("remote-pi-agent");
+    fs::copy(&remote_mock_pi, &remote_agent_exe)?;
+    fs::set_permissions(&remote_agent_exe, fs::Permissions::from_mode(0o755))?;
+
+    let login_shell = fixture.path().join("remote-login-sh");
+    fs::write(
+        &login_shell,
+        format!(
+            "#!/bin/sh\nexport PATH=\"{}:$PATH\"\nprintf '\\0stroll-env\\0'\nexec /usr/bin/env -0\n",
+            remote_bin.display()
+        ),
+    )?;
+    fs::set_permissions(&login_shell, fs::Permissions::from_mode(0o755))?;
+
+    let remote_config_path = fixture.path().join("remote-config.toml");
+    fs::write(
+        &remote_config_path,
+        r#"version = 1
+
+[agent]
+default = "remote_agent"
+font_size = 24
+
+[agent.profiles.remote_agent]
+label = "Remote Agent"
+protocol = "pi_rpc"
+command = "remote-pi-agent"
+args = ["--mode", "rpc"]
+"#,
+    )?;
+
+    let wrapper = fixture.path().join("stroll-remote-wrap");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nexport SHELL=\"{}\"\nexport STROLL_CONFIG=\"{}\"\nexec \"{}\" \"$@\"\n",
+            login_shell.display(),
+            remote_config_path.display(),
+            stroll_remote.display()
+        ),
+    )?;
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755))?;
+
+    let target = crate::remote::SshTarget {
+        host: "fixture".into(),
+        port: None,
+        path: remote_repo.clone(),
+    };
+    let ssh = crate::remote::SshSession::connect_test_helper_program(target.clone(), &wrapper)?;
+
+    let local_log = fixture.path().join("local-pi.jsonl");
+    let local_mock_pi = write_mock_pi_script(fixture.path(), &local_log, &local_repo)?;
+    let local_config_path = fixture.path().join("local-config.toml");
+    fs::write(
+        &local_config_path,
+        format!(
+            "[lsp]\nenabled = false\n[agent]\ndefault = \"local_only\"\nfont_size = 15\n[agent.profiles.local_only]\nlabel = \"Local Only\"\nprotocol = \"pi_rpc\"\ncommand = {:?}\nargs = [\"--mode\", \"rpc\"]\n",
+            local_mock_pi.to_string_lossy()
+        ),
+    )?;
+    let config = ConfigFile::load(Some(local_config_path));
+    let store = Arc::new(Store::new(fixture.path().join("state"))?);
+
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        crate::test_support::text_system(cfg!(target_os = "linux")),
+    );
+    app.update(|cx| {
+        gpui_component::init(cx);
+        crate::workspace::clipboard_images::init(cx);
+    });
+    let mut workspace = None;
+    let (_, visual) = app.add_window_view(|window, cx| {
+        let view =
+            cx.new(|cx| Workspace::with_config(store, config, WorkspaceView::Editor, window, cx));
+        workspace = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let workspace = workspace.unwrap();
+    let handle = visual.update(|window, _| window.window_handle());
+    visual.simulate_resize(size(px(1100.), px(720.)));
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.open_repository_with_ssh(
+                Location {
+                    root: target.locator(&remote_repo),
+                    file: None,
+                },
+                Some(ssh),
+                window,
+                cx,
+            );
+        });
+    });
+
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+    wait(visual, "remote repository loaded", |visual| {
+        visual.update(|_, cx| {
+            workspace
+                .read(cx)
+                .repository
+                .as_ref()
+                .is_some_and(|r| r.ssh.is_some())
+        })
+    })?;
+
+    visual.update(|window, cx| window.dispatch_action(Box::new(ToggleAgentPanel), cx));
+    wait(
+        visual,
+        "remote agent started from remote config",
+        |visual| {
+            visual.update(|_, cx| {
+                let ws = workspace.read(cx);
+                ws.agent_panel.active_handle.is_some()
+                    && matches!(ws.agent_panel.run_state, AgentRunState::Idle)
+            })
+        },
+    )?;
+
+    visual.update(|_, cx| {
+        let ws = workspace.read(cx);
+        let settings = ws.effective_agent_settings();
+        let profile_ids: Vec<String> = settings
+            .effective_profiles()
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        assert!(profile_ids.contains(&"pi".to_owned()), "{profile_ids:?}");
+        assert!(
+            profile_ids.contains(&"remote_agent".to_owned()),
+            "{profile_ids:?}"
+        );
+        assert!(
+            !profile_ids.contains(&"local_only".to_owned()),
+            "{profile_ids:?}"
+        );
+        assert_eq!(settings.font_size, 15.0);
+        assert_eq!(ws.active_agent_profile().id, "remote_agent");
+        assert_eq!(
+            ws.agent_panel
+                .active_handle
+                .as_ref()
+                .unwrap()
+                .profile
+                .command,
+            "remote-pi-agent"
+        );
+    });
+
+    // When remote omits agent.default, fall back to local agent.default if present in remote profiles.
+    fs::write(
+        &remote_config_path,
+        r#"version = 1
+
+[agent.profiles.local_only]
+label = "Remote Shared"
+protocol = "pi_rpc"
+command = "remote-pi-agent"
+args = ["--mode", "rpc"]
+"#,
+    )?;
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.refresh_agent_probes(window, cx);
+        });
+    });
+    wait(
+        visual,
+        "remote config refreshed without default",
+        |visual| {
+            visual.update(|_, cx| {
+                let ws = workspace.read(cx);
+                !ws.agent_panel.probing
+                    && ws
+                        .effective_agent_settings()
+                        .effective_profiles()
+                        .iter()
+                        .any(|p| p.id == "local_only")
+            })
+        },
+    )?;
+    visual.update(|_, cx| {
+        let ws = workspace.read(cx);
+        let settings = ws.effective_agent_settings();
+        assert_eq!(settings.default, "local_only");
+        assert_eq!(ws.active_agent_profile().id, "local_only");
+    });
+
+    // Switching back to a local repository restores local profiles.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.open_repository(
+                Location {
+                    root: local_repo.clone(),
+                    file: None,
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    wait(visual, "switched back to local repository", |visual| {
+        visual.update(|_, cx| {
+            workspace
+                .read(cx)
+                .repository
+                .as_ref()
+                .is_some_and(|r| r.ssh.is_none())
+        })
+    })?;
+    visual.update(|_, cx| {
+        let ws = workspace.read(cx);
+        let profile_ids: Vec<String> = ws
+            .effective_agent_settings()
+            .effective_profiles()
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        assert!(
+            profile_ids.contains(&"local_only".to_owned()),
+            "{profile_ids:?}"
+        );
+        assert!(
+            !profile_ids.contains(&"remote_agent".to_owned()),
+            "{profile_ids:?}"
+        );
+    });
 
     Ok(())
 }

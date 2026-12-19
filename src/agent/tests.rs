@@ -102,6 +102,105 @@ fn pi_sessions_root_respects_env_precedence() {
 }
 
 #[test]
+fn agent_settings_for_remote_replaces_profiles_and_resolves_default() {
+    let mut local = AgentSettings {
+        default: "local_only".into(),
+        font_size: 16.5,
+        profiles: BTreeMap::new(),
+    };
+    local.profiles.insert(
+        "local_only".into(),
+        AgentProfile {
+            id: "local_only".into(),
+            label: "Local Only".into(),
+            protocol: AgentProtocol::Acp,
+            command: "/local/bin/agent".into(),
+            ..Default::default()
+        },
+    );
+    local.profiles.insert(
+        "shared".into(),
+        AgentProfile {
+            id: "shared".into(),
+            label: "Local Shared".into(),
+            protocol: AgentProtocol::Acp,
+            command: "local-shared".into(),
+            ..Default::default()
+        },
+    );
+
+    // 1. Remote explicit default wins; local custom profiles are ignored; built-in pi is kept; local font_size preserved.
+    let mut remote_profiles = BTreeMap::new();
+    remote_profiles.insert(
+        "remote_acp".into(),
+        AgentProfile {
+            id: "remote_acp".into(),
+            label: "Remote ACP".into(),
+            protocol: AgentProtocol::Acp,
+            command: "remote-acp".into(),
+            ..Default::default()
+        },
+    );
+    remote_profiles.insert(
+        "pi".into(),
+        AgentProfile {
+            command: "/remote/bin/pi".into(),
+            ..Default::default()
+        },
+    );
+    let remote = super::RemoteAgentConfig {
+        default: Some("remote_acp".into()),
+        profiles: remote_profiles,
+    };
+    let resolved = local.for_remote(&remote);
+    assert_eq!(resolved.font_size, 16.5);
+    assert_eq!(resolved.default, "remote_acp");
+    assert!(resolved.profile("local_only").is_none());
+    assert!(resolved.profile("shared").is_none());
+    assert_eq!(resolved.profile("pi").unwrap().command, "/remote/bin/pi");
+    assert_eq!(
+        resolved.profile("remote_acp").unwrap().command,
+        "remote-acp"
+    );
+
+    // 2. Remote explicit default = "pi" takes priority even if local default exists in remote profiles.
+    let mut local_shared_default = local.clone();
+    local_shared_default.default = "shared".into();
+    let mut remote_with_shared = BTreeMap::new();
+    remote_with_shared.insert(
+        "shared".into(),
+        AgentProfile {
+            id: "shared".into(),
+            label: "Remote Shared".into(),
+            protocol: AgentProtocol::Acp,
+            command: "remote-shared".into(),
+            ..Default::default()
+        },
+    );
+    let explicit_pi_remote = super::RemoteAgentConfig {
+        default: Some("pi".into()),
+        profiles: remote_with_shared.clone(),
+    };
+    assert_eq!(
+        local_shared_default.for_remote(&explicit_pi_remote).default,
+        "pi"
+    );
+
+    // 3. When remote omits default, fall back to local default if present in remote profiles, else "pi".
+    let omitted_default_remote = super::RemoteAgentConfig {
+        default: None,
+        profiles: remote_with_shared,
+    };
+    assert_eq!(
+        local_shared_default
+            .for_remote(&omitted_default_remote)
+            .default,
+        "shared"
+    );
+    assert_eq!(local.for_remote(&omitted_default_remote).default, "pi");
+}
+
+#[test]
 fn list_pi_sessions_aggregates_and_sorts_across_worktrees() {
     let dir = tempfile::tempdir().unwrap();
     let sessions_root = dir.path().join("sessions");
@@ -2096,6 +2195,541 @@ while True:
             .err()
             .unwrap();
         assert!(err.to_string().contains("protocol version 58"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_agent_config_e2e_through_stroll_remote_binary() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let Some(stroll_remote) = find_stroll_remote_binary() else {
+            let status = Command::new("cargo")
+                .args([
+                    "build",
+                    "--locked",
+                    "--no-default-features",
+                    "--bin",
+                    "stroll-remote",
+                ])
+                .args(if cfg!(debug_assertions) {
+                    &[][..]
+                } else {
+                    &["--release"][..]
+                })
+                .status()
+                .unwrap();
+            assert!(status.success(), "building stroll-remote failed");
+            return remote_agent_config_e2e_through_stroll_remote_binary();
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("remote-repo");
+        fs::create_dir_all(&repo).unwrap();
+        let target = crate::remote::SshTarget {
+            host: "fixture".into(),
+            port: None,
+            path: repo.clone(),
+        };
+
+        // 1. When remote STROLL_CONFIG exists, SshSession::remote_agent_config() parses [agent].
+        let remote_config = dir.path().join("remote-config.toml");
+        fs::write(
+            &remote_config,
+            r#"version = 1
+[agent]
+default = "remote_acp"
+font_size = 24
+
+[agent.profiles.remote_acp]
+label = "Remote ACP"
+protocol = "acp"
+command = "remote-acp-bin"
+args = ["--stdio"]
+"#,
+        )
+        .unwrap();
+        let wrapper_with_config = dir.path().join("stroll-remote-with-config");
+        fs::write(
+            &wrapper_with_config,
+            format!(
+                "#!/bin/sh\nexport STROLL_CONFIG=\"{}\"\nexec \"{}\" \"$@\"\n",
+                remote_config.display(),
+                stroll_remote.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper_with_config, fs::Permissions::from_mode(0o755)).unwrap();
+        let ssh = crate::remote::SshSession::connect_test_helper_program(
+            target.clone(),
+            &wrapper_with_config,
+        )
+        .unwrap();
+        let loaded = ssh.remote_agent_config().unwrap().expect("supported");
+        assert_eq!(loaded.default.as_deref(), Some("remote_acp"));
+        assert_eq!(
+            loaded
+                .profiles
+                .get("remote_acp")
+                .map(|p| p.command.as_str()),
+            Some("remote-acp-bin")
+        );
+
+        // 2. When remote STROLL_CONFIG does not exist, returns Some(RemoteAgentConfig::default()).
+        let missing_config = dir.path().join("missing-config.toml");
+        let wrapper_missing = dir.path().join("stroll-remote-missing-config");
+        fs::write(
+            &wrapper_missing,
+            format!(
+                "#!/bin/sh\nexport STROLL_CONFIG=\"{}\"\nexec \"{}\" \"$@\"\n",
+                missing_config.display(),
+                stroll_remote.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper_missing, fs::Permissions::from_mode(0o755)).unwrap();
+        let ssh_missing = crate::remote::SshSession::connect_test_helper_program(
+            target.clone(),
+            &wrapper_missing,
+        )
+        .unwrap();
+        assert_eq!(
+            ssh_missing.remote_agent_config().unwrap(),
+            Some(crate::agent::RemoteAgentConfig::default())
+        );
+
+        // 3. When connected to an older helper rejecting Hello(REMOTE_AGENT_CONFIG_VERSION), returns None.
+        let mut old_helper = Command::new("python3");
+        old_helper.arg("-c").arg(
+            r#"import json, struct, sys
+reader = sys.stdin.buffer
+writer = sys.stdout.buffer
+while True:
+    hdr = reader.read(4)
+    if not hdr:
+        break
+    (n,) = struct.unpack(">I", hdr)
+    call = json.loads(reader.read(n))
+    req = call["request"]
+    if isinstance(req, dict) and "Hello" in req:
+        ver = req["Hello"]
+        if ver >= 60:
+            reply = {"Err": "SSH workspace protocol version mismatch"}
+        else:
+            reply = {"Ok": ver}
+    else:
+        reply = {"Err": f"Unexpected request {req}"}
+    out = json.dumps({"id": call["id"], "result": reply}).encode()
+    writer.write(struct.pack(">I", len(out)) + out)
+    writer.flush()
+"#,
+        );
+        let old_ssh = crate::remote::SshSession::connect_test_helper(target, old_helper).unwrap();
+        assert_eq!(old_ssh.remote_agent_config().unwrap(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_agent_proxy_slims_history_and_truncates_live_output_through_stroll_remote_binary() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let Some(stroll_remote) = find_stroll_remote_binary() else {
+            let status = Command::new("cargo")
+                .args([
+                    "build",
+                    "--locked",
+                    "--no-default-features",
+                    "--bin",
+                    "stroll-remote",
+                ])
+                .args(if cfg!(debug_assertions) {
+                    &[][..]
+                } else {
+                    &["--release"][..]
+                })
+                .status()
+                .unwrap();
+            assert!(status.success(), "building stroll-remote failed");
+            return remote_agent_proxy_slims_history_and_truncates_live_output_through_stroll_remote_binary();
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let raw_repo = dir.path().join("remote-repo");
+        fs::create_dir_all(raw_repo.join("src")).unwrap();
+        init_git_repo(&raw_repo);
+        let repo = raw_repo.canonicalize().unwrap();
+
+        let bin_dir = dir.path().join("remote-bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        let mock_acp_path = bin_dir.join("agy");
+        let mock_acp_script = format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+
+if "--version" in sys.argv:
+    print("agy 1.0.0-proxy-test")
+    sys.exit(0)
+
+repo_file = {repo_file:?}
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    mid = msg.get("id")
+    if method == "initialize":
+        emit({{
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {{
+                "protocolVersion": 1,
+                "agentCapabilities": {{ "loadSession": True }},
+                "agentInfo": {{ "name": "agy", "version": "1.0" }}
+            }}
+        }})
+    elif method == "session/load":
+        sid = msg["params"]["sessionId"]
+        emit({{
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {{
+                "sessionId": sid,
+                "update": {{
+                    "sessionUpdate": "user_message_chunk",
+                    "content": {{ "type": "text", "text": "please inspect" }}
+                }}
+            }}
+        }})
+        emit({{
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {{
+                "sessionId": sid,
+                "update": {{
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": {{ "type": "text", "text": "history secret thinking" }}
+                }}
+            }}
+        }})
+        emit({{
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {{
+                "sessionId": sid,
+                "update": {{
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "hist-tc",
+                    "title": "Read File",
+                    "kind": "read",
+                    "status": "completed",
+                    "locations": [{{ "path": repo_file, "line": 1 }}],
+                    "rawInput": {{ "path": repo_file, "content": "H" * 40000 }},
+                    "rawOutput": "H" * 40000
+                }}
+            }}
+        }})
+        emit({{
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {{
+                "sessionId": sid,
+                "update": {{
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {{ "type": "text", "text": "history answer" }}
+                }}
+            }}
+        }})
+        emit({{ "jsonrpc": "2.0", "id": mid, "result": {{ "sessionId": sid }} }})
+    elif method == "session/prompt":
+        sid = msg["params"]["sessionId"]
+        emit({{
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {{
+                "sessionId": sid,
+                "update": {{
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": {{ "type": "text", "text": "live thinking" }}
+                }}
+            }}
+        }})
+        emit({{
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {{
+                "sessionId": sid,
+                "update": {{
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "live-tc",
+                    "title": "Run Tool",
+                    "kind": "execute",
+                    "status": "in_progress",
+                    "rawInput": {{ "command": "echo hi" }}
+                }}
+            }}
+        }})
+        emit({{
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {{
+                "sessionId": sid,
+                "update": {{
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "live-tc",
+                    "status": "completed",
+                    "rawOutput": "L" * 40000
+                }}
+            }}
+        }})
+        emit({{
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {{
+                "sessionId": sid,
+                "update": {{
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {{ "type": "text", "text": "live answer" }}
+                }}
+            }}
+        }})
+        emit({{ "jsonrpc": "2.0", "id": mid, "result": {{ "stopReason": "end_turn" }} }})
+    elif mid is not None:
+        emit({{ "jsonrpc": "2.0", "id": mid, "result": {{}} }})
+"#,
+            repo_file = repo.join("src/lib.rs").to_string_lossy(),
+        );
+        fs::write(&mock_acp_path, mock_acp_script).unwrap();
+        fs::set_permissions(&mock_acp_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mock_pi_path = bin_dir.join("pi");
+        let mock_pi_script = format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+
+if "--version" in sys.argv:
+    print("pi 1.10.0-proxy-test")
+    sys.exit(0)
+
+repo_file = {repo_file:?}
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    cmd = json.loads(line)
+    ctype = cmd.get("type")
+    cid = cmd.get("id")
+    if ctype == "get_state":
+        emit({{
+            "id": cid, "type": "response", "command": "get_state", "success": True,
+            "data": {{ "sessionId": "pi-s1", "isStreaming": False, "isCompacting": False }}
+        }})
+    elif ctype == "get_messages":
+        emit({{
+            "id": cid, "type": "response", "command": "get_messages", "success": True,
+            "data": {{
+                "messages": [
+                    {{ "role": "user", "content": "pi prompt" }},
+                    {{
+                        "role": "assistant",
+                        "content": [
+                            {{ "type": "thinking", "thinking": "pi secret thought" }},
+                            {{ "type": "text", "text": "pi answer" }},
+                            {{
+                                "type": "toolCall",
+                                "id": "call-1",
+                                "name": "read",
+                                "arguments": {{ "path": repo_file, "content": "P" * 40000 }}
+                            }}
+                        ]
+                    }},
+                    {{
+                        "role": "toolResult",
+                        "toolCallId": "call-1",
+                        "isError": False,
+                        "content": [{{ "type": "text", "text": "P" * 40000 }}]
+                    }}
+                ]
+            }}
+        }})
+    elif ctype in ("get_available_models", "get_available_thinking_levels", "get_session_stats"):
+        emit({{ "id": cid, "type": "response", "command": ctype, "success": True, "data": {{}} }})
+"#,
+            repo_file = repo.join("src/lib.rs").to_string_lossy(),
+        );
+        fs::write(&mock_pi_path, mock_pi_script).unwrap();
+        fs::set_permissions(&mock_pi_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let login_shell = dir.path().join("login-sh");
+        fs::write(
+            &login_shell,
+            format!(
+                "#!/bin/sh\nexport PATH=\"{}:$PATH\"\nprintf '\\0stroll-env\\0'\nexec env -0\n",
+                bin_dir.display(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&login_shell, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let wrapper = dir.path().join("stroll-remote-wrap");
+        fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nexport SHELL=\"{}\"\nexec \"{}\" \"$@\"\n",
+                login_shell.display(),
+                stroll_remote.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let target = crate::remote::SshTarget {
+            host: "fixture".into(),
+            port: None,
+            path: repo.clone(),
+        };
+        let ssh = crate::remote::SshSession::connect_test_helper_program(target.clone(), &wrapper)
+            .unwrap();
+        let _info: crate::repository::RepositoryInfo = ssh
+            .call(crate::remote::Request::OpenWorkspace(repo.clone()))
+            .unwrap();
+        let endpoint = AgentEndpoint::Remote(Arc::new(ssh));
+
+        // 1. Verify ACP proxy slims history replay and truncates live tool output.
+        let acp_driver = endpoint
+            .start_driver(AgentLaunch {
+                repository: target.locator(&repo),
+                cwd: target.locator(&repo),
+                profile: AgentProfile::preset_antigravity(),
+                session_path: Some(PathBuf::from("hist-1")),
+            })
+            .unwrap();
+        let acp_events = acp_driver.events();
+        let replayed = recv_until(&acp_events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready { messages, .. } => Some(messages.clone()),
+            _ => None,
+        });
+        assert!(replayed.iter().any(|m| matches!(
+            m,
+            TranscriptItem::User { text, .. } if text == "please inspect"
+        )));
+        let hist_assistant = replayed
+            .iter()
+            .find_map(|m| match m {
+                TranscriptItem::Assistant { blocks, .. } => Some(blocks),
+                _ => None,
+            })
+            .expect("history assistant");
+        assert!(
+            !hist_assistant
+                .iter()
+                .any(|b| matches!(b, AssistantBlock::Thinking { .. })),
+            "history thinking should be omitted: {hist_assistant:?}"
+        );
+        assert!(hist_assistant.iter().any(|b| matches!(
+            b,
+            AssistantBlock::Text { text } if text == "history answer"
+        )));
+        assert!(hist_assistant.iter().any(|b| matches!(
+            b,
+            AssistantBlock::ToolCall { id, output, repo_paths, .. }
+            if id == "hist-tc" && output.is_none() && repo_paths == &vec!["src/lib.rs".to_owned()]
+        )));
+
+        acp_driver
+            .send(AgentCommand::Prompt {
+                text: "live go".into(),
+                delivery: DeliveryMode::Normal,
+                images: Vec::new(),
+            })
+            .unwrap();
+
+        let mut live_tool_output = None;
+        let mut live_blocks = None;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            match acp_events.recv_blocking().unwrap() {
+                AgentEvent::ToolExecutionEnded {
+                    tool_call_id,
+                    output,
+                    ..
+                } if tool_call_id == "live-tc" => {
+                    live_tool_output = output;
+                }
+                AgentEvent::MessageEnded {
+                    item: TranscriptItem::Assistant { blocks, .. },
+                } => {
+                    live_blocks = Some(blocks);
+                }
+                AgentEvent::AgentSettled { .. } => break,
+                _ => {}
+            }
+        }
+        let live_blocks = live_blocks.expect("live assistant message");
+        assert!(live_blocks.iter().any(|b| matches!(
+            b,
+            AssistantBlock::Thinking { thinking, .. } if thinking == "live thinking"
+        )));
+        assert!(live_blocks.iter().any(|b| matches!(
+            b,
+            AssistantBlock::Text { text } if text == "live answer"
+        )));
+        let live_output = live_tool_output.expect("live tool output");
+        assert!(live_output.len() < 17_000);
+        assert!(live_output.contains("truncated in remote transport"));
+        drop(acp_driver);
+
+        // 2. Verify Pi RPC proxy slims `get_messages` history.
+        let pi_driver = endpoint
+            .start_driver(AgentLaunch {
+                repository: target.locator(&repo),
+                cwd: target.locator(&repo),
+                profile: AgentProfile::builtin_pi(),
+                session_path: None,
+            })
+            .unwrap();
+        let pi_events = pi_driver.events();
+        let pi_messages = recv_until(&pi_events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready { messages, .. } => Some(messages.clone()),
+            _ => None,
+        });
+        assert!(pi_messages.iter().any(|m| matches!(
+            m,
+            TranscriptItem::User { text, .. } if text == "pi prompt"
+        )));
+        let pi_assistant = pi_messages
+            .iter()
+            .find_map(|m| match m {
+                TranscriptItem::Assistant { blocks, .. } => Some(blocks),
+                _ => None,
+            })
+            .expect("pi history assistant");
+        assert!(
+            !pi_assistant
+                .iter()
+                .any(|b| matches!(b, AssistantBlock::Thinking { .. })),
+            "pi history thinking should be omitted: {pi_assistant:?}"
+        );
+        assert!(pi_assistant.iter().any(|b| matches!(
+            b,
+            AssistantBlock::Text { text } if text == "pi answer"
+        )));
+        assert!(pi_assistant.iter().any(|b| matches!(
+            b,
+            AssistantBlock::ToolCall { id, output, repo_paths, .. }
+            if id == "call-1" && output.is_none() && repo_paths == &vec!["src/lib.rs".to_owned()]
+        )));
+        drop(pi_driver);
     }
 
     #[cfg(unix)]

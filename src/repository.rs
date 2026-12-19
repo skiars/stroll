@@ -99,6 +99,8 @@ pub struct Repository {
     #[cfg(feature = "desktop")]
     remote_resource_chunks: bool,
     #[cfg(feature = "desktop")]
+    pub(crate) remote_agent_config: Option<crate::agent::RemoteAgentConfig>,
+    #[cfg(feature = "desktop")]
     pub(crate) worktree_state: Option<WorktreeState>,
     #[cfg(feature = "desktop")]
     language_resources:
@@ -155,6 +157,13 @@ impl Repository {
             Request::Open(path)
         };
         let info: RepositoryInfo = ssh.call(request)?;
+        let remote_agent_config = match ssh.remote_agent_config() {
+            Ok(config) => config,
+            Err(error) => {
+                eprintln!("Could not load remote agent configuration: {error:#}");
+                None
+            }
+        };
         let root = ssh.target().locator(&info.root);
         let common_dir = ssh.target().locator(&info.common_dir);
         let remote_identity = Some(format!("{}\0{}", ssh.target().authority(), info.identity));
@@ -165,6 +174,8 @@ impl Repository {
             remote_resource_read: info.resource_read,
             #[cfg(feature = "desktop")]
             remote_resource_chunks: info.resource_chunks,
+            #[cfg(feature = "desktop")]
+            remote_agent_config,
             #[cfg(feature = "desktop")]
             worktree_state: None,
             #[cfg(feature = "desktop")]
@@ -195,6 +206,8 @@ impl Repository {
             remote_resource_read: false,
             #[cfg(feature = "desktop")]
             remote_resource_chunks: false,
+            #[cfg(feature = "desktop")]
+            remote_agent_config: None,
             #[cfg(feature = "desktop")]
             worktree_state: None,
             #[cfg(feature = "desktop")]

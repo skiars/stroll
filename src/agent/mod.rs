@@ -161,6 +161,36 @@ impl AgentSettings {
             .or_else(|| self.effective_profiles().into_iter().next())
             .unwrap_or_else(AgentProfile::builtin_pi)
     }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn for_remote(&self, remote: &RemoteAgentConfig) -> Self {
+        let mut resolved = Self {
+            default: String::new(),
+            font_size: self.font_size,
+            profiles: remote.profiles.clone(),
+        };
+        let default = remote
+            .default
+            .as_deref()
+            .filter(|id| resolved.profile(id).is_some())
+            .or_else(|| {
+                resolved
+                    .profile(&self.default)
+                    .map(|_| self.default.as_str())
+            })
+            .unwrap_or("pi")
+            .to_owned();
+        resolved.default = default;
+        resolved
+    }
+}
+
+/// `[agent]` configuration fetched from a remote SSH host's `config.toml`.
+#[cfg(feature = "desktop")]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct RemoteAgentConfig {
+    pub default: Option<String>,
+    pub profiles: BTreeMap<String, AgentProfile>,
 }
 
 /// Probe result describing whether an agent executable is available on a host.

@@ -334,6 +334,7 @@ impl Server {
                             | super::GIT_TAGS_AND_STASH_VERSION
                             | super::GIT_REFLOG_AND_HISTORY_TOOLS_VERSION
                             | super::AGENT_VERSION
+                            | super::REMOTE_AGENT_CONFIG_VERSION
                     ),
                     "SSH workspace protocol version mismatch. Update the remote helper."
                 );
@@ -347,6 +348,9 @@ impl Server {
                 return value(crate::repository::worktree_identity::locate(
                     root, common, id,
                 )?);
+            }
+            Request::RemoteAgentConfig => {
+                return value(read_remote_config()?);
             }
             Request::Browse { path, base } => {
                 let directory = browse_path(&path, base.as_deref())?;
@@ -442,7 +446,8 @@ impl Server {
             | Request::OpenWorkspace(_)
             | Request::Browse { .. }
             | Request::Complete { .. }
-            | Request::LocateWorktree { .. } => unreachable!(),
+            | Request::LocateWorktree { .. }
+            | Request::RemoteAgentConfig => unreachable!(),
             Request::TreeDirectories(paths) => {
                 value(crate::repository::files::scan_directories(root, paths)?)
             }
@@ -1333,6 +1338,41 @@ fn value(value: impl Serialize) -> Result<Value> {
     Ok(to_value(value)?)
 }
 
+const MAX_REMOTE_CONFIG_BYTES: usize = 1024 * 1024;
+
+fn read_remote_config() -> Result<Option<Bytes>> {
+    use std::io::Read as _;
+
+    let Some(path) = std::env::var_os("STROLL_CONFIG")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| dirs::config_dir().map(|dir| dir.join("stroll/config.toml")))
+    else {
+        return Ok(None);
+    };
+    let file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!("Could not read remote configuration {}", path.display())
+            });
+        }
+    };
+    ensure!(
+        file.metadata()?.is_file(),
+        "Remote configuration path is not a regular file"
+    );
+    let mut bytes = Vec::new();
+    file.take(MAX_REMOTE_CONFIG_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() <= MAX_REMOTE_CONFIG_BYTES,
+        "Remote configuration file exceeds size limit"
+    );
+    Ok(Some(Bytes(bytes)))
+}
+
 fn browse_path(path: &str, base: Option<&str>) -> Result<std::path::PathBuf> {
     use std::path::Path;
     ensure!(!path.contains('\0'), "Invalid remote path");
@@ -1747,26 +1787,7 @@ pub fn serve_agent(options: &str) -> Result<()> {
     }
     command.envs(&launch.profile.env);
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-
-        let error = command.exec();
-        Err(error).with_context(|| {
-            format!(
-                "Could not start {} in the remote login shell environment",
-                command.get_program().to_string_lossy()
-            )
-        })
-    }
-    #[cfg(not(unix))]
-    {
-        ensure!(
-            command.status()?.success(),
-            "The agent process exited unsuccessfully"
-        );
-        Ok(())
-    }
+    super::agent_proxy::run_stdio_proxy(command, launch.profile.protocol)
 }
 
 #[cfg(unix)]

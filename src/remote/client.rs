@@ -209,6 +209,8 @@ pub(crate) fn helper_command(target: &SshTarget, arguments: &str) -> Command {
         "ForwardAgent=no",
         "-o",
         "ForwardX11=no",
+        "-o",
+        "Compression=yes",
     ]);
     if let Some(port) = target.port {
         command.arg("-p").arg(port.to_string());
@@ -548,6 +550,27 @@ impl SshSession {
             self.call(Request::RemoteLanguagePacks).map(Some)
         } else {
             Ok(None)
+        }
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn remote_agent_config(&self) -> Result<Option<crate::agent::RemoteAgentConfig>> {
+        let version = super::REMOTE_AGENT_CONFIG_VERSION;
+        if !self
+            .call::<u32>(Request::Hello(version))
+            .is_ok_and(|reply| reply == version)
+        {
+            return Ok(None);
+        }
+        let Some(bytes) = self.call::<Option<super::Bytes>>(Request::RemoteAgentConfig)? else {
+            return Ok(Some(crate::agent::RemoteAgentConfig::default()));
+        };
+        match crate::config::parse_remote_agent_config(&bytes.0) {
+            Ok(parsed) => Ok(Some(parsed)),
+            Err(error) => {
+                eprintln!("Could not parse remote agent configuration: {error:#}");
+                Ok(Some(crate::agent::RemoteAgentConfig::default()))
+            }
         }
     }
 
@@ -970,5 +993,29 @@ impl Connection {
             Err(mpsc::TrySendError::Full(call)) => Ok(Err(call.request)),
             Err(error) => bail!(t!("ssh.queue_failed", error = error)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn helper_command_enables_ssh_compression() {
+        let target = SshTarget {
+            host: "devbox".into(),
+            port: Some(2222),
+            path: std::path::PathBuf::from("/repo"),
+        };
+        let command = helper_command(&target, "--agent test");
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "-o" && pair[1] == "Compression=yes"),
+            "expected `-o Compression=yes` in {args:?}"
+        );
     }
 }
