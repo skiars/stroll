@@ -50,7 +50,21 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let count = self.visible_manager_session_count(cx);
+        let query = self
+            .agent_panel
+            .session_manager_filter
+            .read(cx)
+            .value()
+            .to_string();
+        let (current_project, other_projects) = self.partitioned_sessions_for_query(&query);
+        let current_count = current_project.len();
+        let has_other_projects = !other_projects.is_empty();
+        let show_all = self.agent_panel.session_manager_show_all_projects && has_other_projects;
+        let count = if show_all {
+            current_count + other_projects.len()
+        } else {
+            current_count
+        };
         window.prevent_default();
         cx.stop_propagation();
         if count == 0 {
@@ -65,7 +79,14 @@ impl Workspace {
             current - 1
         };
         self.agent_panel.session_manager_highlighted = next;
-        self.agent_panel.session_manager_scroll.scroll_to_item(next);
+        let scroll_idx = if show_all && has_other_projects && next >= current_count {
+            next + 1
+        } else {
+            next
+        };
+        self.agent_panel
+            .session_manager_scroll
+            .scroll_to_item(scroll_idx);
         self.agent_panel
             .session_manager_preview_scroll
             .set_offset(point(px(0.), px(0.)));
@@ -99,6 +120,8 @@ impl Workspace {
                     .id("agent-session-manager-backdrop")
                     .absolute()
                     .inset_0()
+                    .size_full()
+                    .overflow_hidden()
                     .bg(gpui::black().opacity(0.28 * opacity))
                     .opacity(opacity)
                     .occlude()
@@ -106,7 +129,7 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .p_6()
+                    .p_4()
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                         if !window.default_prevented() {
                             _ = backdrop_ws.update(cx, |this, cx| {
@@ -129,8 +152,17 @@ impl Workspace {
         colors: Palette,
     ) -> AnyElement {
         let viewport = window.viewport_size();
-        let width = (viewport.width - px(48.)).min(px(920.)).max(px(560.));
-        let height = (viewport.height - px(64.)).min(px(620.)).max(px(360.));
+        let max_width = (viewport.width - px(32.)).max(px(280.));
+        let max_height = (viewport.height - px(32.)).max(px(240.));
+        let width = (viewport.width - px(48.))
+            .min(px(940.))
+            .max(px(560.))
+            .min(max_width);
+        let height = (viewport.height - px(64.))
+            .min(px(640.))
+            .max(px(360.))
+            .min(max_height);
+        let left_width = (width * 0.42).max(px(240.)).min(px(390.)).min(width * 0.5);
         let body_size = cx.theme().font_size;
         let small_size = (body_size - px(1.)).max(px(11.));
         let micro_size = (body_size - px(1.5)).max(px(10.5));
@@ -231,6 +263,8 @@ impl Workspace {
 
         let highlighted_item = displayed.get(highlighted_idx);
 
+        let list_scroll_ws = workspace.clone();
+
         // Build left-pane list rows.
         let mut list_rows: Vec<AnyElement> = Vec::with_capacity(displayed.len() + 1);
         let mut inserted_other_divider = false;
@@ -239,6 +273,9 @@ impl Workspace {
                 inserted_other_divider = true;
                 list_rows.push(
                     div()
+                        .flex_shrink_0()
+                        .min_w_0()
+                        .overflow_hidden()
                         .px_2()
                         .pt_1p5()
                         .pb_0p5()
@@ -316,7 +353,10 @@ impl Workspace {
                     .id(SharedString::from(format!("agent-session-manager-row:{idx}")))
                     .debug_selector(move || format!("agent-session-manager-row:{sid_for_selector}"))
                     .group(group_id.clone())
+                    .flex_shrink_0()
                     .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .px_2()
                     .py_1p5()
                     .gap_2()
@@ -569,8 +609,10 @@ impl Workspace {
             .id("agent-session-manager-preview")
             .debug_selector(|| "agent-session-manager-preview".into())
             .flex_1()
+            .h_full()
             .min_w_0()
             .min_h_0()
+            .overflow_hidden()
             .bg(colors.bg)
             .when_some(highlighted_item, |pane, item| {
                 let summary = &item.summary;
@@ -593,7 +635,11 @@ impl Workspace {
 
                 pane.child(
                     v_flex()
+                        .debug_selector(|| "agent-session-manager-preview-header".into())
+                        .flex_shrink_0()
                         .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
                         .p_3()
                         .gap_2()
                         .border_b_1()
@@ -601,12 +647,14 @@ impl Workspace {
                         .child(
                             h_flex()
                                 .w_full()
+                                .min_w_0()
                                 .gap_2()
                                 .items_start()
                                 .child(
                                     v_flex()
                                         .flex_1()
                                         .min_w_0()
+                                        .overflow_hidden()
                                         .gap_0p5()
                                         .child(
                                             div()
@@ -729,181 +777,248 @@ impl Workspace {
                         ),
                 )
                 .child(
-                    div()
+                    v_flex()
                         .relative()
                         .flex_1()
+                        .w_full()
+                        .min_w_0()
                         .min_h_0()
+                        .overflow_hidden()
                         .child(
-                            v_flex()
+                            div()
                                 .id("agent-session-manager-preview-scroll")
-                                .size_full()
+                                .debug_selector(|| "agent-session-manager-preview-scroll".into())
+                                .flex_1()
+                                .w_full()
+                                .min_w_0()
+                                .min_h_0()
                                 .overflow_y_scroll()
                                 .track_scroll(&self.agent_panel.session_manager_preview_scroll)
-                                .p_3()
-                                .gap_2p5()
-                                .when_some(item.match_snippet.clone(), |body, snippet| {
-                                    body.child(
-                                        v_flex()
-                                            .w_full()
-                                            .p_2()
-                                            .rounded(px(6.))
-                                            .bg(colors.accent.opacity(0.08))
-                                            .border_1()
-                                            .border_color(colors.accent.opacity(0.28))
-                                            .gap_1()
-                                            .child(
-                                                div()
-                                                    .text_size(micro_size)
-                                                    .font_semibold()
-                                                    .text_color(colors.accent)
-                                                    .child(t!("agent.match_label")),
-                                            )
-                                            .child(
-                                                div()
-                                                    .w_full()
-                                                    .text_size(small_size)
-                                                    .line_height(px(17.))
-                                                    .text_color(colors.ink)
-                                                    .child(snippet),
-                                            ),
-                                    )
-                                })
-                                .when(!item.edited_files.is_empty(), |body| {
-                                    body.child(
-                                        v_flex()
-                                            .w_full()
-                                            .gap_1()
-                                            .child(
-                                                div()
-                                                    .text_size(micro_size)
-                                                    .font_medium()
-                                                    .text_color(colors.muted)
-                                                    .child(t!("agent.edited_files_label")),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_wrap()
-                                                    .gap_1()
-                                                    .children(item.edited_files.iter().map(|path| {
-                                                        h_flex()
-                                                            .gap_1()
-                                                            .px_1p5()
-                                                            .py(px(2.))
-                                                            .rounded(px(4.))
-                                                            .bg(colors.soft)
-                                                            .text_size(micro_size)
-                                                            .text_color(colors.ink)
-                                                            .child(icon(
-                                                                IconName::FileText,
-                                                                colors.muted,
-                                                                10.,
-                                                            ))
-                                                            .child(path.clone())
-                                                    })),
-                                            ),
-                                    )
-                                })
-                                .when(!item.tail_messages.is_empty(), |body| {
-                                    let count = item.tail_messages.len();
-                                    body.child(
-                                        v_flex().w_full().gap_2().children(
-                                            item.tail_messages.iter().enumerate().map(|(i, msg)| {
-                                                let is_last = i + 1 == count;
-                                                let (role_label, role_color) = match msg.role {
-                                                    PreviewRole::User => (
-                                                        t!("agent.preview_role_you"),
-                                                        colors.accent,
-                                                    ),
-                                                    PreviewRole::Assistant => (
-                                                        t!("agent.preview_role_agent"),
-                                                        cx.theme().success,
-                                                    ),
-                                                    PreviewRole::Summary => (
-                                                        t!("agent.preview_role_summary"),
-                                                        colors.warning,
-                                                    ),
-                                                };
+                                .child(
+                                    v_flex()
+                                        .w_full()
+                                        .min_w_0()
+                                        .p_3()
+                                        .pr_4()
+                                        .gap_2p5()
+                                        .when_some(item.match_snippet.clone(), |body, snippet| {
+                                            body.child(
                                                 v_flex()
                                                     .w_full()
-                                                    .p_2p5()
+                                                    .min_w_0()
+                                                    .flex_shrink_0()
+                                                    .overflow_hidden()
+                                                    .p_2()
                                                     .rounded(px(6.))
-                                                    .bg(colors.soft.opacity(if is_last {
-                                                        0.85
-                                                    } else {
-                                                        0.5
-                                                    }))
+                                                    .bg(colors.accent.opacity(0.08))
                                                     .border_1()
-                                                    .border_color(if is_last {
-                                                        colors.border.opacity(0.65)
-                                                    } else {
-                                                        colors.border.opacity(0.35)
-                                                    })
+                                                    .border_color(colors.accent.opacity(0.28))
                                                     .gap_1()
                                                     .child(
                                                         div()
                                                             .text_size(micro_size)
                                                             .font_semibold()
-                                                            .text_color(role_color)
-                                                            .child(role_label),
+                                                            .text_color(colors.accent)
+                                                            .child(t!("agent.match_label")),
                                                     )
                                                     .child(
                                                         div()
                                                             .w_full()
+                                                            .min_w_0()
+                                                            .overflow_hidden()
                                                             .text_size(small_size)
-                                                            .line_height(px(18.))
+                                                            .line_height(px(17.))
                                                             .text_color(colors.ink)
-                                                            .child(msg.text.clone()),
+                                                            .child(snippet),
+                                                    ),
+                                            )
+                                        })
+                                        .when(!item.edited_files.is_empty(), |body| {
+                                            body.child(
+                                                v_flex()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .flex_shrink_0()
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .text_size(micro_size)
+                                                            .font_medium()
+                                                            .text_color(colors.muted)
+                                                            .child(t!("agent.edited_files_label")),
                                                     )
-                                            }),
-                                        ),
-                                    )
-                                })
-                                .when(item.tail_messages.is_empty(), |body| {
-                                    body.child(
-                                        v_flex()
-                                            .w_full()
-                                            .p_3()
-                                            .rounded(px(6.))
-                                            .bg(colors.soft.opacity(0.45))
-                                            .gap_2()
-                                            .items_start()
-                                            .child(
-                                                div()
-                                                    .text_size(small_size)
-                                                    .text_color(colors.muted)
-                                                    .child(if item.content_indexed {
-                                                        t!("agent.preview_empty")
-                                                    } else {
-                                                        t!("agent.session_not_indexed_hint")
+                                                    .child(
+                                                        div()
+                                                            .w_full()
+                                                            .min_w_0()
+                                                            .flex()
+                                                            .flex_wrap()
+                                                            .gap_1()
+                                                            .children(item.edited_files.iter().map(
+                                                                |path| {
+                                                                    h_flex()
+                                                                        .max_w_full()
+                                                                        .min_w_0()
+                                                                        .overflow_hidden()
+                                                                        .gap_1()
+                                                                        .px_1p5()
+                                                                        .py(px(2.))
+                                                                        .rounded(px(4.))
+                                                                        .bg(colors.soft)
+                                                                        .text_size(micro_size)
+                                                                        .text_color(colors.ink)
+                                                                        .child(
+                                                                            div()
+                                                                                .flex_shrink_0()
+                                                                                .child(icon(
+                                                                                    IconName::FileText,
+                                                                                    colors.muted,
+                                                                                    10.,
+                                                                                )),
+                                                                        )
+                                                                        .child(
+                                                                            div()
+                                                                                .min_w_0()
+                                                                                .truncate()
+                                                                                .child(path.clone()),
+                                                                        )
+                                                                },
+                                                            )),
+                                                    ),
+                                            )
+                                        })
+                                        .when(!item.tail_messages.is_empty(), |body| {
+                                            let count = item.tail_messages.len();
+                                            body.child(
+                                                v_flex()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .flex_shrink_0()
+                                                    .gap_2()
+                                                    .children(item.tail_messages.iter().enumerate().map(
+                                                        |(i, msg)| {
+                                                            let is_last = i + 1 == count;
+                                                            let (role_label, role_color) =
+                                                                match msg.role {
+                                                                    PreviewRole::User => (
+                                                                        t!("agent.preview_role_you"),
+                                                                        colors.accent,
+                                                                    ),
+                                                                    PreviewRole::Assistant => (
+                                                                        t!(
+                                                                            "agent.preview_role_agent"
+                                                                        ),
+                                                                        cx.theme().success,
+                                                                    ),
+                                                                    PreviewRole::Summary => (
+                                                                        t!(
+                                                                            "agent.preview_role_summary"
+                                                                        ),
+                                                                        colors.warning,
+                                                                    ),
+                                                                };
+                                                            v_flex()
+                                                                .debug_selector(move || {
+                                                                    format!(
+                                                                        "agent-session-manager-preview-msg:{i}"
+                                                                    )
+                                                                })
+                                                                .w_full()
+                                                                .min_w_0()
+                                                                .flex_shrink_0()
+                                                                .overflow_hidden()
+                                                                .p_2p5()
+                                                                .rounded(px(6.))
+                                                                .bg(colors.soft.opacity(if is_last {
+                                                                    0.85
+                                                                } else {
+                                                                    0.5
+                                                                }))
+                                                                .border_1()
+                                                                .border_color(if is_last {
+                                                                    colors.border.opacity(0.65)
+                                                                } else {
+                                                                    colors.border.opacity(0.35)
+                                                                })
+                                                                .gap_1()
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(micro_size)
+                                                                        .font_semibold()
+                                                                        .text_color(role_color)
+                                                                        .child(role_label),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .w_full()
+                                                                        .min_w_0()
+                                                                        .overflow_hidden()
+                                                                        .text_size(small_size)
+                                                                        .line_height(px(18.))
+                                                                        .text_color(colors.ink)
+                                                                        .child(msg.text.clone()),
+                                                                )
+                                                        },
+                                                    )),
+                                            )
+                                        })
+                                        .when(item.tail_messages.is_empty(), |body| {
+                                            body.child(
+                                                v_flex()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .flex_shrink_0()
+                                                    .p_3()
+                                                    .rounded(px(6.))
+                                                    .bg(colors.soft.opacity(0.45))
+                                                    .gap_2()
+                                                    .items_start()
+                                                    .child(
+                                                        div()
+                                                            .w_full()
+                                                            .min_w_0()
+                                                            .text_size(small_size)
+                                                            .text_color(colors.muted)
+                                                            .child(if item.content_indexed {
+                                                                t!("agent.preview_empty")
+                                                            } else {
+                                                                t!(
+                                                                    "agent.session_not_indexed_hint"
+                                                                )
+                                                            }),
+                                                    )
+                                                    .when(!item.content_indexed, |box_col| {
+                                                        box_col.child(
+                                                            action_button(
+                                                                "agent-session-manager-open-unindexed",
+                                                            )
+                                                            .secondary()
+                                                            .small()
+                                                            .label(t!("agent.open_session"))
+                                                            .on_click(move |_, window, cx| {
+                                                                _ = open_empty_ws.update(
+                                                                    cx,
+                                                                    |this, cx| {
+                                                                        this.switch_agent_session(
+                                                                            open_empty_path.clone(),
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                        this.close_agent_session_manager(
+                                                                            window, cx,
+                                                                        );
+                                                                    },
+                                                                );
+                                                            }),
+                                                        )
                                                     }),
                                             )
-                                            .when(!item.content_indexed, |box_col| {
-                                                box_col.child(
-                                                    action_button(
-                                                        "agent-session-manager-open-unindexed",
-                                                    )
-                                                    .secondary()
-                                                    .small()
-                                                    .label(t!("agent.open_session"))
-                                                    .on_click(move |_, window, cx| {
-                                                        _ = open_empty_ws.update(cx, |this, cx| {
-                                                            this.switch_agent_session(
-                                                                open_empty_path.clone(),
-                                                                window,
-                                                                cx,
-                                                            );
-                                                            this.close_agent_session_manager(
-                                                                window, cx,
-                                                            );
-                                                        });
-                                                    }),
-                                                )
-                                            }),
-                                    )
-                                }),
+                                        }),
+                                ),
                         )
-                        .child(pane_scrollbar(&self.agent_panel.session_manager_preview_scroll)),
+                        .child(pane_scrollbar(
+                            &self.agent_panel.session_manager_preview_scroll,
+                        )),
                 )
             })
             .when(highlighted_item.is_none(), |pane| {
@@ -997,7 +1112,11 @@ impl Workspace {
             // Header bar.
             .child(
                 h_flex()
+                    .debug_selector(|| "agent-session-manager-header".into())
+                    .flex_shrink_0()
                     .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .px_3()
                     .py_2()
                     .gap_2()
@@ -1008,10 +1127,13 @@ impl Workspace {
                         h_flex()
                             .flex_1()
                             .min_w_0()
+                            .overflow_hidden()
                             .gap_2()
                             .items_center()
                             .child(
                                 div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .text_size(body_size)
                                     .font_semibold()
                                     .text_color(colors.ink)
@@ -1019,6 +1141,8 @@ impl Workspace {
                             )
                             .child(
                                 div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .px_1p5()
                                     .py(px(1.))
                                     .rounded(px(4.))
@@ -1030,6 +1154,8 @@ impl Workspace {
                             .when(stats.total_count > 0, |hdr| {
                                 hdr.child(
                                     div()
+                                        .min_w_0()
+                                        .truncate()
                                         .text_size(micro_size)
                                         .text_color(colors.muted)
                                         .child(t!(
@@ -1040,16 +1166,22 @@ impl Workspace {
                                 )
                             })
                             .when(busy_loading, |hdr| {
-                                hdr.child(Spinner::new().with_size(gpui_component::Size::XSmall))
+                                hdr.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .child(Spinner::new().with_size(gpui_component::Size::XSmall)),
+                                )
                             }),
                     )
-                    .when(has_other_projects || show_all, |hdr| {
-                        hdr.child(
-                            h_flex()
-                                .gap_1()
-                                .items_center()
-                                .child(
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .gap_1()
+                            .items_center()
+                            .when(has_other_projects || show_all, |hdr| {
+                                hdr.child(
                                     quiet_button("agent-mgr-this-project")
+                                        .flex_shrink_0()
                                         .h(px(22.))
                                         .px_2()
                                         .label_size(micro_size)
@@ -1068,6 +1200,7 @@ impl Workspace {
                                 )
                                 .child(
                                     quiet_button("agent-mgr-all-projects")
+                                        .flex_shrink_0()
                                         .h(px(22.))
                                         .px_2()
                                         .label_size(micro_size)
@@ -1084,51 +1217,58 @@ impl Workspace {
                                                 cx.notify();
                                             });
                                         }),
-                                ),
-                        )
-                    })
-                    .child(
-                        compact_icon_button(
-                            "agent-session-manager-new",
-                            IconName::Plus,
-                            t!("agent.new_session"),
-                        )
-                        .on_click(move |_, window, cx| {
-                            _ = new_ws.update(cx, |this, cx| {
-                                this.close_agent_session_manager(window, cx);
-                                this.start_new_agent_session(window, cx);
-                            });
-                        }),
-                    )
-                    .child(
-                        compact_icon_button(
-                            "agent-session-manager-refresh",
-                            IconName::RefreshCw,
-                            t!("agent.refresh_sessions"),
-                        )
-                        .on_click(move |_, window, cx| {
-                            _ = refresh_ws.update(cx, |this, cx| {
-                                this.refresh_agent_sessions(window, cx);
-                            });
-                        }),
-                    )
-                    .child(
-                        compact_icon_button(
-                            "agent-session-manager-close",
-                            IconName::X,
-                            t!("common.close"),
-                        )
-                        .on_click(move |_, window, cx| {
-                            _ = close_ws.update(cx, |this, cx| {
-                                this.close_agent_session_manager(window, cx);
-                            });
-                        }),
+                                )
+                            })
+                            .child(
+                                compact_icon_button(
+                                    "agent-session-manager-new",
+                                    IconName::Plus,
+                                    t!("agent.new_session"),
+                                )
+                                .flex_shrink_0()
+                                .on_click(move |_, window, cx| {
+                                    _ = new_ws.update(cx, |this, cx| {
+                                        this.close_agent_session_manager(window, cx);
+                                        this.start_new_agent_session(window, cx);
+                                    });
+                                }),
+                            )
+                            .child(
+                                compact_icon_button(
+                                    "agent-session-manager-refresh",
+                                    IconName::RefreshCw,
+                                    t!("agent.refresh_sessions"),
+                                )
+                                .flex_shrink_0()
+                                .on_click(move |_, window, cx| {
+                                    _ = refresh_ws.update(cx, |this, cx| {
+                                        this.refresh_agent_sessions(window, cx);
+                                    });
+                                }),
+                            )
+                            .child(
+                                compact_icon_button(
+                                    "agent-session-manager-close",
+                                    IconName::X,
+                                    t!("common.close"),
+                                )
+                                .flex_shrink_0()
+                                .on_click(move |_, window, cx| {
+                                    _ = close_ws.update(cx, |this, cx| {
+                                        this.close_agent_session_manager(window, cx);
+                                    });
+                                }),
+                            ),
                     ),
             )
             // Search bar.
             .child(
                 h_flex()
+                    .debug_selector(|| "agent-session-manager-search".into())
+                    .flex_shrink_0()
                     .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .px_3()
                     .py_2()
                     .gap_2()
@@ -1153,6 +1293,7 @@ impl Workspace {
                         |row| {
                             row.child(
                                 quiet_button("agent-session-manager-load-more")
+                                    .flex_shrink_0()
                                     .h(px(24.))
                                     .px_2()
                                     .label_size(micro_size)
@@ -1168,23 +1309,35 @@ impl Workspace {
             )
             // Split body.
             .child(
-                h_flex()
+                div()
+                    .debug_selector(|| "agent-session-manager-body".into())
+                    .flex()
+                    .flex_row()
+                    .items_stretch()
                     .flex_1()
                     .min_h_0()
+                    .min_w_0()
                     .w_full()
+                    .overflow_hidden()
                     // Left pane: bulk toolbar + list.
                     .child(
                         v_flex()
-                            .w(px(390.))
-                            .min_w(px(280.))
+                            .debug_selector(|| "agent-session-manager-left".into())
+                            .w(left_width)
                             .flex_shrink_0()
                             .h_full()
                             .min_h_0()
+                            .min_w_0()
+                            .overflow_hidden()
                             .border_r_1()
                             .border_color(colors.border.opacity(0.45))
                             .child(
                                 h_flex()
+                                    .debug_selector(|| "agent-session-manager-toolbar".into())
+                                    .flex_shrink_0()
                                     .w_full()
+                                    .min_w_0()
+                                    .overflow_hidden()
                                     .px_2p5()
                                     .py_1p5()
                                     .gap_2()
@@ -1192,84 +1345,89 @@ impl Workspace {
                                     .border_b_1()
                                     .border_color(colors.border.opacity(0.35))
                                     .child(
-                                        Checkbox::new("agent-session-manager-select-all")
-                                            .debug_selector(|| {
-                                                "agent-session-manager-select-all".into()
-                                            })
-                                            .small()
-                                            .label(t!("agent.select_all").into_owned())
-                                            .checked(all_visible_selected)
-                                            .disabled(deletable_visible.is_empty())
-                                            .on_change(move |checked: &bool, _, cx| {
-                                                _ = select_all_ws.update(cx, |this, cx| {
-                                                    let visible =
-                                                        this.visible_manager_sessions(cx);
-                                                    let active_profile =
-                                                        this.active_agent_profile();
-                                                    let is_remote = this
-                                                        .repository
-                                                        .as_ref()
-                                                        .is_some_and(|r| r.ssh.is_some());
-                                                    let supports_del = (!is_remote
-                                                        && active_profile.protocol
-                                                            == AgentProtocol::PiRpc)
-                                                        || this
+                                        div().flex_shrink_0().child(
+                                            Checkbox::new("agent-session-manager-select-all")
+                                                .debug_selector(|| {
+                                                    "agent-session-manager-select-all".into()
+                                                })
+                                                .small()
+                                                .label(t!("agent.select_all").into_owned())
+                                                .checked(all_visible_selected)
+                                                .disabled(deletable_visible.is_empty())
+                                                .on_change(move |checked: &bool, _, cx| {
+                                                    _ = select_all_ws.update(cx, |this, cx| {
+                                                        let visible =
+                                                            this.visible_manager_sessions(cx);
+                                                        let active_profile =
+                                                            this.active_agent_profile();
+                                                        let is_remote = this
+                                                            .repository
+                                                            .as_ref()
+                                                            .is_some_and(|r| r.ssh.is_some());
+                                                        let supports_del = (!is_remote
+                                                            && active_profile.protocol
+                                                                == AgentProtocol::PiRpc)
+                                                            || this
+                                                                .agent_panel
+                                                                .capabilities
+                                                                .supports_session_delete;
+                                                        if !supports_del {
+                                                            return;
+                                                        }
+                                                        let active_file = this
                                                             .agent_panel
-                                                            .capabilities
-                                                            .supports_session_delete;
-                                                    if !supports_del {
-                                                        return;
-                                                    }
-                                                    let active_file = this
-                                                        .agent_panel
-                                                        .snapshot
-                                                        .session_file
-                                                        .as_deref();
-                                                    let active_id = this
-                                                        .agent_panel
-                                                        .snapshot
-                                                        .session_id
-                                                        .as_deref();
-                                                    let active_run =
-                                                        this.agent_panel.is_streaming_or_active();
-                                                    for item in visible {
-                                                        let s = &item.summary;
-                                                        let is_curr = active_file
-                                                            .is_some_and(|p| p == s.path.as_path())
-                                                            || active_id
+                                                            .snapshot
+                                                            .session_file
+                                                            .as_deref();
+                                                        let active_id = this
+                                                            .agent_panel
+                                                            .snapshot
+                                                            .session_id
+                                                            .as_deref();
+                                                        let active_run = this
+                                                            .agent_panel
+                                                            .is_streaming_or_active();
+                                                        for item in visible {
+                                                            let s = &item.summary;
+                                                            let is_curr = active_file.is_some_and(
+                                                                |p| p == s.path.as_path(),
+                                                            ) || active_id
                                                                 .is_some_and(|id| id == s.id);
-                                                        let bg_stat = (!is_curr)
-                                                            .then(|| {
-                                                                this.background_session_status(
-                                                                    &active_profile.id,
-                                                                    s,
-                                                                )
-                                                            })
-                                                            .flatten();
-                                                        let streaming = (is_curr && active_run)
-                                                            || matches!(
-                                                                bg_stat,
-                                                                Some(BackgroundSessionIndicator::Running)
-                                                            );
-                                                        if streaming {
-                                                            continue;
+                                                            let bg_stat = (!is_curr)
+                                                                .then(|| {
+                                                                    this.background_session_status(
+                                                                        &active_profile.id,
+                                                                        s,
+                                                                    )
+                                                                })
+                                                                .flatten();
+                                                            let streaming = (is_curr && active_run)
+                                                                || matches!(
+                                                                    bg_stat,
+                                                                    Some(
+                                                                        BackgroundSessionIndicator::Running
+                                                                    )
+                                                                );
+                                                            if streaming {
+                                                                continue;
+                                                            }
+                                                            if *checked {
+                                                                this.agent_panel
+                                                                    .session_manager_selected_ids
+                                                                    .insert(s.id.clone());
+                                                            } else {
+                                                                this.agent_panel
+                                                                    .session_manager_selected_ids
+                                                                    .remove(&s.id);
+                                                            }
                                                         }
-                                                        if *checked {
-                                                            this.agent_panel
-                                                                .session_manager_selected_ids
-                                                                .insert(s.id.clone());
-                                                        } else {
-                                                            this.agent_panel
-                                                                .session_manager_selected_ids
-                                                                .remove(&s.id);
-                                                        }
-                                                    }
-                                                    this.agent_panel
-                                                        .session_manager_confirm_batch_delete =
-                                                        false;
-                                                    cx.notify();
-                                                });
-                                            }),
+                                                        this.agent_panel
+                                                            .session_manager_confirm_batch_delete =
+                                                            false;
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                        ),
                                     )
                                     .child(
                                         div()
@@ -1278,12 +1436,21 @@ impl Workspace {
                                             .truncate()
                                             .text_size(micro_size)
                                             .text_color(colors.muted)
-                                            .child(if selected_count > 0 {
-                                                t!("agent.selected_count", count = selected_count)
+                                            .child(
+                                                if selected_count > 0
+                                                    && !self
+                                                        .agent_panel
+                                                        .session_manager_confirm_batch_delete
+                                                {
+                                                    t!(
+                                                        "agent.selected_count",
+                                                        count = selected_count
+                                                    )
                                                     .into_owned()
-                                            } else {
-                                                String::new()
-                                            }),
+                                                } else {
+                                                    String::new()
+                                                },
+                                            ),
                                     )
                                     .when(selected_count > 0, |bar| {
                                         if self.agent_panel.session_manager_confirm_batch_delete {
@@ -1296,6 +1463,7 @@ impl Workspace {
                                                     "agent-session-manager-batch-delete-confirm"
                                                         .into()
                                                 })
+                                                .flex_shrink_0()
                                                 .danger()
                                                 .xsmall()
                                                 .label(t!(
@@ -1317,6 +1485,7 @@ impl Workspace {
                                                 quiet_button(
                                                     "agent-session-manager-batch-delete-cancel",
                                                 )
+                                                .flex_shrink_0()
                                                 .h(px(20.))
                                                 .px_1p5()
                                                 .label_size(micro_size)
@@ -1333,6 +1502,7 @@ impl Workspace {
                                         } else {
                                             bar.child(
                                                 quiet_button("agent-session-manager-clear-sel")
+                                                    .flex_shrink_0()
                                                     .h(px(20.))
                                                     .px_1p5()
                                                     .label_size(micro_size)
@@ -1354,6 +1524,7 @@ impl Workspace {
                                                     .debug_selector(|| {
                                                         "agent-session-manager-batch-delete".into()
                                                     })
+                                                    .flex_shrink_0()
                                                     .danger()
                                                     .xsmall()
                                                     .label(t!(
@@ -1373,21 +1544,48 @@ impl Workspace {
                                     }),
                             )
                             .child(
-                                div()
+                                v_flex()
                                     .relative()
                                     .flex_1()
+                                    .w_full()
+                                    .min_w_0()
                                     .min_h_0()
+                                    .overflow_hidden()
                                     .child(
                                         v_flex()
                                             .id("agent-session-manager-list")
-                                            .size_full()
+                                            .debug_selector(|| "agent-session-manager-list".into())
+                                            .flex_1()
+                                            .w_full()
+                                            .min_w_0()
+                                            .min_h_0()
                                             .overflow_y_scroll()
                                             .track_scroll(&self.agent_panel.session_manager_scroll)
                                             .p_1p5()
+                                            .pr_3()
                                             .gap_0p5()
+                                            .on_scroll(move |_, _, cx| {
+                                                _ = list_scroll_ws.update(cx, |this, cx| {
+                                                    if this
+                                                        .agent_panel
+                                                        .sessions_next_cursor
+                                                        .is_none()
+                                                    {
+                                                        return;
+                                                    }
+                                                    let handle =
+                                                        &this.agent_panel.session_manager_scroll;
+                                                    let max_y = handle.max_offset().y;
+                                                    let remaining = max_y + handle.offset().y;
+                                                    if max_y > px(0.) && remaining <= px(48.) {
+                                                        this.load_more_agent_sessions(cx);
+                                                    }
+                                                });
+                                            })
                                             .when(list_rows.is_empty() && !busy_loading, |list| {
                                                 list.child(
                                                     div()
+                                                        .flex_shrink_0()
                                                         .px_2()
                                                         .py_4()
                                                         .text_size(small_size)

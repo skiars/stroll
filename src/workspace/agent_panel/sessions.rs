@@ -476,8 +476,6 @@ impl Workspace {
         let enter_popup = popup.clone();
         let escape_ws = workspace.clone();
         let escape_popup = popup.clone();
-        let new_ws = workspace.clone();
-        let new_popup = popup.clone();
         let refresh_ws = workspace.clone();
         let manage_ws = workspace.clone();
         let manage_popup = popup.clone();
@@ -868,21 +866,6 @@ impl Workspace {
                                     .cleanable(true)
                                     .w_full(),
                             ),
-                    )
-                    .child(
-                        compact_icon_button(
-                            "agent-session-picker-new",
-                            IconName::Plus,
-                            t!("agent.new_session"),
-                        )
-                        .debug_selector(|| "agent-session-picker-new".into())
-                        .flex_shrink_0()
-                        .on_click(move |_, window, cx| {
-                            _ = new_ws.update(cx, |this, cx| {
-                                this.start_new_agent_session(window, cx);
-                            });
-                            _ = new_popup.update(cx, |state, cx| state.dismiss(window, cx));
-                        }),
                     )
                     .child(
                         compact_icon_button(

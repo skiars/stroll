@@ -19352,3 +19352,342 @@ for raw in sys.stdin.buffer:
 
     Ok(())
 }
+
+#[test]
+fn agent_panel_session_manager_layout_and_scroll_with_tall_content() -> Result<()> {
+    use crate::agent::{
+        AgentSessionSummary,
+        protocol::{AssistantBlock, ToolCallStatus, TranscriptItem},
+    };
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(&root)?;
+    fs::write(root.join("README.md"), "# Layout test\n")?;
+    init_git_repo(&root)?;
+
+    let (app, workspace, handle) = setup_workspace(&root, "[lsp]\nenabled = false\n", None)?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    wait(
+        visual,
+        "repository opened for session manager layout",
+        |visual| visual.update(|_, cx| workspace.read(cx).repository.is_some()),
+    )?;
+
+    let long_files: Vec<String> = (0..6)
+        .map(|i| {
+            format!(
+                "src/workspace/very_deeply_nested_module_directory/subsystem_{i}/implementation_component_with_long_name_{i}.rs"
+            )
+        })
+        .collect();
+    let long_body = (0..8)
+        .map(|i| {
+            format!(
+                "Message paragraph {i}: tall_preview_marker lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua."
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let sessions: Vec<AgentSessionSummary> = (0..20)
+        .map(|i| AgentSessionSummary {
+            id: format!("tall-{i:02}"),
+            path: root.join(format!("sessions/tall-{i:02}.jsonl")),
+            cwd: root.clone(),
+            title: format!("Very long session title #{i:02} for checking truncation and clipping inside the manager"),
+            updated_at_ms: 1_700_000_020_000 - (i as u64) * 1_000,
+            message_count: 8,
+            worktree_name: None,
+            is_main_worktree: true,
+        })
+        .collect();
+
+    visual.update(|_, cx| {
+        workspace.update(cx, |this, cx| {
+            let index = this.store.agent_session_index();
+            for (idx, summary) in sessions.iter().enumerate() {
+                let transcript: Vec<TranscriptItem> = if idx == 0 {
+                    (0..4)
+                        .flat_map(|turn| {
+                            let blocks = if turn == 0 {
+                                let mut b = vec![AssistantBlock::Text {
+                                    text: format!("Assistant turn {turn}\n{long_body}"),
+                                }];
+                                for (fi, f) in long_files.iter().enumerate() {
+                                    b.push(AssistantBlock::ToolCall {
+                                        id: format!("call-{fi}"),
+                                        name: "edit".into(),
+                                        arguments: serde_json::json!({ "path": f }),
+                                        arguments_raw: String::new(),
+                                        status: ToolCallStatus::Completed,
+                                        partial_output: None,
+                                        output: Some("ok".into()),
+                                        is_error: false,
+                                        duration_ms: None,
+                                        repo_paths: vec![f.clone()],
+                                    });
+                                }
+                                b
+                            } else {
+                                vec![AssistantBlock::Text {
+                                    text: format!("Assistant turn {turn}\n{long_body}"),
+                                }]
+                            };
+                            [
+                                TranscriptItem::User {
+                                    id: format!("u-{turn}"),
+                                    text: format!("User turn {turn}\n{long_body}"),
+                                    timestamp_ms: Some(1_000 + turn as u64),
+                                },
+                                TranscriptItem::Assistant {
+                                    id: format!("a-{turn}"),
+                                    blocks,
+                                    model: None,
+                                    provider: None,
+                                    usage: None,
+                                    stop_reason: None,
+                                    error_message: None,
+                                    streaming: false,
+                                    timestamp_ms: Some(2_000 + turn as u64),
+                                },
+                            ]
+                        })
+                        .collect()
+                } else {
+                    vec![TranscriptItem::User {
+                        id: "u-0".into(),
+                        text: format!("Session {idx} tall_preview_marker body text."),
+                        timestamp_ms: Some(1_000),
+                    }]
+                };
+                index
+                    .upsert_transcript("local", "pi", summary, &transcript, None, None, None)
+                    .expect("upsert transcript");
+            }
+            let recent = index
+                .load_recent_sessions("local", "pi", 100)
+                .expect("load recent");
+            let stats = index.index_stats("local", "pi").expect("index stats");
+            this.agent_panel.sessions = sessions.clone();
+            this.agent_panel.sessions_last_fetched = Some(Instant::now());
+            this.apply_indexed_catalog(recent, stats, cx);
+            cx.notify();
+        });
+    });
+
+    visual.update(|window, cx| window.dispatch_action(Box::new(ManageAgentSessions), cx));
+    wait(visual, "session manager opened with 20 rows", |visual| {
+        visual.debug_bounds("agent-session-manager").is_some()
+            && visual
+                .debug_bounds("agent-session-manager-row:tall-00")
+                .is_some()
+            && visual
+                .debug_bounds("agent-session-manager-preview-msg:0")
+                .is_some()
+    })?;
+
+    // Trigger search so session 0 also renders its match snippet card while keeping all 20 rows.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel
+                .session_manager_filter
+                .update(cx, |input, cx| {
+                    input.focus(window, cx);
+                });
+        });
+    });
+    visual.simulate_input("tall_preview_marker");
+    wait(visual, "search applied for all 20 rows", |visual| {
+        visual.update(|_, cx| {
+            workspace.read(cx).agent_panel.session_search_query_applied == "tall_preview_marker"
+        })
+    })?;
+    frame(visual);
+
+    let assert_geometry = |visual: &mut VisualTestContext,
+                           viewport_w: Pixels,
+                           viewport_h: Pixels,
+                           label: &str| {
+        let dialog = visual
+            .debug_bounds("agent-session-manager")
+            .expect("dialog bounds");
+        let header = visual
+            .debug_bounds("agent-session-manager-header")
+            .expect("header bounds");
+        let search = visual
+            .debug_bounds("agent-session-manager-search")
+            .expect("search bounds");
+        let body = visual
+            .debug_bounds("agent-session-manager-body")
+            .expect("body bounds");
+        let left = visual
+            .debug_bounds("agent-session-manager-left")
+            .expect("left bounds");
+        let preview = visual
+            .debug_bounds("agent-session-manager-preview")
+            .expect("preview bounds");
+        let preview_header = visual
+            .debug_bounds("agent-session-manager-preview-header")
+            .expect("preview header bounds");
+        let preview_scroll = visual
+            .debug_bounds("agent-session-manager-preview-scroll")
+            .expect("preview scroll bounds");
+        let open_btn = visual
+            .debug_bounds("agent-session-manager-open")
+            .expect("open button bounds");
+
+        assert!(
+            dialog.left() >= px(-1.)
+                && dialog.top() >= px(-1.)
+                && dialog.right() <= viewport_w + px(1.)
+                && dialog.bottom() <= viewport_h + px(1.),
+            "[{label}] dialog out of viewport ({viewport_w:?}x{viewport_h:?}): {dialog:?}"
+        );
+        assert!(
+            header.bottom() <= search.top() + px(1.) && search.bottom() <= body.top() + px(1.),
+            "[{label}] vertical stack overlap: header={header:?} search={search:?} body={body:?}"
+        );
+        assert!(
+            left.right() <= preview.left() + px(1.),
+            "[{label}] panes overlap horizontally: left={left:?} preview={preview:?}"
+        );
+        assert!(
+            (left.top() - body.top()).abs() <= px(1.)
+                && (left.bottom() - body.bottom()).abs() <= px(1.)
+                && (preview.top() - body.top()).abs() <= px(1.)
+                && (preview.bottom() - body.bottom()).abs() <= px(1.),
+            "[{label}] panes do not match body vertical bounds: body={body:?} left={left:?} preview={preview:?}"
+        );
+        assert!(
+            preview_header.top() >= preview.top() - px(1.)
+                && preview_header.bottom() <= preview_scroll.top() + px(1.),
+            "[{label}] preview header misaligned: preview={preview:?} hdr={preview_header:?} scroll={preview_scroll:?}"
+        );
+        assert!(
+            open_btn.left() >= preview_header.left() - px(1.)
+                && open_btn.right() <= preview_header.right() + px(1.)
+                && open_btn.top() >= preview_header.top() - px(1.)
+                && open_btn.bottom() <= preview_header.bottom() + px(1.)
+                && open_btn.right() <= preview.right() + px(1.),
+            "[{label}] open button clipped: btn={open_btn:?} hdr={preview_header:?} preview={preview:?}"
+        );
+    };
+
+    assert_geometry(visual, px(1100.), px(720.), "1100x720");
+
+    let row0 = visual
+        .debug_bounds("agent-session-manager-row:tall-00")
+        .expect("row 0 bounds");
+    let row1 = visual
+        .debug_bounds("agent-session-manager-row:tall-01")
+        .expect("row 1 bounds");
+    assert!(
+        row1.top() >= row0.bottom() - px(0.5),
+        "left list rows overlap: row0={row0:?} row1={row1:?}"
+    );
+
+    let msg0 = visual
+        .debug_bounds("agent-session-manager-preview-msg:0")
+        .expect("msg 0 bounds");
+    let msg1 = visual
+        .debug_bounds("agent-session-manager-preview-msg:1")
+        .expect("msg 1 bounds");
+    let preview = visual
+        .debug_bounds("agent-session-manager-preview")
+        .expect("preview bounds");
+    assert!(
+        msg1.top() >= msg0.bottom() - px(0.5),
+        "preview message cards overlap: msg0={msg0:?} msg1={msg1:?}"
+    );
+    assert!(
+        msg0.right() <= preview.right() + px(1.),
+        "preview message overflows horizontally: msg0={msg0:?} preview={preview:?}"
+    );
+
+    let (left_max_y, preview_max_y) = visual.update(|_, cx| {
+        let ws = workspace.read(cx);
+        (
+            ws.agent_panel.session_manager_scroll.max_offset().y,
+            ws.agent_panel.session_manager_preview_scroll.max_offset().y,
+        )
+    });
+    assert!(
+        left_max_y > px(100.),
+        "expected left list to overflow and be scrollable, got max_offset.y={left_max_y:?}"
+    );
+    assert!(
+        preview_max_y > px(200.),
+        "expected preview pane to overflow and be scrollable, got max_offset.y={preview_max_y:?}"
+    );
+
+    // Scroll left list down.
+    let list_bounds = visual
+        .debug_bounds("agent-session-manager-list")
+        .expect("list bounds");
+    for _ in 0..4 {
+        visual.simulate_event(ScrollEvent {
+            position: list_bounds.center(),
+            delta: ScrollDelta::Lines(point(0., -5.)),
+            ..ScrollEvent::default()
+        });
+        frame(visual);
+    }
+    let left_offset_y = visual.update(|_, cx| {
+        workspace
+            .read(cx)
+            .agent_panel
+            .session_manager_scroll
+            .offset()
+            .y
+    });
+    assert!(
+        left_offset_y < px(-10.),
+        "expected left list to scroll down, got offset.y={left_offset_y:?}"
+    );
+
+    // Scroll right preview pane down and verify preview header stays pinned.
+    let preview_scroll_bounds = visual
+        .debug_bounds("agent-session-manager-preview-scroll")
+        .expect("preview scroll bounds");
+    for _ in 0..6 {
+        visual.simulate_event(ScrollEvent {
+            position: preview_scroll_bounds.center(),
+            delta: ScrollDelta::Lines(point(0., -5.)),
+            ..ScrollEvent::default()
+        });
+        frame(visual);
+    }
+    let preview_offset_y = visual.update(|_, cx| {
+        workspace
+            .read(cx)
+            .agent_panel
+            .session_manager_preview_scroll
+            .offset()
+            .y
+    });
+    assert!(
+        preview_offset_y < px(-20.),
+        "expected preview pane to scroll down, got offset.y={preview_offset_y:?}"
+    );
+    let preview_after = visual
+        .debug_bounds("agent-session-manager-preview")
+        .expect("preview after scroll");
+    let preview_hdr_after = visual
+        .debug_bounds("agent-session-manager-preview-header")
+        .expect("preview header after scroll");
+    assert!(
+        (preview_hdr_after.top() - preview_after.top()).abs() <= px(1.),
+        "preview header scrolled away: hdr={preview_hdr_after:?} preview={preview_after:?}"
+    );
+
+    // Narrow viewport check (640x440).
+    visual.simulate_resize(size(px(640.), px(440.)));
+    frame(visual);
+    frame(visual);
+    assert_geometry(visual, px(640.), px(440.), "640x440");
+
+    Ok(())
+}
