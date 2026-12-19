@@ -355,6 +355,7 @@ pub(crate) struct BackgroundAgentSession {
     pub(crate) steering_queue: Vec<String>,
     pub(crate) follow_up_queue: Vec<String>,
     pub(crate) local_queued_prompts: Vec<QueuedPrompt>,
+    pub(crate) pending_immediate_prompt: Option<QueuedPrompt>,
     pub(crate) usage: Option<AgentUsage>,
     pub(crate) fork_messages: Vec<ForkMessage>,
     pub(crate) pending_interaction: Option<InteractionRequest>,
@@ -445,10 +446,81 @@ impl Render for StackedSplitDivider {
 }
 
 /// Locally queued user prompt waiting for agent readiness or turn completion.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(crate) struct QueuedPrompt {
     pub(crate) text: String,
+    pub(crate) raw_text: String,
+    pub(crate) attachments: Vec<ContextAttachment>,
     pub(crate) images: Vec<AgentImage>,
+}
+
+impl PartialEq for QueuedPrompt {
+    fn eq(&self, other: &Self) -> bool {
+        self.text == other.text && self.images == other.images
+    }
+}
+
+impl QueuedPrompt {
+    pub(super) fn preview_text(&self) -> String {
+        let raw_collapsed = collapse_whitespace(&self.raw_text);
+        if !raw_collapsed.is_empty() {
+            return raw_collapsed;
+        }
+        if !self.attachments.is_empty() {
+            return self
+                .attachments
+                .iter()
+                .map(ContextAttachment::chip_label)
+                .collect::<Vec<_>>()
+                .join(", ");
+        }
+        if !self.images.is_empty() {
+            return t!("agent.clipboard_image").into_owned();
+        }
+        collapse_whitespace(&self.text)
+    }
+
+    pub(super) fn full_tooltip_text(&self) -> String {
+        let body = if !self.raw_text.trim().is_empty() {
+            self.raw_text.trim().to_owned()
+        } else {
+            self.text.trim().to_owned()
+        };
+        if self.attachments.is_empty() {
+            return body;
+        }
+        let att_labels = self
+            .attachments
+            .iter()
+            .map(ContextAttachment::chip_label)
+            .collect::<Vec<_>>()
+            .join(", ");
+        if body.is_empty() {
+            att_labels
+        } else {
+            format!("{body}\n[{att_labels}]")
+        }
+    }
+
+    pub(super) fn attachment_count(&self) -> usize {
+        if !self.attachments.is_empty() {
+            self.attachments.len()
+        } else {
+            self.images.len()
+        }
+    }
+}
+
+pub(super) fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub(super) fn send_now_shortcut_label() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "⌘+Enter"
+    } else {
+        "Ctrl+Enter"
+    }
 }
 
 impl std::fmt::Display for QueuedPrompt {
@@ -685,6 +757,7 @@ pub(in crate::workspace) struct AgentPanelState {
     pub(crate) steering_queue: Vec<String>,
     pub(crate) follow_up_queue: Vec<String>,
     pub(crate) local_queued_prompts: Vec<QueuedPrompt>,
+    pub(crate) pending_immediate_prompt: Option<QueuedPrompt>,
     pub(crate) usage: Option<AgentUsage>,
     pub(crate) fork_messages: Vec<ForkMessage>,
     pub(crate) pending_interaction: Option<InteractionRequest>,
@@ -910,14 +983,18 @@ impl AgentPanelState {
                     this.update_composer_completion(cx);
                     cx.notify();
                 }
-                InputEvent::PressEnter { shift, .. } => {
+                InputEvent::PressEnter { secondary, shift } => {
                     if !*shift {
-                        let delivery = if this.agent_panel.is_streaming_or_active() {
-                            DeliveryMode::Steer
+                        if *secondary && this.agent_panel.is_streaming_or_active() {
+                            this.send_agent_prompt_immediately(window, cx);
                         } else {
-                            DeliveryMode::Normal
-                        };
-                        this.send_agent_prompt(delivery, window, cx);
+                            let delivery = if this.agent_panel.is_streaming_or_active() {
+                                DeliveryMode::Steer
+                            } else {
+                                DeliveryMode::Normal
+                            };
+                            this.send_agent_prompt(delivery, window, cx);
+                        }
                     }
                 }
                 InputEvent::Focus => {
@@ -959,6 +1036,7 @@ impl AgentPanelState {
             steering_queue: Vec::new(),
             follow_up_queue: Vec::new(),
             local_queued_prompts: Vec::new(),
+            pending_immediate_prompt: None,
             usage: None,
             fork_messages: Vec::new(),
             pending_interaction: None,
@@ -1123,6 +1201,7 @@ impl AgentPanelState {
             || self.pending_interaction.is_some()
             || !self.pending_interaction_queue.is_empty()
             || !self.local_queued_prompts.is_empty()
+            || self.pending_immediate_prompt.is_some()
             || self
                 .pending_edit
                 .as_ref()
@@ -1192,6 +1271,7 @@ impl AgentPanelState {
         self.steering_queue.clear();
         self.follow_up_queue.clear();
         self.local_queued_prompts.clear();
+        self.pending_immediate_prompt = None;
         self.usage = None;
         self.fork_messages.clear();
         self.clear_active_interaction();
@@ -3523,6 +3603,7 @@ impl Workspace {
             steering_queue: std::mem::take(&mut self.agent_panel.steering_queue),
             follow_up_queue: std::mem::take(&mut self.agent_panel.follow_up_queue),
             local_queued_prompts: std::mem::take(&mut self.agent_panel.local_queued_prompts),
+            pending_immediate_prompt: self.agent_panel.pending_immediate_prompt.take(),
             usage: self.agent_panel.usage.take(),
             fork_messages: std::mem::take(&mut self.agent_panel.fork_messages),
             pending_interaction: self.agent_panel.pending_interaction.take(),
@@ -3618,6 +3699,7 @@ impl Workspace {
         self.agent_panel.steering_queue = bg.steering_queue;
         self.agent_panel.follow_up_queue = bg.follow_up_queue;
         self.agent_panel.local_queued_prompts = bg.local_queued_prompts;
+        self.agent_panel.pending_immediate_prompt = bg.pending_immediate_prompt;
         self.agent_panel.usage = bg.usage;
         self.agent_panel.fork_messages = bg.fork_messages;
         self.agent_panel.pending_interaction_queue = bg.pending_interaction_queue;
@@ -4476,9 +4558,10 @@ impl Workspace {
             self.agent_panel.record_prompt_history(&history_entry);
             self.agent_panel.local_queued_prompts.push(QueuedPrompt {
                 text: message_text,
+                raw_text,
+                attachments: std::mem::take(&mut self.agent_panel.attachments),
                 images,
             });
-            self.agent_panel.attachments.clear();
             self.agent_panel.composer_input.update(cx, |state, cx| {
                 state.set_value("", window, cx);
             });
@@ -4504,9 +4587,10 @@ impl Workspace {
             self.agent_panel.record_prompt_history(&history_entry);
             self.agent_panel.local_queued_prompts.push(QueuedPrompt {
                 text: message_text,
+                raw_text,
+                attachments: std::mem::take(&mut self.agent_panel.attachments),
                 images,
             });
-            self.agent_panel.attachments.clear();
             self.agent_panel.composer_input.update(cx, |state, cx| {
                 state.set_value("", window, cx);
             });
@@ -4527,9 +4611,10 @@ impl Workspace {
             self.agent_panel.record_prompt_history(&history_entry);
             self.agent_panel.local_queued_prompts.push(QueuedPrompt {
                 text: message_text,
+                raw_text,
+                attachments: std::mem::take(&mut self.agent_panel.attachments),
                 images,
             });
-            self.agent_panel.attachments.clear();
             self.agent_panel.composer_input.update(cx, |state, cx| {
                 state.set_value("", window, cx);
             });
@@ -4562,7 +4647,248 @@ impl Workspace {
         });
         self.agent_panel.completion = None;
         self.agent_panel.request_scroll_to_bottom(true, cx);
+        self.sync_composer_placeholder(window, cx);
         self.set_agent_last_error(None, cx);
+        cx.notify();
+    }
+
+    fn build_composer_prompt_payload(&self, raw_text: &str) -> (String, String, Vec<AgentImage>) {
+        let trimmed = raw_text.trim();
+        let mut parts = Vec::new();
+        let mut images = Vec::new();
+        for attachment in &self.agent_panel.attachments {
+            if let Some(formatted) = attachment.format_for_prompt() {
+                parts.push(formatted);
+            }
+            if let ContextAttachment::Image {
+                mime_type,
+                base64_data,
+                ..
+            } = attachment
+            {
+                images.push(AgentImage {
+                    data: base64_data.clone(),
+                    mime_type: mime_type.clone(),
+                });
+            }
+        }
+        if !trimmed.is_empty() {
+            parts.push(trimmed.to_owned());
+        }
+        (trimmed.to_owned(), parts.join("\n\n"), images)
+    }
+
+    fn dispatch_local_queued_prompt(
+        &mut self,
+        prompt: QueuedPrompt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some(handle) = &self.agent_panel.active_handle {
+            if let Err(error) = handle.driver.send(AgentCommand::Prompt {
+                text: prompt.text.clone(),
+                delivery: DeliveryMode::Normal,
+                images: prompt.images.clone(),
+            }) {
+                self.agent_panel.local_queued_prompts.insert(0, prompt);
+                self.set_agent_last_error(Some(error.to_string()), cx);
+                false
+            } else {
+                self.agent_panel.prompt_in_flight = true;
+                self.materialize_fresh_empty_acp_session();
+                self.agent_panel.request_scroll_to_bottom(true, cx);
+                self.sync_composer_placeholder(window, cx);
+                true
+            }
+        } else {
+            self.agent_panel.local_queued_prompts.insert(0, prompt);
+            false
+        }
+    }
+
+    fn start_interrupt_and_send(&mut self, prompt: QueuedPrompt, cx: &mut Context<Self>) {
+        if let Some(prev) = self.agent_panel.pending_immediate_prompt.replace(prompt) {
+            self.agent_panel.local_queued_prompts.insert(0, prev);
+        }
+        if !self.agent_panel.abort_in_flight {
+            let Some(handle) = self.agent_panel.active_handle.clone() else {
+                if let Some(p) = self.agent_panel.pending_immediate_prompt.take() {
+                    self.agent_panel.local_queued_prompts.insert(0, p);
+                }
+                return;
+            };
+            self.agent_panel.abort_in_flight = true;
+            self.agent_panel.clear_active_interaction();
+            self.agent_panel.pending_interaction_queue.clear();
+            if let Err(error) = handle.driver.send(AgentCommand::Abort) {
+                self.agent_panel.abort_in_flight = false;
+                if let Some(p) = self.agent_panel.pending_immediate_prompt.take() {
+                    self.agent_panel.local_queued_prompts.insert(0, p);
+                }
+                self.set_agent_last_error(Some(error.to_string()), cx);
+            }
+        }
+    }
+
+    pub(in crate::workspace) fn send_agent_prompt_immediately(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.agent_panel.is_composer_read_only() {
+            return;
+        }
+        if self.agent_panel.focused_subagent_id.is_some() || self.agent_panel.pending_edit.is_some()
+        {
+            self.send_agent_prompt(DeliveryMode::Normal, window, cx);
+            return;
+        }
+        let raw_text = self.agent_panel.composer_input.read(cx).value().to_string();
+        if raw_text.trim().is_empty() && self.agent_panel.attachments.is_empty() {
+            return;
+        }
+        if !self.agent_panel.is_streaming_or_active() {
+            self.send_agent_prompt(DeliveryMode::Normal, window, cx);
+            return;
+        }
+        if self.agent_panel.capabilities.supports_steering {
+            self.send_agent_prompt(DeliveryMode::Steer, window, cx);
+            return;
+        }
+        let (history_entry, message_text, images) = self.build_composer_prompt_payload(&raw_text);
+        let prompt = QueuedPrompt {
+            text: message_text,
+            raw_text,
+            attachments: std::mem::take(&mut self.agent_panel.attachments),
+            images,
+        };
+        self.agent_panel.record_prompt_history(&history_entry);
+        self.agent_panel.composer_input.update(cx, |state, cx| {
+            state.set_value("", window, cx);
+        });
+        self.agent_panel.completion = None;
+        self.set_agent_last_error(None, cx);
+        self.start_interrupt_and_send(prompt, cx);
+        cx.notify();
+    }
+
+    pub(in crate::workspace) fn send_local_queued_prompt_immediately(
+        &mut self,
+        idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.agent_panel.is_composer_read_only()
+            || idx >= self.agent_panel.local_queued_prompts.len()
+        {
+            return;
+        }
+        let prompt = self.agent_panel.local_queued_prompts.remove(idx);
+        if matches!(self.agent_panel.run_state, AgentRunState::Starting) {
+            self.agent_panel.local_queued_prompts.insert(0, prompt);
+        } else if !self.agent_panel.is_streaming_or_active() {
+            self.dispatch_local_queued_prompt(prompt, window, cx);
+        } else if self.agent_panel.capabilities.supports_steering {
+            if let Some(handle) = &self.agent_panel.active_handle {
+                if let Err(error) = handle.driver.send(AgentCommand::Prompt {
+                    text: prompt.text.clone(),
+                    delivery: DeliveryMode::Steer,
+                    images: prompt.images.clone(),
+                }) {
+                    self.agent_panel.local_queued_prompts.insert(0, prompt);
+                    self.set_agent_last_error(Some(error.to_string()), cx);
+                }
+            } else {
+                self.agent_panel.local_queued_prompts.insert(0, prompt);
+            }
+        } else {
+            self.start_interrupt_and_send(prompt, cx);
+        }
+        cx.notify();
+    }
+
+    pub(in crate::workspace) fn edit_local_queued_prompt(
+        &mut self,
+        idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.agent_panel.is_composer_read_only()
+            || idx >= self.agent_panel.local_queued_prompts.len()
+        {
+            return;
+        }
+        let prompt = self.agent_panel.local_queued_prompts.remove(idx);
+        self.restore_single_queued_prompt_to_composer(prompt, window, cx);
+    }
+
+    pub(in crate::workspace) fn edit_pending_immediate_prompt(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.agent_panel.is_composer_read_only() {
+            return;
+        }
+        if let Some(prompt) = self.agent_panel.pending_immediate_prompt.take() {
+            self.restore_single_queued_prompt_to_composer(prompt, window, cx);
+        }
+    }
+
+    fn restore_single_queued_prompt_to_composer(
+        &mut self,
+        prompt: QueuedPrompt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut restored_atts = Vec::new();
+        let restored_text = restore_queued_prompt_parts(
+            prompt,
+            &mut restored_atts,
+            &mut self.agent_panel.next_image_attachment_id,
+        );
+        if !restored_atts.is_empty() {
+            restored_atts.append(&mut self.agent_panel.attachments);
+            self.agent_panel.attachments = restored_atts;
+        }
+        let current = self.agent_panel.composer_input.read(cx).value().to_string();
+        let next_text = if current.trim().is_empty() {
+            restored_text
+        } else if restored_text.is_empty() {
+            current
+        } else {
+            format!("{restored_text}\n{current}")
+        };
+        self.agent_panel.composer_input.update(cx, |state, cx| {
+            state.set_value(next_text, window, cx);
+        });
+        self.agent_panel.completion = None;
+        self.focus_agent_composer(window, cx);
+        cx.notify();
+    }
+
+    pub(in crate::workspace) fn clear_remote_agent_queue(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.agent_panel.is_composer_read_only()
+            || self.agent_panel.focused_subagent_id.is_some()
+        {
+            return;
+        }
+        if self.agent_panel.steering_queue.is_empty() && self.agent_panel.follow_up_queue.is_empty()
+        {
+            return;
+        }
+        let Some(handle) = self.agent_panel.active_handle.clone() else {
+            return;
+        };
+        if let Err(error) = handle.driver.send(AgentCommand::ClearQueue) {
+            self.set_agent_last_error(Some(error.to_string()), cx);
+        } else {
+            self.focus_agent_composer(window, cx);
+        }
         cx.notify();
     }
 
@@ -5302,6 +5628,9 @@ impl Workspace {
         let Some(handle) = self.agent_panel.active_handle.clone() else {
             return;
         };
+        if let Some(pending) = self.agent_panel.pending_immediate_prompt.take() {
+            self.agent_panel.local_queued_prompts.insert(0, pending);
+        }
         self.agent_panel.abort_in_flight = true;
         self.agent_panel.clear_active_interaction();
         self.agent_panel.pending_interaction_queue.clear();
@@ -7284,31 +7613,25 @@ impl Workspace {
         true
     }
 
-    fn drain_next_local_queued_prompt(&mut self, cx: &mut Context<Self>) {
+    fn drain_next_local_queued_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.agent_panel.read_only_session.is_some()
             || self.agent_panel.pending_fork_read_only_backup.is_some()
-            || self.agent_panel.local_queued_prompts.is_empty()
             || self.agent_panel.is_streaming_or_active()
         {
             return;
         }
-        let prompt = self.agent_panel.local_queued_prompts.remove(0);
-        if let Some(handle) = &self.agent_panel.active_handle {
-            if let Err(error) = handle.driver.send(AgentCommand::Prompt {
-                text: prompt.text.clone(),
-                delivery: DeliveryMode::Normal,
-                images: prompt.images.clone(),
-            }) {
-                self.agent_panel.local_queued_prompts.insert(0, prompt);
-                self.set_agent_last_error(Some(error.to_string()), cx);
-            } else {
-                self.agent_panel.prompt_in_flight = true;
-                self.materialize_fresh_empty_acp_session();
-                self.agent_panel.request_scroll_to_bottom(true, cx);
-            }
-        } else {
-            self.agent_panel.local_queued_prompts.insert(0, prompt);
-        }
+        let next = self
+            .agent_panel
+            .pending_immediate_prompt
+            .take()
+            .or_else(|| {
+                (!self.agent_panel.local_queued_prompts.is_empty())
+                    .then(|| self.agent_panel.local_queued_prompts.remove(0))
+            });
+        let Some(prompt) = next else {
+            return;
+        };
+        self.dispatch_local_queued_prompt(prompt, window, cx);
     }
 
     pub(in crate::workspace) fn apply_agent_event(
@@ -7416,7 +7739,7 @@ impl Workspace {
                 });
                 self.sync_composer_placeholder(window, cx);
                 self.apply_saved_preferences_if_needed();
-                self.drain_next_local_queued_prompt(cx);
+                self.drain_next_local_queued_prompt(window, cx);
                 let stale = self
                     .agent_panel
                     .sessions_last_fetched
@@ -7927,21 +8250,25 @@ impl Workspace {
                 self.agent_panel.abort_in_flight = false;
                 self.agent_panel.snapshot.is_streaming = false;
                 self.agent_panel.run_state = AgentRunState::Idle;
+                let immediate = self.agent_panel.pending_immediate_prompt.take();
                 if aborted {
                     self.agent_panel.clear_active_interaction();
                     self.agent_panel.pending_interaction_queue.clear();
-                    let queued = std::mem::take(&mut self.agent_panel.local_queued_prompts);
-                    if !queued.is_empty() {
-                        let current = self.agent_panel.composer_input.read(cx).value().to_string();
-                        if let Some(next_text) = restore_local_queued_prompts(
-                            queued,
-                            &mut self.agent_panel.attachments,
-                            &mut self.agent_panel.next_image_attachment_id,
-                            current,
-                        ) {
-                            self.agent_panel.composer_input.update(cx, |state, cx| {
-                                state.set_value(next_text, window, cx);
-                            });
+                    if immediate.is_none() {
+                        let queued = std::mem::take(&mut self.agent_panel.local_queued_prompts);
+                        if !queued.is_empty() {
+                            let current =
+                                self.agent_panel.composer_input.read(cx).value().to_string();
+                            if let Some(next_text) = restore_local_queued_prompts(
+                                queued,
+                                &mut self.agent_panel.attachments,
+                                &mut self.agent_panel.next_image_attachment_id,
+                                current,
+                            ) {
+                                self.agent_panel.composer_input.update(cx, |state, cx| {
+                                    state.set_value(next_text, window, cx);
+                                });
+                            }
                         }
                     }
                 }
@@ -7953,8 +8280,10 @@ impl Workspace {
                 }
                 self.refresh_agent_sessions(window, cx);
                 self.index_active_agent_transcript(true, cx);
-                if !aborted {
-                    self.drain_next_local_queued_prompt(cx);
+                if let Some(prompt) = immediate {
+                    self.dispatch_local_queued_prompt(prompt, window, cx);
+                } else if !aborted {
+                    self.drain_next_local_queued_prompt(window, cx);
                 }
             }
             AgentEvent::InteractionRequested(req) => {
@@ -8584,8 +8913,12 @@ impl Workspace {
                 bg.main_draft_attachments.clear();
                 bg.last_error = None;
                 bg.usage = None;
-                if !bg.is_streaming_or_active() && !bg.local_queued_prompts.is_empty() {
-                    let prompt = bg.local_queued_prompts.remove(0);
+                if !bg.is_streaming_or_active()
+                    && let Some(prompt) = bg.pending_immediate_prompt.take().or_else(|| {
+                        (!bg.local_queued_prompts.is_empty())
+                            .then(|| bg.local_queued_prompts.remove(0))
+                    })
+                {
                     if let Err(error) = bg.handle.driver.send(AgentCommand::Prompt {
                         text: prompt.text.clone(),
                         delivery: DeliveryMode::Normal,
@@ -9043,22 +9376,40 @@ impl Workspace {
                 bg.run_state = AgentRunState::Idle;
                 bg.has_unread_output = true;
                 bg.last_active_at = Instant::now();
+                let immediate = bg.pending_immediate_prompt.take();
                 if aborted {
                     bg.pending_interaction = None;
                     bg.pending_interaction_queue.clear();
                     bg.interaction_form_draft = None;
                     bg.interaction_deadline = None;
                     bg.interaction_timeout_task = Task::ready(());
-                    let queued = std::mem::take(&mut bg.local_queued_prompts);
-                    if let Some(next_text) = restore_local_queued_prompts(
-                        queued,
-                        &mut bg.draft_attachments,
-                        &mut next_img_id,
-                        std::mem::take(&mut bg.draft_text),
-                    ) {
-                        bg.draft_text = next_text;
+                    if immediate.is_none() {
+                        let queued = std::mem::take(&mut bg.local_queued_prompts);
+                        if let Some(next_text) = restore_local_queued_prompts(
+                            queued,
+                            &mut bg.draft_attachments,
+                            &mut next_img_id,
+                            std::mem::take(&mut bg.draft_text),
+                        ) {
+                            bg.draft_text = next_text;
+                        }
                     }
-                } else if !bg.is_streaming_or_active() && !bg.local_queued_prompts.is_empty() {
+                }
+                if let Some(prompt) = immediate {
+                    if let Err(error) = bg.handle.driver.send(AgentCommand::Prompt {
+                        text: prompt.text.clone(),
+                        delivery: DeliveryMode::Normal,
+                        images: prompt.images.clone(),
+                    }) {
+                        bg.local_queued_prompts.insert(0, prompt);
+                        bg.last_error = Some(error.to_string());
+                    } else {
+                        bg.prompt_in_flight = true;
+                    }
+                } else if !aborted
+                    && !bg.is_streaming_or_active()
+                    && !bg.local_queued_prompts.is_empty()
+                {
                     let prompt = bg.local_queued_prompts.remove(0);
                     if let Err(error) = bg.handle.driver.send(AgentCommand::Prompt {
                         text: prompt.text.clone(),
@@ -9503,7 +9854,10 @@ impl Workspace {
             if self.agent_panel.capabilities.supports_steering {
                 t!("agent.composer_streaming_placeholder")
             } else {
-                t!("agent.composer_queue_placeholder")
+                t!(
+                    "agent.composer_queue_placeholder",
+                    shortcut = send_now_shortcut_label()
+                )
             }
         } else {
             t!("agent.composer_placeholder")
@@ -10364,17 +10718,15 @@ fn first_user_prompt_title(transcript: &[TranscriptItem]) -> Option<String> {
     }
 }
 
-fn restore_local_queued_prompts(
-    queued: Vec<QueuedPrompt>,
+fn restore_queued_prompt_parts(
+    prompt: QueuedPrompt,
     attachments: &mut Vec<ContextAttachment>,
     next_image_id: &mut u64,
-    draft_text: String,
-) -> Option<String> {
-    if queued.is_empty() {
-        return None;
-    }
-    let mut restored_texts = Vec::new();
-    for prompt in queued {
+) -> String {
+    if !prompt.attachments.is_empty() || !prompt.raw_text.is_empty() {
+        attachments.extend(prompt.attachments);
+        prompt.raw_text
+    } else {
         let (atts, body) = parse_prompt_with_attachments(&prompt.text);
         attachments.extend(atts);
         for img in prompt.images {
@@ -10388,6 +10740,22 @@ fn restore_local_queued_prompts(
                 thumbnail: None,
             });
         }
+        body
+    }
+}
+
+fn restore_local_queued_prompts(
+    queued: Vec<QueuedPrompt>,
+    attachments: &mut Vec<ContextAttachment>,
+    next_image_id: &mut u64,
+    draft_text: String,
+) -> Option<String> {
+    if queued.is_empty() {
+        return None;
+    }
+    let mut restored_texts = Vec::new();
+    for prompt in queued {
+        let body = restore_queued_prompt_parts(prompt, attachments, next_image_id);
         if !body.is_empty() {
             restored_texts.push(body);
         }

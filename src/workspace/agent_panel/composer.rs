@@ -34,6 +34,7 @@ use crate::{
 
 use super::{
     CompletionTrigger, ComposerCompletionState, ContextAttachment, attach_agent_path_hover,
+    collapse_whitespace,
 };
 
 const MAX_COMPLETIONS: usize = 10;
@@ -901,6 +902,471 @@ impl Workspace {
                 || self.config.current().keyboard.vim_mode)
     }
 
+    pub(super) fn render_agent_queue_strip(
+        &self,
+        cx: &Context<Self>,
+        colors: Palette,
+    ) -> Option<AnyElement> {
+        if self.agent_panel.focused_subagent().is_some() {
+            return None;
+        }
+        let has_remote = !self.agent_panel.steering_queue.is_empty()
+            || !self.agent_panel.follow_up_queue.is_empty();
+        let total_count = usize::from(self.agent_panel.pending_immediate_prompt.is_some())
+            + self.agent_panel.steering_queue.len()
+            + self.agent_panel.follow_up_queue.len()
+            + self.agent_panel.local_queued_prompts.len();
+        if total_count == 0 {
+            return None;
+        }
+
+        let is_read_only = self.agent_panel.is_composer_read_only();
+        let meta_size = (cx.theme().font_size - px(1.)).max(px(11.));
+        let micro_size = (cx.theme().font_size - px(1.5)).max(px(10.5));
+
+        Some(
+            v_flex()
+                .id("agent-queue-strip")
+                .debug_selector(|| "agent-queue-strip".into())
+                .mx_2()
+                .mb_1p5()
+                .rounded(px(8.))
+                .bg(colors.soft.opacity(0.5))
+                .border_1()
+                .border_color(colors.border.opacity(0.4))
+                .flex_shrink_0()
+                .overflow_hidden()
+                .child(
+                    h_flex()
+                        .px_2p5()
+                        .py_1()
+                        .gap_1p5()
+                        .items_center()
+                        .justify_between()
+                        .border_b_1()
+                        .border_color(colors.border.opacity(0.25))
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .min_w_0()
+                                .child(icon(IconName::ListOrdered, colors.muted, 11.))
+                                .child(
+                                    div()
+                                        .text_size(micro_size)
+                                        .font_medium()
+                                        .text_color(colors.muted)
+                                        .child(t!(
+                                            "agent.queued_messages_header",
+                                            count = total_count
+                                        )),
+                                ),
+                        )
+                        .when(has_remote, |hdr| {
+                            hdr.child(
+                                quiet_button("agent-remote-queue-restore")
+                                    .debug_selector(|| "agent-remote-queue-restore".into())
+                                    .h(px(18.))
+                                    .px_1p5()
+                                    .label_size(micro_size)
+                                    .disabled(is_read_only)
+                                    .label(t!("agent.restore_queue_to_edit"))
+                                    .tooltip(t!("agent.restore_queue_tooltip"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.clear_remote_agent_queue(window, cx);
+                                    })),
+                            )
+                        }),
+                )
+                .child(
+                    v_flex()
+                        .id("agent-queue-rows")
+                        .max_h(px(132.))
+                        .overflow_y_scroll()
+                        .py_0p5()
+                        .when_some(
+                            self.agent_panel.pending_immediate_prompt.as_ref(),
+                            |list, prompt| {
+                                let preview = prompt.preview_text();
+                                let tooltip_text = prompt.full_tooltip_text();
+                                let att_count = prompt.attachment_count();
+                                list.child(
+                                    h_flex()
+                                        .id("agent-immediate-queue-row")
+                                        .debug_selector(|| "agent-immediate-queue-row".into())
+                                        .w_full()
+                                        .px_2()
+                                        .py_1()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .bg(colors.accent.opacity(0.06))
+                                        .child(
+                                            h_flex()
+                                                .flex_shrink_0()
+                                                .gap_1()
+                                                .px_1p5()
+                                                .py(px(1.))
+                                                .items_center()
+                                                .rounded(px(4.))
+                                                .bg(colors.accent.opacity(0.14))
+                                                .child(
+                                                    Spinner::new()
+                                                        .with_size(gpui_component::Size::XSmall)
+                                                        .color(colors.accent),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(micro_size)
+                                                        .font_medium()
+                                                        .text_color(colors.accent)
+                                                        .child(t!("agent.sending_now_badge")),
+                                                ),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .id("agent-immediate-queue-text")
+                                                .flex_1()
+                                                .min_w_0()
+                                                .gap_1()
+                                                .items_center()
+                                                .when(!tooltip_text.is_empty(), |el| {
+                                                    el.tooltip(move |window, cx| {
+                                                        Tooltip::new(tooltip_text.clone())
+                                                            .build(window, cx)
+                                                    })
+                                                })
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_size(meta_size)
+                                                        .text_color(colors.ink)
+                                                        .child(preview),
+                                                )
+                                                .when(att_count > 0, |el| {
+                                                    el.child(
+                                                        h_flex()
+                                                            .flex_shrink_0()
+                                                            .gap_0p5()
+                                                            .px_1()
+                                                            .py(px(0.5))
+                                                            .items_center()
+                                                            .rounded(px(4.))
+                                                            .bg(colors.soft)
+                                                            .child(icon(
+                                                                IconName::FileText,
+                                                                colors.muted,
+                                                                10.,
+                                                            ))
+                                                            .child(
+                                                                div()
+                                                                    .text_size(micro_size)
+                                                                    .text_color(colors.muted)
+                                                                    .child(att_count.to_string()),
+                                                            ),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .flex_shrink_0()
+                                                .gap_0p5()
+                                                .items_center()
+                                                .child(
+                                                    compact_icon_button(
+                                                        "agent-immediate-queue-edit",
+                                                        IconName::Pencil,
+                                                        t!("agent.edit_queued_tooltip"),
+                                                    )
+                                                    .debug_selector(|| {
+                                                        "agent-immediate-queue-edit".into()
+                                                    })
+                                                    .size(px(18.))
+                                                    .disabled(is_read_only)
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.edit_pending_immediate_prompt(
+                                                            window, cx,
+                                                        );
+                                                    })),
+                                                )
+                                                .child(
+                                                    compact_icon_button(
+                                                        "agent-immediate-queue-cancel",
+                                                        IconName::X,
+                                                        t!("agent.remove_queued_tooltip"),
+                                                    )
+                                                    .debug_selector(|| {
+                                                        "agent-immediate-queue-cancel".into()
+                                                    })
+                                                    .size(px(18.))
+                                                    .disabled(is_read_only)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.agent_panel.pending_immediate_prompt =
+                                                            None;
+                                                        cx.notify();
+                                                    })),
+                                                ),
+                                        ),
+                                )
+                            },
+                        )
+                        .children(self.agent_panel.steering_queue.iter().enumerate().map(
+                            |(idx, item)| {
+                                let preview = collapse_whitespace(item);
+                                let full_text = item.clone();
+                                h_flex()
+                                    .id(SharedString::from(format!("agent-steer-row:{idx}")))
+                                    .debug_selector(move || format!("agent-steer-row:{idx}"))
+                                    .w_full()
+                                    .px_2()
+                                    .py_1()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .hover(|s| s.bg(colors.hover.opacity(0.55)))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px_1p5()
+                                            .py(px(1.))
+                                            .rounded(px(4.))
+                                            .bg(colors.accent.opacity(0.12))
+                                            .text_size(micro_size)
+                                            .font_medium()
+                                            .text_color(colors.accent)
+                                            .child(t!("agent.steer")),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "agent-steer-text:{idx}"
+                                            )))
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(meta_size)
+                                            .text_color(colors.ink)
+                                            .when(!full_text.trim().is_empty(), |el| {
+                                                el.tooltip(move |window, cx| {
+                                                    Tooltip::new(full_text.clone())
+                                                        .build(window, cx)
+                                                })
+                                            })
+                                            .child(preview),
+                                    )
+                            },
+                        ))
+                        .children(self.agent_panel.follow_up_queue.iter().enumerate().map(
+                            |(idx, item)| {
+                                let preview = collapse_whitespace(item);
+                                let full_text = item.clone();
+                                h_flex()
+                                    .id(SharedString::from(format!("agent-followup-row:{idx}")))
+                                    .debug_selector(move || format!("agent-followup-row:{idx}"))
+                                    .w_full()
+                                    .px_2()
+                                    .py_1()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .hover(|s| s.bg(colors.hover.opacity(0.55)))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px_1p5()
+                                            .py(px(1.))
+                                            .rounded(px(4.))
+                                            .bg(colors.soft)
+                                            .text_size(micro_size)
+                                            .font_medium()
+                                            .text_color(colors.muted)
+                                            .child(t!("agent.queue")),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "agent-followup-text:{idx}"
+                                            )))
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(meta_size)
+                                            .text_color(colors.ink)
+                                            .when(!full_text.trim().is_empty(), |el| {
+                                                el.tooltip(move |window, cx| {
+                                                    Tooltip::new(full_text.clone())
+                                                        .build(window, cx)
+                                                })
+                                            })
+                                            .child(preview),
+                                    )
+                            },
+                        ))
+                        .children(
+                            self.agent_panel
+                                .local_queued_prompts
+                                .iter()
+                                .enumerate()
+                                .map(|(idx, item)| {
+                                    let preview = item.preview_text();
+                                    let tooltip_text = item.full_tooltip_text();
+                                    let att_count = item.attachment_count();
+                                    h_flex()
+                                        .id(SharedString::from(format!(
+                                            "agent-local-queue-row:{idx}"
+                                        )))
+                                        .debug_selector(move || {
+                                            format!("agent-local-queue-row:{idx}")
+                                        })
+                                        .w_full()
+                                        .px_2()
+                                        .py_1()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .hover(|s| s.bg(colors.hover.opacity(0.55)))
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px_1p5()
+                                                .py(px(1.))
+                                                .rounded(px(4.))
+                                                .bg(colors.soft)
+                                                .text_size(micro_size)
+                                                .font_medium()
+                                                .text_color(colors.muted)
+                                                .child(t!("agent.queue")),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .id(SharedString::from(format!(
+                                                    "agent-local-queue-text:{idx}"
+                                                )))
+                                                .flex_1()
+                                                .min_w_0()
+                                                .gap_1()
+                                                .items_center()
+                                                .when(!tooltip_text.is_empty(), |el| {
+                                                    el.tooltip(move |window, cx| {
+                                                        Tooltip::new(tooltip_text.clone())
+                                                            .build(window, cx)
+                                                    })
+                                                })
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_size(meta_size)
+                                                        .text_color(colors.ink)
+                                                        .child(preview),
+                                                )
+                                                .when(att_count > 0, |el| {
+                                                    el.child(
+                                                        h_flex()
+                                                            .flex_shrink_0()
+                                                            .gap_0p5()
+                                                            .px_1()
+                                                            .py(px(0.5))
+                                                            .items_center()
+                                                            .rounded(px(4.))
+                                                            .bg(colors.soft)
+                                                            .child(icon(
+                                                                IconName::FileText,
+                                                                colors.muted,
+                                                                10.,
+                                                            ))
+                                                            .child(
+                                                                div()
+                                                                    .text_size(micro_size)
+                                                                    .text_color(colors.muted)
+                                                                    .child(att_count.to_string()),
+                                                            ),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .flex_shrink_0()
+                                                .gap_0p5()
+                                                .items_center()
+                                                .child(
+                                                    compact_icon_button(
+                                                        SharedString::from(format!(
+                                                            "agent-local-queue-send-now:{idx}"
+                                                        )),
+                                                        IconName::Send,
+                                                        t!("agent.send_now_tooltip"),
+                                                    )
+                                                    .debug_selector(move || {
+                                                        format!("agent-local-queue-send-now:{idx}")
+                                                    })
+                                                    .size(px(18.))
+                                                    .disabled(is_read_only)
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.send_local_queued_prompt_immediately(
+                                                                idx, window, cx,
+                                                            );
+                                                        },
+                                                    )),
+                                                )
+                                                .child(
+                                                    compact_icon_button(
+                                                        SharedString::from(format!(
+                                                            "agent-local-queue-edit:{idx}"
+                                                        )),
+                                                        IconName::Pencil,
+                                                        t!("agent.edit_queued_tooltip"),
+                                                    )
+                                                    .debug_selector(move || {
+                                                        format!("agent-local-queue-edit:{idx}")
+                                                    })
+                                                    .size(px(18.))
+                                                    .disabled(is_read_only)
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.edit_local_queued_prompt(
+                                                                idx, window, cx,
+                                                            );
+                                                        },
+                                                    )),
+                                                )
+                                                .child(
+                                                    compact_icon_button(
+                                                        SharedString::from(format!(
+                                                            "agent-local-queue-remove:{idx}"
+                                                        )),
+                                                        IconName::X,
+                                                        t!("agent.remove_queued_tooltip"),
+                                                    )
+                                                    .debug_selector(move || {
+                                                        format!("agent-local-queue-remove:{idx}")
+                                                    })
+                                                    .size(px(18.))
+                                                    .disabled(is_read_only)
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            if idx
+                                                                < this
+                                                                    .agent_panel
+                                                                    .local_queued_prompts
+                                                                    .len()
+                                                            {
+                                                                this.agent_panel
+                                                                    .local_queued_prompts
+                                                                    .remove(idx);
+                                                                cx.notify();
+                                                            }
+                                                        },
+                                                    )),
+                                                ),
+                                        )
+                                }),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
     pub(super) fn render_agent_composer(
         &self,
         window: &Window,
@@ -979,10 +1445,6 @@ impl Workspace {
         };
         let has_acp_pickers = can_select_mode || !visible_config_options.is_empty();
         let workspace = cx.weak_entity();
-        let has_queue = !in_subagent
-            && (!self.agent_panel.steering_queue.is_empty()
-                || !self.agent_panel.follow_up_queue.is_empty()
-                || !self.agent_panel.local_queued_prompts.is_empty());
 
         let body_size = cx.theme().font_size;
         let meta_size = (body_size - px(1.)).max(px(11.));
@@ -1484,100 +1946,6 @@ impl Workspace {
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.cancel_pending_message_edit(window, cx);
                                 })),
-                        ),
-                )
-            })
-            .when(has_queue, |composer| {
-                composer.child(
-                    h_flex()
-                        .id("agent-queue-pills")
-                        .debug_selector(|| "agent-queue-pills".into())
-                        .flex_wrap()
-                        .gap_1()
-                        .children(self.agent_panel.steering_queue.iter().enumerate().map(
-                            |(idx, item)| {
-                                div()
-                                    .id(SharedString::from(format!("agent-steer-pill:{idx}")))
-                                    .px_1p5()
-                                    .py(px(1.))
-                                    .rounded(px(6.))
-                                    .bg(colors.accent.opacity(0.12))
-                                    .text_size(micro_size)
-                                    .text_color(colors.accent)
-                                    .max_w(px(220.))
-                                    .truncate()
-                                    .child(t!("agent.queued_steer", text = item))
-                            },
-                        ))
-                        .children(self.agent_panel.follow_up_queue.iter().enumerate().map(
-                            |(idx, item)| {
-                                div()
-                                    .id(SharedString::from(format!("agent-followup-pill:{idx}")))
-                                    .px_1p5()
-                                    .py(px(1.))
-                                    .rounded(px(6.))
-                                    .bg(colors.soft)
-                                    .text_size(micro_size)
-                                    .text_color(colors.muted)
-                                    .max_w(px(220.))
-                                    .truncate()
-                                    .child(t!("agent.queued_follow_up", text = item))
-                            },
-                        ))
-                        .children(
-                            self.agent_panel
-                                .local_queued_prompts
-                                .iter()
-                                .enumerate()
-                                .map(|(idx, item)| {
-                                    h_flex()
-                                        .id(SharedString::from(format!(
-                                            "agent-local-queue-pill:{idx}"
-                                        )))
-                                        .debug_selector(move || {
-                                            format!("agent-local-queue-pill:{idx}")
-                                        })
-                                        .pl_1p5()
-                                        .pr_0p5()
-                                        .py(px(1.))
-                                        .gap_1()
-                                        .items_center()
-                                        .rounded(px(6.))
-                                        .bg(colors.soft)
-                                        .child(
-                                            div()
-                                                .max_w(px(200.))
-                                                .truncate()
-                                                .text_size(micro_size)
-                                                .text_color(colors.muted)
-                                                .child(t!("agent.queued_follow_up", text = item)),
-                                        )
-                                        .child(
-                                            compact_icon_button(
-                                                SharedString::from(format!(
-                                                    "agent-local-queue-remove:{idx}"
-                                                )),
-                                                IconName::X,
-                                                t!("common.close"),
-                                            )
-                                            .size(px(14.))
-                                            .on_click(
-                                                cx.listener(move |this, _, _, cx| {
-                                                    if idx
-                                                        < this
-                                                            .agent_panel
-                                                            .local_queued_prompts
-                                                            .len()
-                                                    {
-                                                        this.agent_panel
-                                                            .local_queued_prompts
-                                                            .remove(idx);
-                                                        cx.notify();
-                                                    }
-                                                }),
-                                            ),
-                                        )
-                                }),
                         ),
                 )
             })

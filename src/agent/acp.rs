@@ -2737,6 +2737,7 @@ impl AcpSessionSlot {
             AgentCommand::SetAutoCompaction { .. }
             | AgentCommand::SetAutoRetry { .. }
             | AgentCommand::AbortRetry
+            | AgentCommand::ClearQueue
             | AgentCommand::Shutdown => {}
         }
     }

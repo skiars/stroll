@@ -14034,6 +14034,497 @@ fn agent_panel_edit_preserves_images_and_abort_restores_local_queued_prompts() -
 }
 
 #[test]
+fn agent_panel_docked_queue_strip_controls_and_send_now_shortcut() -> Result<()> {
+    use super::ContextAttachment;
+    use crate::agent::{
+        AgentEndpoint, AgentProfile, AgentProtocol, ProjectAgentHub,
+        protocol::{AgentCapabilities, AgentImage, AgentSessionSnapshot, DeliveryMode},
+    };
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(&root)?;
+    fs::write(root.join("README.md"), "# Demo\n")?;
+    init_git_repo(&root)?;
+
+    let (app, workspace, handle) = setup_workspace(&root, "[lsp]\nenabled = false\n", None)?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    let project_key = visual.update(|_, cx| {
+        workspace
+            .read(cx)
+            .repository
+            .as_deref()
+            .map(ProjectAgentHub::project_key)
+            .unwrap()
+    });
+    let profile = AgentProfile {
+        id: "acp".into(),
+        label: "ACP".into(),
+        protocol: AgentProtocol::Acp,
+        command: "mock-acp".into(),
+        args: Vec::new(),
+        env: Default::default(),
+    };
+    let driver = MockBatch2Driver::new(AgentCapabilities {
+        supports_steering: false,
+        supports_follow_up: false,
+        ..Default::default()
+    });
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.session.agent_open = Some(true);
+            let h = this.agent_panel.hub.insert(
+                project_key.clone(),
+                root.clone(),
+                profile.clone(),
+                AgentEndpoint::Local,
+                driver.clone(),
+            );
+            this.attach_agent_handle(h, window, cx);
+        });
+    });
+
+    driver.emit(AgentEvent::Ready {
+        state: AgentSessionSnapshot {
+            session_id: Some("sess-queue-strip".into()),
+            is_streaming: false,
+            ..Default::default()
+        },
+        models: Vec::new(),
+        thinking_levels: Vec::new(),
+        messages: vec![TranscriptItem::User {
+            id: "u1".into(),
+            text: "Start".into(),
+            timestamp_ms: None,
+        }],
+    });
+    wait(visual, "agent ready", |visual| {
+        visual.update(|_, cx| {
+            matches!(
+                workspace.read(cx).agent_panel.run_state,
+                AgentRunState::Idle
+            )
+        })
+    })?;
+
+    driver.emit(AgentEvent::RunStateChanged(AgentRunState::Streaming));
+    wait(visual, "streaming with shortcut hint", |visual| {
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            matches!(ws.agent_panel.run_state, AgentRunState::Streaming)
+                && ws
+                    .agent_panel
+                    .composer_input
+                    .read(cx)
+                    .presentation()
+                    .placeholder()
+                    .contains(super::send_now_shortcut_label())
+        })
+    })?;
+
+    // Queue 2 messages (first carries file + custom-labeled image attachment).
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.attachments.push(ContextAttachment::File {
+                path: "README.md".into(),
+            });
+            this.agent_panel.attachments.push(ContextAttachment::Image {
+                id: 9,
+                label: "shot.png".into(),
+                mime_type: "image/png".into(),
+                base64_data: "AQID".into(),
+                thumbnail: None,
+            });
+            this.agent_panel.composer_input.update(cx, |input, cx| {
+                input.set_value("first queued", window, cx);
+            });
+            this.send_agent_prompt(DeliveryMode::FollowUp, window, cx);
+
+            this.agent_panel.composer_input.update(cx, |input, cx| {
+                input.set_value("second queued", window, cx);
+            });
+            this.send_agent_prompt(DeliveryMode::FollowUp, window, cx);
+
+            assert_eq!(this.agent_panel.local_queued_prompts.len(), 2);
+        });
+    });
+
+    // Docked queue strip sits cleanly above the composer with per-item controls.
+    wait(visual, "queue strip rendered above composer", |visual| {
+        visual.debug_bounds("agent-queue-strip").is_some()
+            && visual.debug_bounds("agent-composer").is_some()
+            && visual.debug_bounds("agent-local-queue-row:0").is_some()
+            && visual.debug_bounds("agent-local-queue-row:1").is_some()
+            && visual
+                .debug_bounds("agent-local-queue-send-now:0")
+                .is_some()
+            && visual.debug_bounds("agent-local-queue-edit:0").is_some()
+            && visual.debug_bounds("agent-local-queue-remove:0").is_some()
+    })?;
+    let strip_bounds = visual.debug_bounds("agent-queue-strip").unwrap();
+    let composer_bounds = visual.debug_bounds("agent-composer").unwrap();
+    assert!(
+        strip_bounds.bottom() <= composer_bounds.top(),
+        "expected queue strip ({strip_bounds:?}) above composer ({composer_bounds:?})"
+    );
+
+    // Clicking Edit restores text + lossless attachments ahead of existing draft and focuses composer.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.composer_input.update(cx, |input, cx| {
+                input.set_value("draft tail", window, cx);
+            });
+        });
+    });
+    frame(visual);
+    let edit_btn = visual.debug_bounds("agent-local-queue-edit:0").unwrap();
+    visual.simulate_click(edit_btn.center(), Modifiers::none());
+    wait(
+        visual,
+        "edit restores queued item ahead of draft",
+        |visual| {
+            visual.update(|window, cx| {
+                let ws = workspace.read(cx);
+                ws.agent_panel.local_queued_prompts.len() == 1
+                && ws.agent_panel.composer_input.read(cx).value().as_str()
+                    == "first queued\ndraft tail"
+                && ws.agent_panel.attachments.iter().any(|att| {
+                    matches!(
+                        att,
+                        ContextAttachment::Image { label, base64_data, .. }
+                            if label == "shot.png" && base64_data == "AQID"
+                    )
+                })
+                && ws.agent_panel.attachments.iter().any(|att| {
+                    matches!(att, ContextAttachment::File { path } if path == "README.md")
+                })
+                && ws
+                    .agent_panel
+                    .composer_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            })
+        },
+    )?;
+
+    // Clear composer and queue another item so we have 2 items in queue: "second queued" and "third queued".
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.attachments.clear();
+            this.agent_panel.composer_input.update(cx, |input, cx| {
+                input.set_value("third queued", window, cx);
+            });
+            this.send_agent_prompt(DeliveryMode::FollowUp, window, cx);
+            assert_eq!(this.agent_panel.local_queued_prompts.len(), 2);
+        });
+    });
+    frame(visual);
+    let _ = driver.take_commands();
+
+    // Send-now on queued row 0 sets pending_immediate_prompt, shows badge row, and emits Abort.
+    let send_now_row_btn = visual.debug_bounds("agent-local-queue-send-now:0").unwrap();
+    visual.simulate_click(send_now_row_btn.center(), Modifiers::none());
+    let mut saw_abort = false;
+    wait(
+        visual,
+        "immediate row visible and Abort emitted",
+        |visual| {
+            if driver
+                .take_commands()
+                .iter()
+                .any(|c| matches!(c, AgentCommand::Abort))
+            {
+                saw_abort = true;
+            }
+            saw_abort
+                && visual.debug_bounds("agent-immediate-queue-row").is_some()
+                && visual.update(|_, cx| {
+                    workspace
+                        .read(cx)
+                        .agent_panel
+                        .pending_immediate_prompt
+                        .as_ref()
+                        .is_some_and(|p| p.raw_text == "second queued")
+                })
+        },
+    )?;
+
+    // Settling with aborted:true dispatches the immediate prompt and keeps "third queued" in queue.
+    driver.emit(AgentEvent::AgentSettled { aborted: true });
+    wait(
+        visual,
+        "immediate prompt dispatched without dumping queue",
+        |visual| {
+            visual.update(|_, cx| {
+                let ws = workspace.read(cx);
+                ws.agent_panel.pending_immediate_prompt.is_none()
+                    && ws.agent_panel.local_queued_prompts == ["third queued"]
+                    && ws.agent_panel.composer_input.read(cx).value().is_empty()
+            })
+        },
+    )?;
+    let cmds = driver.take_commands();
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            AgentCommand::Prompt { text, delivery: DeliveryMode::Normal, .. }
+                if text == "second queued"
+        )),
+        "expected immediate prompt dispatch, got {cmds:?}"
+    );
+
+    // Ctrl+Enter / Cmd+Enter while streaming interrupts and sends immediately.
+    driver.emit(AgentEvent::RunStateChanged(AgentRunState::Streaming));
+    wait(visual, "streaming again", |visual| {
+        visual.update(|_, cx| {
+            matches!(
+                workspace.read(cx).agent_panel.run_state,
+                AgentRunState::Streaming
+            )
+        })
+    })?;
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.composer_input.update(cx, |input, cx| {
+                input.set_value("urgent interrupt", window, cx);
+                input.focus(window, cx);
+            });
+        });
+    });
+    frame(visual);
+    let _ = driver.take_commands();
+    visual.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-enter"
+    } else {
+        "ctrl-enter"
+    });
+    wait(
+        visual,
+        "shortcut queued immediate prompt and emitted Abort",
+        |visual| {
+            visual.update(|_, cx| {
+                let ws = workspace.read(cx);
+                ws.agent_panel
+                    .pending_immediate_prompt
+                    .as_ref()
+                    .is_some_and(|p| p.raw_text == "urgent interrupt")
+                    && ws.agent_panel.composer_input.read(cx).value().is_empty()
+                    && ws.agent_panel.local_queued_prompts == ["third queued"]
+            })
+        },
+    )?;
+    assert!(
+        driver
+            .take_commands()
+            .iter()
+            .any(|c| matches!(c, AgentCommand::Abort))
+    );
+    driver.emit(AgentEvent::AgentSettled { aborted: true });
+    wait(visual, "shortcut immediate prompt sent", |visual| {
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            ws.agent_panel.pending_immediate_prompt.is_none()
+                && ws.agent_panel.local_queued_prompts == ["third queued"]
+        })
+    })?;
+    assert!(driver.take_commands().iter().any(|c| matches!(
+        c,
+        AgentCommand::Prompt { text, delivery: DeliveryMode::Normal, .. }
+            if text == "urgent interrupt"
+    )));
+
+    // Footer stays unchanged (Queue + Stop only, no extra Send-now button), and manual Stop restores both pending + queued items.
+    driver.emit(AgentEvent::RunStateChanged(AgentRunState::Streaming));
+    wait(visual, "streaming for footer and stop test", |visual| {
+        visual.update(|_, cx| {
+            matches!(
+                workspace.read(cx).agent_panel.run_state,
+                AgentRunState::Streaming
+            )
+        })
+    })?;
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.composer_input.update(cx, |input, cx| {
+                input.set_value("button interrupt", window, cx);
+                input.focus(window, cx);
+            });
+        });
+    });
+    wait(
+        visual,
+        "agent-queue-button visible without send-now button",
+        |visual| {
+            visual.debug_bounds("agent-queue-button").is_some()
+                && visual.debug_bounds("agent-send-now-button").is_none()
+        },
+    )?;
+    visual.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-enter"
+    } else {
+        "ctrl-enter"
+    });
+    wait(visual, "shortcut set pending_immediate_prompt", |visual| {
+        visual.update(|_, cx| {
+            workspace
+                .read(cx)
+                .agent_panel
+                .pending_immediate_prompt
+                .as_ref()
+                .is_some_and(|p| p.raw_text == "button interrupt")
+        })
+    })?;
+    let _ = driver.take_commands();
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.abort_agent_run(window, cx);
+        });
+    });
+    driver.emit(AgentEvent::AgentSettled { aborted: true });
+    wait(
+        visual,
+        "manual stop restores pending immediate and queued prompts",
+        |visual| {
+            visual.update(|_, cx| {
+                let ws = workspace.read(cx);
+                ws.agent_panel.pending_immediate_prompt.is_none()
+                    && ws.agent_panel.local_queued_prompts.is_empty()
+                    && ws.agent_panel.composer_input.read(cx).value().as_str()
+                        == "button interrupt\nthird queued"
+            })
+        },
+    )?;
+
+    // Keep AgentImage referenced for clarity of image attachment check.
+    let _ = AgentImage {
+        data: String::new(),
+        mime_type: String::new(),
+    };
+    Ok(())
+}
+
+#[test]
+fn agent_panel_pi_docked_queue_strip_and_bulk_restore() -> Result<()> {
+    use crate::agent::{
+        AgentEndpoint, AgentProfile, AgentProtocol, ProjectAgentHub,
+        protocol::{AgentCapabilities, AgentSessionSnapshot},
+    };
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(&root)?;
+    fs::write(root.join("README.md"), "# Demo\n")?;
+    init_git_repo(&root)?;
+
+    let (app, workspace, handle) = setup_workspace(&root, "[lsp]\nenabled = false\n", None)?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    let project_key = visual.update(|_, cx| {
+        workspace
+            .read(cx)
+            .repository
+            .as_deref()
+            .map(ProjectAgentHub::project_key)
+            .unwrap()
+    });
+    let profile = AgentProfile {
+        id: "pi".into(),
+        label: "Pi".into(),
+        protocol: AgentProtocol::PiRpc,
+        command: "mock-pi".into(),
+        args: Vec::new(),
+        env: Default::default(),
+    };
+    let driver = MockBatch2Driver::new(AgentCapabilities {
+        supports_steering: true,
+        supports_follow_up: true,
+        ..Default::default()
+    });
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.session.agent_open = Some(true);
+            let h = this.agent_panel.hub.insert(
+                project_key.clone(),
+                root.clone(),
+                profile.clone(),
+                AgentEndpoint::Local,
+                driver.clone(),
+            );
+            this.attach_agent_handle(h, window, cx);
+        });
+    });
+
+    driver.emit(AgentEvent::Ready {
+        state: AgentSessionSnapshot {
+            session_id: Some("sess-pi-queue".into()),
+            is_streaming: true,
+            ..Default::default()
+        },
+        models: Vec::new(),
+        thinking_levels: Vec::new(),
+        messages: Vec::new(),
+    });
+    driver.emit(AgentEvent::QueueUpdated {
+        steering: vec!["s1".into()],
+        follow_up: vec!["f1".into()],
+    });
+
+    wait(visual, "pi queue strip rendered above composer", |visual| {
+        visual.debug_bounds("agent-queue-strip").is_some()
+            && visual.debug_bounds("agent-composer").is_some()
+            && visual.debug_bounds("agent-steer-row:0").is_some()
+            && visual.debug_bounds("agent-followup-row:0").is_some()
+            && visual.debug_bounds("agent-remote-queue-restore").is_some()
+    })?;
+    let strip_bounds = visual.debug_bounds("agent-queue-strip").unwrap();
+    let composer_bounds = visual.debug_bounds("agent-composer").unwrap();
+    assert!(
+        strip_bounds.bottom() <= composer_bounds.top(),
+        "expected pi queue strip ({strip_bounds:?}) above composer ({composer_bounds:?})"
+    );
+
+    let _ = driver.take_commands();
+    let restore_btn = visual.debug_bounds("agent-remote-queue-restore").unwrap();
+    visual.simulate_click(restore_btn.center(), Modifiers::none());
+    let mut saw_clear_queue = false;
+    wait(visual, "ClearQueue sent without Abort", |_| {
+        let cmds = driver.take_commands();
+        assert!(
+            !cmds.iter().any(|c| matches!(c, AgentCommand::Abort)),
+            "bulk restore must not send Abort: {cmds:?}"
+        );
+        if cmds.iter().any(|c| matches!(c, AgentCommand::ClearQueue)) {
+            saw_clear_queue = true;
+        }
+        saw_clear_queue
+    })?;
+
+    // Explicitly check command wasn't missed: emit QueueClearedRestored and verify restore.
+    driver.emit(AgentEvent::QueueClearedRestored {
+        steering: vec!["s1".into()],
+        follow_up: vec!["f1".into()],
+    });
+    wait(
+        visual,
+        "pi queue cleared and restored to composer",
+        |visual| {
+            visual.update(|_, cx| {
+                let ws = workspace.read(cx);
+                ws.agent_panel.steering_queue.is_empty()
+                    && ws.agent_panel.follow_up_queue.is_empty()
+                    && ws.agent_panel.composer_input.read(cx).value().as_str() == "s1\nf1"
+            })
+        },
+    )?;
+
+    Ok(())
+}
+
+#[test]
 fn agent_panel_builtin_slash_commands_and_input_interaction_enter_and_timeout() -> Result<()> {
     use crate::agent::{
         AgentEndpoint, AgentProfile, AgentProtocol, ProjectAgentHub,

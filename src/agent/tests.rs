@@ -1935,6 +1935,33 @@ for raw in sys.stdin.buffer:
             AgentEvent::QueueUpdated { steering, .. } if *steering == ["steer me"] => Some(()),
             _ => None,
         });
+        driver.send(AgentCommand::ClearQueue).unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::QueueClearedRestored {
+                steering,
+                follow_up,
+            } => {
+                assert_eq!(steering.as_slice(), ["steer 1"]);
+                assert_eq!(follow_up.as_slice(), ["follow 1"]);
+                Some(())
+            }
+            _ => None,
+        });
+        let pre_abort_log: Vec<Value> = fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect();
+        assert!(
+            pre_abort_log
+                .iter()
+                .any(|entry| entry["type"] == "clear_queue"),
+            "expected clear_queue command to be sent"
+        );
+        assert!(
+            !pre_abort_log.iter().any(|entry| entry["type"] == "abort"),
+            "ClearQueue must not send abort"
+        );
         driver.send(AgentCommand::Abort).unwrap();
         recv_until(&events, Duration::from_secs(5), |ev| match ev {
             AgentEvent::QueueClearedRestored {

@@ -603,6 +603,7 @@ pub(crate) enum AgentCommand {
         images: Vec<AgentImage>,
     },
     Abort,
+    ClearQueue,
     SwitchSession {
         path: PathBuf,
     },

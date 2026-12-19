@@ -104,6 +104,7 @@ impl Workspace {
         let subagents_strip = self.render_agent_subagents_strip(cx, colors);
         let plan_strip = self.render_agent_plan_strip(cx, colors);
         let interaction = self.render_agent_interaction_bar(window, cx, colors);
+        let queue_strip = self.render_agent_queue_strip(cx, colors);
         let status_strip = self.render_agent_extension_statuses(cx, colors);
         let run_status_banner = self.render_agent_status_banner(cx, colors);
         let above_widgets = self.render_agent_widgets(WidgetPlacement::AboveEditor, cx, colors);
@@ -179,6 +180,7 @@ impl Workspace {
             .when_some(subagents_strip, |panel, strip| panel.child(strip))
             .when_some(plan_strip, |panel, strip| panel.child(strip))
             .when_some(interaction, |panel, bar| panel.child(bar))
+            .when_some(queue_strip, |panel, strip| panel.child(strip))
             .child(composer)
             .when_some(below_widgets, |panel, w| panel.child(w))
             .into_any_element()

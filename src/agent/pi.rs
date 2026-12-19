@@ -44,6 +44,7 @@ enum PendingKind {
     RefreshThinkingLevels,
     RefreshStats,
     Prompt { message: String },
+    ClearQueue,
     ClearQueueForAbort,
     Abort,
     SwitchSession,
@@ -486,6 +487,9 @@ impl PiSession {
                     PendingKind::ClearQueueForAbort,
                     json!({ "type": "clear_queue" }),
                 );
+            }
+            AgentCommand::ClearQueue => {
+                self.send_rpc(PendingKind::ClearQueue, json!({ "type": "clear_queue" }));
             }
             AgentCommand::SwitchSession { path } => {
                 self.cancel_pending_ui_requests();
@@ -1033,6 +1037,24 @@ impl PiSession {
                         self.emit(AgentEvent::RunStateChanged(AgentRunState::Streaming));
                     }
                     _ => {}
+                }
+            }
+            PendingKind::ClearQueue => {
+                if success {
+                    let (steering, follow_up) = data
+                        .map(|d| {
+                            (
+                                string_array(d.get("steering")),
+                                string_array(d.get("followUp")),
+                            )
+                        })
+                        .unwrap_or_default();
+                    self.emit(AgentEvent::QueueClearedRestored {
+                        steering,
+                        follow_up,
+                    });
+                } else {
+                    self.emit(AgentEvent::Error(error.to_owned()));
                 }
             }
             PendingKind::ClearQueueForAbort => {
