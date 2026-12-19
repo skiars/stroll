@@ -225,6 +225,7 @@
   "agent.usage_cost": "费用",
   "agent.usage_input": "输入",
   "agent.usage_output": "输出",
+  "agent.usage_thinking": "思考",
   "agent.waiting_for_response": "正在等待响应…",
   "ai.agents_page": "AI 与智能体",
   "ai.agents_page_description": "配置编程代理配置及内联 AI 供应商设置。",

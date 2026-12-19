@@ -2051,6 +2051,7 @@ fn parse_usage(value: &Value) -> Option<AgentUsage> {
     Some(AgentUsage {
         input: value.get("input").and_then(Value::as_u64).unwrap_or(0),
         output: value.get("output").and_then(Value::as_u64).unwrap_or(0),
+        thought_tokens: 0,
         cache_read: value.get("cacheRead").and_then(Value::as_u64).unwrap_or(0),
         cache_write: value.get("cacheWrite").and_then(Value::as_u64).unwrap_or(0),
         total_tokens: value
@@ -2074,6 +2075,7 @@ fn parse_session_stats_usage(data: &Value) -> Option<AgentUsage> {
     Some(AgentUsage {
         input: tokens.get("input").and_then(Value::as_u64).unwrap_or(0),
         output: tokens.get("output").and_then(Value::as_u64).unwrap_or(0),
+        thought_tokens: 0,
         cache_read: tokens.get("cacheRead").and_then(Value::as_u64).unwrap_or(0),
         cache_write: tokens
             .get("cacheWrite")

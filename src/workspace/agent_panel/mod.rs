@@ -39,7 +39,7 @@ use crate::{
             AgentPlanEntry, AgentRunState, AgentSessionSnapshot, AgentUsage, AssistantBlock,
             DeliveryMode, ExtensionWidget, ForkMessage, FormField, FormFieldKind,
             InteractionRequest, InteractionResponse, NotifyLevel, SubagentInfo, SubagentState,
-            ToolCallStatus, TranscriptItem,
+            ToolCallStatus, TranscriptItem, merge_agent_usage, reconcile_usage_on_model_change,
         },
         session_index::{
             IndexedSessionRecord, SessionIndexStats, endpoint_key_for_endpoint,
@@ -7758,6 +7758,11 @@ impl Workspace {
                 ) {
                     self.apply_pref_restore_op(op);
                 }
+                reconcile_usage_on_model_change(
+                    &mut self.agent_panel.usage,
+                    self.agent_panel.snapshot.model.as_ref(),
+                    model.as_ref(),
+                );
                 self.agent_panel.snapshot.model = model;
             }
             AgentEvent::ThinkingLevelChanged { level } => {
@@ -8888,6 +8893,11 @@ impl Workspace {
                 {
                     pref_restores.push(op);
                 }
+                reconcile_usage_on_model_change(
+                    &mut bg.usage,
+                    bg.snapshot.model.as_ref(),
+                    model.as_ref(),
+                );
                 bg.snapshot.model = model;
                 notify_workspace = true;
             }
@@ -10029,6 +10039,11 @@ fn apply_subagent_updated_into(
         subagent_order.push(sid.clone());
         subagents.insert(sid.clone(), SubagentViewState::from_info(info));
     } else if let Some(sub) = subagents.get_mut(&sid) {
+        reconcile_usage_on_model_change(
+            &mut sub.usage,
+            sub.info.model.as_ref(),
+            info.model.as_ref(),
+        );
         sub.info = info;
         sub.run_state = match &sub.info.state {
             SubagentState::Running | SubagentState::RequiresAction => AgentRunState::Streaming,
@@ -10726,21 +10741,6 @@ fn should_rescan_after_tool(tool_name: &str) -> bool {
         || lower.contains("delete")
         || lower.contains("move")
         || lower.contains("execute")
-}
-
-fn merge_agent_usage(prev: Option<&AgentUsage>, usage: AgentUsage) -> AgentUsage {
-    AgentUsage {
-        context_tokens: usage
-            .context_tokens
-            .or_else(|| prev.and_then(|p| p.context_tokens)),
-        context_window: usage
-            .context_window
-            .or_else(|| prev.and_then(|p| p.context_window)),
-        context_percent: usage
-            .context_percent
-            .or_else(|| prev.and_then(|p| p.context_percent)),
-        ..usage
-    }
 }
 
 #[allow(clippy::too_many_arguments)]

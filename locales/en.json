@@ -225,6 +225,7 @@
   "agent.usage_cost": "Cost",
   "agent.usage_input": "Input",
   "agent.usage_output": "Output",
+  "agent.usage_thinking": "Thinking",
   "agent.waiting_for_response": "Waiting for response…",
   "ai.agents_page": "AI & Agents",
   "ai.agents_page_description": "Configure coding agent profiles and inline AI provider settings.",

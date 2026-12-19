@@ -199,6 +199,8 @@ pub(crate) struct AgentUsage {
     #[serde(default)]
     pub output: u64,
     #[serde(default)]
+    pub thought_tokens: u64,
+    #[serde(default)]
     pub cache_read: u64,
     #[serde(default)]
     pub cache_write: u64,
@@ -212,6 +214,99 @@ pub(crate) struct AgentUsage {
     pub context_window: Option<u64>,
     #[serde(default)]
     pub context_percent: Option<f64>,
+}
+
+impl AgentUsage {
+    pub(crate) fn has_token_breakdown(&self) -> bool {
+        self.input > 0
+            || self.output > 0
+            || self.thought_tokens > 0
+            || self.cache_read > 0
+            || self.cache_write > 0
+            || self.total_tokens > 0
+    }
+}
+
+pub(crate) fn merge_agent_usage(prev: Option<&AgentUsage>, usage: AgentUsage) -> AgentUsage {
+    let (input, output, thought_tokens, cache_read, cache_write, total_tokens) =
+        if usage.has_token_breakdown() {
+            (
+                usage.input,
+                usage.output,
+                usage.thought_tokens,
+                usage.cache_read,
+                usage.cache_write,
+                usage.total_tokens,
+            )
+        } else if let Some(p) = prev {
+            (
+                p.input,
+                p.output,
+                p.thought_tokens,
+                p.cache_read,
+                p.cache_write,
+                p.total_tokens,
+            )
+        } else {
+            (0, 0, 0, 0, 0, 0)
+        };
+    let cost_total = if usage.cost_total > 0.0 {
+        usage.cost_total
+    } else {
+        prev.map(|p| p.cost_total).unwrap_or(0.0)
+    };
+    let context_tokens = usage
+        .context_tokens
+        .or_else(|| prev.and_then(|p| p.context_tokens));
+    let context_window = usage
+        .context_window
+        .filter(|w| *w > 0)
+        .or_else(|| prev.and_then(|p| p.context_window).filter(|w| *w > 0));
+    let recomputed = match (context_tokens, context_window) {
+        (Some(used), Some(window)) if window > 0 => Some((used as f64 / window as f64) * 100.0),
+        _ => None,
+    };
+    let context_percent = if usage.context_percent.is_some() {
+        usage.context_percent
+    } else if usage.context_tokens.is_some() || usage.context_window.is_some() {
+        recomputed
+    } else {
+        prev.and_then(|p| p.context_percent).or(recomputed)
+    };
+
+    AgentUsage {
+        input,
+        output,
+        thought_tokens,
+        cache_read,
+        cache_write,
+        total_tokens,
+        cost_total,
+        context_tokens,
+        context_window,
+        context_percent,
+    }
+}
+
+pub(crate) fn reconcile_usage_on_model_change(
+    usage: &mut Option<AgentUsage>,
+    prev_model: Option<&AgentModelInfo>,
+    next_model: Option<&AgentModelInfo>,
+) {
+    let changed = matches!(
+        (prev_model, next_model),
+        (Some(p), Some(n)) if p.id != n.id || p.provider != n.provider
+    );
+    if !changed {
+        return;
+    }
+    if let Some(u) = usage.as_mut() {
+        u.context_window = next_model.and_then(|m| m.context_window).filter(|w| *w > 0);
+        u.context_percent = match (u.context_tokens, u.context_window) {
+            (Some(used), Some(window)) => Some((used as f64 / window as f64) * 100.0),
+            _ => None,
+        };
+    }
 }
 
 /// Current session state snapshot returned on handshake or state refresh.

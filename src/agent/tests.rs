@@ -10954,4 +10954,336 @@ for raw in sys.stdin.buffer:
         drop(c2_lines);
         let _ = c2.wait();
     }
+
+    #[test]
+    fn acp_usage_parsing_merging_and_model_change_reconciliation() {
+        use crate::agent::acp::parse_acp_usage;
+        use crate::agent::protocol::{
+            AgentModelInfo, AgentUsage, merge_agent_usage, reconcile_usage_on_model_change,
+        };
+
+        // Parses thoughtTokens even when it is the only non-zero field.
+        let thought_only = parse_acp_usage(&json!({ "thoughtTokens": 321 })).unwrap();
+        assert_eq!(thought_only.thought_tokens, 321);
+        assert!(thought_only.has_token_breakdown());
+
+        let thought_alias = parse_acp_usage(&json!({ "thought": 123 })).unwrap();
+        assert_eq!(thought_alias.thought_tokens, 123);
+
+        // Context-only usage_update preserves prior breakdown and recomputes percent.
+        let breakdown = parse_acp_usage(&json!({
+            "inputTokens": 1200,
+            "outputTokens": 300,
+            "thoughtTokens": 100,
+            "cachedReadTokens": 400,
+            "cachedWriteTokens": 50,
+            "totalTokens": 2050
+        }))
+        .unwrap();
+        let ctx_1m = parse_acp_usage(&json!({
+            "used": 200_000,
+            "size": 1_000_000,
+            "cost": { "amount": 0.12, "currency": "USD" }
+        }))
+        .unwrap();
+        let merged = merge_agent_usage(Some(&breakdown), ctx_1m);
+        assert_eq!(merged.input, 1200);
+        assert_eq!(merged.output, 300);
+        assert_eq!(merged.thought_tokens, 100);
+        assert_eq!(merged.cache_read, 400);
+        assert_eq!(merged.cache_write, 50);
+        assert_eq!(merged.total_tokens, 2050);
+        assert_eq!(merged.cost_total, 0.12);
+        assert_eq!(merged.context_tokens, Some(200_000));
+        assert_eq!(merged.context_window, Some(1_000_000));
+        assert_eq!(merged.context_percent, Some(20.0));
+
+        // Breakdown-only PromptResponse.usage preserves context window, tokens, percent, and cost.
+        let next_breakdown = parse_acp_usage(&json!({
+            "inputTokens": 2400,
+            "outputTokens": 600,
+            "totalTokens": 3000
+        }))
+        .unwrap();
+        let merged2 = merge_agent_usage(Some(&merged), next_breakdown);
+        assert_eq!(merged2.input, 2400);
+        assert_eq!(merged2.output, 600);
+        assert_eq!(merged2.thought_tokens, 0);
+        assert_eq!(merged2.total_tokens, 3000);
+        assert_eq!(merged2.cost_total, 0.12);
+        assert_eq!(merged2.context_tokens, Some(200_000));
+        assert_eq!(merged2.context_window, Some(1_000_000));
+        assert_eq!(merged2.context_percent, Some(20.0));
+
+        // Updating only context_tokens or context_window without explicit percent recalculates.
+        let updated_used = AgentUsage {
+            context_tokens: Some(500_000),
+            ..Default::default()
+        };
+        let merged3 = merge_agent_usage(Some(&merged2), updated_used);
+        assert_eq!(merged3.context_tokens, Some(500_000));
+        assert_eq!(merged3.context_window, Some(1_000_000));
+        assert_eq!(merged3.context_percent, Some(50.0));
+
+        let updated_window = AgentUsage {
+            context_window: Some(2_000_000),
+            ..Default::default()
+        };
+        let merged4 = merge_agent_usage(Some(&merged3), updated_window);
+        assert_eq!(merged4.context_tokens, Some(500_000));
+        assert_eq!(merged4.context_window, Some(2_000_000));
+        assert_eq!(merged4.context_percent, Some(25.0));
+
+        // If merged has context_tokens with no window, explicit context_percent is cleared.
+        let no_window_prev = AgentUsage {
+            context_tokens: Some(100),
+            context_window: None,
+            context_percent: Some(50.0),
+            ..Default::default()
+        };
+        let no_window_next = AgentUsage {
+            context_tokens: Some(200),
+            ..Default::default()
+        };
+        let merged5 = merge_agent_usage(Some(&no_window_prev), no_window_next);
+        assert_eq!(merged5.context_percent, None);
+
+        // Model change reconciliation: None -> Some and same model preserve usage.
+        let model_a = AgentModelInfo {
+            provider: "google".into(),
+            id: "gemini-4-neon".into(),
+            name: Some("Gemini 4 Neon".into()),
+            reasoning: None,
+            context_window: None,
+        };
+        let model_b_no_win = AgentModelInfo {
+            provider: "anthropic".into(),
+            id: "claude-opus-5-5".into(),
+            name: Some("Claude Opus 5.5".into()),
+            reasoning: None,
+            context_window: None,
+        };
+        let model_c_200k = AgentModelInfo {
+            provider: "anthropic".into(),
+            id: "claude-sonnet-5-5".into(),
+            name: Some("Claude Sonnet 5.5".into()),
+            reasoning: None,
+            context_window: Some(200_000),
+        };
+
+        let mut usage = Some(merged.clone());
+        reconcile_usage_on_model_change(&mut usage, None, Some(&model_a));
+        assert_eq!(usage.as_ref().unwrap().context_window, Some(1_000_000));
+        assert_eq!(usage.as_ref().unwrap().context_percent, Some(20.0));
+
+        reconcile_usage_on_model_change(&mut usage, Some(&model_a), Some(&model_a));
+        assert_eq!(usage.as_ref().unwrap().context_window, Some(1_000_000));
+        assert_eq!(usage.as_ref().unwrap().context_percent, Some(20.0));
+
+        // Switching to a model with unknown context_window clears stale window & percent.
+        reconcile_usage_on_model_change(&mut usage, Some(&model_a), Some(&model_b_no_win));
+        assert_eq!(usage.as_ref().unwrap().context_tokens, Some(200_000));
+        assert_eq!(usage.as_ref().unwrap().context_window, None);
+        assert_eq!(usage.as_ref().unwrap().context_percent, None);
+
+        // Switching to a model with a known context_window recomputes percent.
+        let mut usage2 = Some(AgentUsage {
+            context_tokens: Some(50_000),
+            context_window: Some(1_000_000),
+            context_percent: Some(5.0),
+            ..Default::default()
+        });
+        reconcile_usage_on_model_change(&mut usage2, Some(&model_a), Some(&model_c_200k));
+        assert_eq!(usage2.as_ref().unwrap().context_tokens, Some(50_000));
+        assert_eq!(usage2.as_ref().unwrap().context_window, Some(200_000));
+        assert_eq!(usage2.as_ref().unwrap().context_percent, Some(25.0));
+    }
+
+    #[test]
+    fn acp_driver_merges_usage_updates_and_invalidates_context_window_on_model_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let script_path = write_python_script(
+            dir.path(),
+            "mock_acp_usage_merge.py",
+            r#"#!/usr/bin/env python3
+import json, sys
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def config_options(model_id):
+    return [
+        {
+            "id": "model",
+            "category": "model",
+            "type": "select",
+            "currentValue": model_id,
+            "options": [
+                {"value": "gemini-4-neon", "name": "Gemini 4 Neon"},
+                {"value": "claude-opus-5-5", "name": "Claude Opus 5.5"},
+            ],
+        }
+    ]
+
+for raw in sys.stdin.buffer:
+    line = raw.decode("utf-8").rstrip("\r\n")
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {"loadSession": True},
+            },
+        })
+    elif method == "session/new":
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "sessionId": "acp-usage-1",
+                "configOptions": config_options("gemini-4-neon"),
+            },
+        })
+    elif method == "session/prompt":
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "acp-usage-1",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "Done"},
+                },
+            },
+        })
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "acp-usage-1",
+                "update": {
+                    "sessionUpdate": "usage_update",
+                    "used": 250000,
+                    "size": 1000000,
+                    "cost": {"amount": 0.05, "currency": "USD"},
+                },
+            },
+        })
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "stopReason": "end_turn",
+                "usage": {
+                    "inputTokens": 1200,
+                    "outputTokens": 300,
+                    "thoughtTokens": 150,
+                    "cachedReadTokens": 400,
+                    "totalTokens": 2050,
+                },
+            },
+        })
+    elif method == "session/set_config_option":
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "configOptions": config_options(params.get("value", "claude-opus-5-5")),
+            },
+        })
+"#,
+        );
+
+        let driver = AgentEndpoint::Local
+            .start_driver(AgentLaunch {
+                repository: repo.clone(),
+                cwd: repo,
+                profile: AgentProfile {
+                    id: "acp-usage-merge".into(),
+                    label: "ACP Usage Merge".into(),
+                    protocol: AgentProtocol::Acp,
+                    command: script_path.to_string_lossy().into_owned(),
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                },
+                session_path: None,
+            })
+            .unwrap();
+        let events = driver.events();
+
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready { .. } => Some(()),
+            _ => None,
+        });
+
+        driver
+            .send(AgentCommand::Prompt {
+                text: "check usage".into(),
+                delivery: DeliveryMode::Normal,
+                images: Vec::new(),
+            })
+            .unwrap();
+
+        let ended_usage = recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::MessageEnded {
+                item: TranscriptItem::Assistant { usage: Some(u), .. },
+            } => Some(u.clone()),
+            _ => None,
+        });
+        assert_eq!(ended_usage.input, 1200);
+        assert_eq!(ended_usage.output, 300);
+        assert_eq!(ended_usage.thought_tokens, 150);
+        assert_eq!(ended_usage.cache_read, 400);
+        assert_eq!(ended_usage.total_tokens, 2050);
+        assert_eq!(ended_usage.cost_total, 0.05);
+        assert_eq!(ended_usage.context_tokens, Some(250_000));
+        assert_eq!(ended_usage.context_window, Some(1_000_000));
+        assert_eq!(ended_usage.context_percent, Some(25.0));
+
+        // Verify RefreshState replays the merged last_usage.
+        driver.send(AgentCommand::RefreshState).unwrap();
+        let refreshed_usage = recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::UsageUpdated(u)
+                if u.input == 1200 && u.context_window == Some(1_000_000) =>
+            {
+                Some(u.clone())
+            }
+            _ => None,
+        });
+        assert_eq!(refreshed_usage.context_tokens, Some(250_000));
+        assert_eq!(refreshed_usage.context_percent, Some(25.0));
+        assert_eq!(refreshed_usage.cost_total, 0.05);
+
+        // Switch model via config option -> last_usage loses stale context_window/context_percent.
+        driver
+            .send(AgentCommand::SetModel {
+                provider: String::new(),
+                model_id: "claude-opus-5-5".into(),
+            })
+            .unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::ModelChanged { model: Some(m) } if m.id == "claude-opus-5-5" => Some(()),
+            _ => None,
+        });
+        driver.send(AgentCommand::RefreshState).unwrap();
+        let after_switch = recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::UsageUpdated(u) if u.context_window.is_none() => Some(u.clone()),
+            _ => None,
+        });
+        assert_eq!(after_switch.context_tokens, Some(250_000));
+        assert_eq!(after_switch.context_window, None);
+        assert_eq!(after_switch.context_percent, None);
+        assert_eq!(after_switch.input, 1200);
+        assert_eq!(after_switch.cost_total, 0.05);
+    }
 }

@@ -3014,6 +3014,7 @@ fn agent_panel_status_banners_usage_pill_and_inline_rename() -> Result<()> {
                 AgentEvent::UsageUpdated(crate::agent::protocol::AgentUsage {
                     input: 1200,
                     output: 300,
+                    thought_tokens: 0,
                     cache_read: 400,
                     cache_write: 100,
                     total_tokens: 2000,
@@ -3338,6 +3339,7 @@ fn agent_panel_narrow_width_prevents_header_and_composer_squeezing() -> Result<(
                 AgentEvent::UsageUpdated(crate::agent::protocol::AgentUsage {
                     input: 10_000,
                     output: 2_500,
+                    thought_tokens: 0,
                     cache_read: 0,
                     cache_write: 0,
                     total_tokens: 12_500,
@@ -7698,6 +7700,7 @@ fn agent_panel_usage_ring_supports_click_popover_and_hover() -> Result<()> {
                 AgentEvent::UsageUpdated(crate::agent::protocol::AgentUsage {
                     input: 1200,
                     output: 300,
+                    thought_tokens: 0,
                     cache_read: 400,
                     cache_write: 100,
                     total_tokens: 2000,
@@ -15147,6 +15150,7 @@ fn agent_panel_usage_ring_hover_card_survives_streaming_shift() -> Result<()> {
                 AgentEvent::UsageUpdated(crate::agent::protocol::AgentUsage {
                     input: 1200,
                     output: 300,
+                    thought_tokens: 0,
                     cache_read: 0,
                     cache_write: 0,
                     total_tokens: 1500,
@@ -15191,6 +15195,7 @@ fn agent_panel_usage_ring_hover_card_survives_streaming_shift() -> Result<()> {
                 AgentEvent::UsageUpdated(crate::agent::protocol::AgentUsage {
                     input: 2400,
                     output: 600,
+                    thought_tokens: 0,
                     cache_read: 0,
                     cache_write: 0,
                     total_tokens: 3000,
@@ -19688,6 +19693,169 @@ fn agent_panel_session_manager_layout_and_scroll_with_tall_content() -> Result<(
     frame(visual);
     frame(visual);
     assert_geometry(visual, px(640.), px(440.), "640x440");
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_usage_popover_hides_empty_breakdown_merges_and_reconciles_model_change() -> Result<()>
+{
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(&root)?;
+    fs::write(root.join("README.md"), "# Demo\n")?;
+    init_git_repo(&root)?;
+
+    let log_path = fixture.path().join("mock_pi_log.jsonl");
+    let mock_pi = write_mock_pi_script(fixture.path(), &log_path, &root)?;
+    let config_toml = format!(
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"pi\"\n[agent.profiles.pi]\nprotocol = \"pi_rpc\"\ncommand = {:?}\nargs = [\"--mode\", \"rpc\"]\n",
+        mock_pi.to_string_lossy()
+    );
+
+    let (app, workspace, handle) = setup_workspace(&root, &config_toml, None)?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    visual.update(|window, cx| window.dispatch_action(Box::new(ToggleAgentPanel), cx));
+    wait(visual, "agent panel idle", |visual| {
+        visual.update(|_, cx| {
+            workspace.read(cx).agent_panel.active_handle.is_some()
+                && matches!(
+                    workspace.read(cx).agent_panel.run_state,
+                    AgentRunState::Idle
+                )
+        })
+    })?;
+
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            // Clear any startup breakdown emitted by the mock Pi script so this starts
+            // like an ACP session/load that only reported context used/size.
+            this.agent_panel.usage = None;
+            this.apply_agent_event(
+                AgentEvent::ModelChanged {
+                    model: Some(crate::agent::protocol::AgentModelInfo {
+                        provider: "google".into(),
+                        id: "gemini-4-neon".into(),
+                        name: Some("Gemini 4 Neon".into()),
+                        reasoning: Some(true),
+                        context_window: None,
+                    }),
+                },
+                window,
+                cx,
+            );
+            this.apply_agent_event(
+                AgentEvent::UsageUpdated(crate::agent::protocol::AgentUsage {
+                    context_tokens: Some(250_000),
+                    context_window: Some(1_048_576),
+                    context_percent: Some((250_000.0 / 1_048_576.0) * 100.0),
+                    ..Default::default()
+                }),
+                window,
+                cx,
+            );
+        });
+    });
+    frame(visual);
+
+    // 1. Context-only usage opens popover without empty 0-valued breakdown rows.
+    let pill = visual
+        .debug_bounds("agent-usage-pill")
+        .expect("usage pill rendered");
+    visual.simulate_click(pill.center(), Modifiers::none());
+    wait(visual, "context-only usage popover visible", |visual| {
+        visual.debug_bounds("agent-usage-popover").is_some()
+    })?;
+    assert!(
+        visual.debug_bounds("agent-usage-breakdown-rows").is_none(),
+        "empty token breakdown rows should be hidden when only context used/size were reported"
+    );
+
+    // 2. Subsequent breakdown-only update merges cleanly and displays breakdown rows
+    // while keeping context_window and context_percent.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.apply_agent_event(
+                AgentEvent::UsageUpdated(crate::agent::protocol::AgentUsage {
+                    input: 1200,
+                    output: 300,
+                    thought_tokens: 150,
+                    total_tokens: 1650,
+                    ..Default::default()
+                }),
+                window,
+                cx,
+            );
+        });
+    });
+    frame(visual);
+    assert!(
+        visual.debug_bounds("agent-usage-breakdown-rows").is_some(),
+        "breakdown rows should appear once token breakdown is reported"
+    );
+    visual.update(|_, cx| {
+        let u = workspace
+            .read(cx)
+            .agent_panel
+            .usage
+            .as_ref()
+            .expect("usage present");
+        assert_eq!(u.context_tokens, Some(250_000));
+        assert_eq!(u.context_window, Some(1_048_576));
+        assert_eq!(u.input, 1200);
+        assert_eq!(u.thought_tokens, 150);
+    });
+
+    // 3. Re-emitting the same model preserves context_window/context_percent.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.apply_agent_event(
+                AgentEvent::ModelChanged {
+                    model: Some(crate::agent::protocol::AgentModelInfo {
+                        provider: "google".into(),
+                        id: "gemini-4-neon".into(),
+                        name: Some("Gemini 4 Neon".into()),
+                        reasoning: Some(true),
+                        context_window: None,
+                    }),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    visual.update(|_, cx| {
+        let u = workspace.read(cx).agent_panel.usage.as_ref().unwrap();
+        assert_eq!(u.context_window, Some(1_048_576));
+        assert!(u.context_percent.is_some());
+    });
+
+    // 4. Switching to a different model without context_window clears stale window & percent.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.apply_agent_event(
+                AgentEvent::ModelChanged {
+                    model: Some(crate::agent::protocol::AgentModelInfo {
+                        provider: "anthropic".into(),
+                        id: "claude-opus-5-5".into(),
+                        name: Some("Claude Opus 5.5".into()),
+                        reasoning: Some(true),
+                        context_window: None,
+                    }),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    visual.update(|_, cx| {
+        let u = workspace.read(cx).agent_panel.usage.as_ref().unwrap();
+        assert_eq!(u.context_tokens, Some(250_000));
+        assert_eq!(u.context_window, None);
+        assert_eq!(u.context_percent, None);
+    });
 
     Ok(())
 }

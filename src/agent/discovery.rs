@@ -1767,6 +1767,7 @@ fn parse_codex_token_count(payload: &Value) -> Option<super::protocol::AgentUsag
     Some(super::protocol::AgentUsage {
         input,
         output,
+        thought_tokens: 0,
         cache_read,
         cache_write: 0,
         total_tokens,

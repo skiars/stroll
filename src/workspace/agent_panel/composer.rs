@@ -1174,7 +1174,7 @@ impl Workspace {
             let total = if u.total_tokens > 0 {
                 u.total_tokens
             } else {
-                u.input + u.output + u.cache_read + u.cache_write
+                u.input + u.output + u.thought_tokens + u.cache_read + u.cache_write
             };
             let used_tokens = u.context_tokens.unwrap_or(total);
             if total == 0 && used_tokens == 0 {
@@ -1192,6 +1192,7 @@ impl Workspace {
                 ratio,
                 input: u.input,
                 output: u.output,
+                thought_tokens: u.thought_tokens,
                 cache_read: u.cache_read,
                 cache_write: u.cache_write,
                 cost_total: u.cost_total,
@@ -2443,6 +2444,7 @@ struct ContextUsageInfo {
     ratio: Option<f32>,
     input: u64,
     output: u64,
+    thought_tokens: u64,
     cache_read: u64,
     cache_write: u64,
     cost_total: f64,
@@ -2650,21 +2652,33 @@ fn render_context_usage_card(
         None => format_token_count(info.used_tokens),
     };
     let cache_total = info.cache_read + info.cache_write;
+    let has_token_breakdown = info.input > 0
+        || info.output > 0
+        || info.thought_tokens > 0
+        || info.cache_read > 0
+        || info.cache_write > 0;
 
-    let mut rows: Vec<(SharedString, SharedString)> = vec![
-        (
+    let mut rows: Vec<(SharedString, SharedString)> = Vec::new();
+    if has_token_breakdown {
+        rows.push((
             t!("agent.usage_input").into(),
             format_token_count(info.input).into(),
-        ),
-        (
+        ));
+        rows.push((
             t!("agent.usage_output").into(),
             format_token_count(info.output).into(),
-        ),
-        (
+        ));
+        if info.thought_tokens > 0 {
+            rows.push((
+                t!("agent.usage_thinking").into(),
+                format_token_count(info.thought_tokens).into(),
+            ));
+        }
+        rows.push((
             t!("agent.usage_cache").into(),
             format_token_count(cache_total).into(),
-        ),
-    ];
+        ));
+    }
     if info.cost_total > 0.0 {
         rows.push((
             t!("agent.usage_cost").into(),
@@ -2736,20 +2750,23 @@ fn render_context_usage_card(
                     ),
             )
         })
-        .child(
-            v_flex()
-                .w_full()
-                .gap(px(3.))
-                .children(rows.into_iter().map(|(label, value)| {
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .text_size(meta_size)
-                        .child(div().text_color(colors.muted).child(label))
-                        .child(div().text_color(colors.ink).child(value))
-                })),
-        )
+        .when(!rows.is_empty(), |card| {
+            card.child(
+                v_flex()
+                    .debug_selector(|| "agent-usage-breakdown-rows".into())
+                    .w_full()
+                    .gap(px(3.))
+                    .children(rows.into_iter().map(|(label, value)| {
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .text_size(meta_size)
+                            .child(div().text_color(colors.muted).child(label))
+                            .child(div().text_color(colors.ink).child(value))
+                    })),
+            )
+        })
         .when(info.can_compact, |card| {
             card.child(
                 action_button("agent-compact-button")

@@ -25,7 +25,7 @@ use super::{
         AgentRunState, AgentSessionSnapshot, AgentUsage, AssistantBlock, ForkMessage, FormField,
         FormFieldKind, FormOption, InteractionRequest, InteractionResponse, NotifyLevel,
         PermissionOption, PermissionOptionKind, SubagentCapabilities, SubagentInfo, SubagentState,
-        ToolCallStatus, TranscriptItem,
+        ToolCallStatus, TranscriptItem, merge_agent_usage, reconcile_usage_on_model_change,
     },
     transport::{Transport, TransportEvent},
 };
@@ -3518,7 +3518,10 @@ impl AcpSessionSlot {
                 let response_usage = result.get("usage").and_then(parse_acp_usage);
                 if let Some(mut assistant) = self.streaming_assistant.take() {
                     settle_unfinished_tool_calls(&mut assistant.blocks, aborted);
-                    let usage = response_usage.clone().or(assistant.usage);
+                    let usage = match (assistant.usage, response_usage.clone()) {
+                        (Some(prev), Some(next)) => Some(merge_agent_usage(Some(&prev), next)),
+                        (prev, next) => next.or(prev),
+                    };
                     let item = TranscriptItem::Assistant {
                         id: assistant.id,
                         blocks: assistant.blocks,
@@ -3538,8 +3541,9 @@ impl AcpSessionSlot {
                     self.emit(AgentEvent::MessageEnded { item });
                 }
                 if let Some(usage) = response_usage {
-                    self.last_usage = Some(usage.clone());
-                    self.emit(AgentEvent::UsageUpdated(usage));
+                    let merged = merge_agent_usage(self.last_usage.as_ref(), usage);
+                    self.last_usage = Some(merged.clone());
+                    self.emit(AgentEvent::UsageUpdated(merged));
                 }
                 if self.is_compacting {
                     self.is_compacting = false;
@@ -3642,7 +3646,12 @@ impl AcpSessionSlot {
                         let response_usage = result.get("usage").and_then(parse_acp_usage);
                         if let Some(mut assistant) = sub.streaming_assistant.take() {
                             settle_unfinished_tool_calls(&mut assistant.blocks, aborted);
-                            let usage = response_usage.clone().or(assistant.usage);
+                            let usage = match (assistant.usage, response_usage.clone()) {
+                                (Some(prev), Some(next)) => {
+                                    Some(merge_agent_usage(Some(&prev), next))
+                                }
+                                (prev, next) => next.or(prev),
+                            };
                             let item = TranscriptItem::Assistant {
                                 id: assistant.id,
                                 blocks: assistant.blocks,
@@ -3666,10 +3675,11 @@ impl AcpSessionSlot {
                             });
                         }
                         if let Some(usage) = response_usage {
-                            sub.last_usage = Some(usage.clone());
+                            let merged = merge_agent_usage(sub.last_usage.as_ref(), usage);
+                            sub.last_usage = Some(merged.clone());
                             pending_events.push(AgentEvent::SubagentEvent {
                                 session_id: session_id.clone(),
-                                event: Box::new(AgentEvent::UsageUpdated(usage)),
+                                event: Box::new(AgentEvent::UsageUpdated(merged)),
                             });
                         }
                         sub.info.state = SubagentState::Idle {
@@ -3703,6 +3713,7 @@ impl AcpSessionSlot {
                     self.emit_config_updates(caps);
                     return;
                 }
+                let prev_model = self.current_model.clone();
                 let cfg = result
                     .and_then(|r| r.get("configOptions"))
                     .map(|options| self.apply_config_options(options))
@@ -3723,6 +3734,11 @@ impl AcpSessionSlot {
                             })
                         });
                 }
+                reconcile_usage_on_model_change(
+                    &mut self.last_usage,
+                    prev_model.as_ref(),
+                    self.current_model.as_ref(),
+                );
                 if cfg.applied {
                     self.emit_config_updates(caps);
                 } else {
@@ -3792,7 +3808,13 @@ impl AcpSessionSlot {
                     return;
                 }
                 if let Some(options) = result.and_then(|r| r.get("configOptions")) {
+                    let prev_model = self.current_model.clone();
                     self.apply_config_options(options);
+                    reconcile_usage_on_model_change(
+                        &mut self.last_usage,
+                        prev_model.as_ref(),
+                        self.current_model.as_ref(),
+                    );
                     self.emit_config_updates(caps);
                 }
             }
@@ -4084,9 +4106,11 @@ impl AcpSessionSlot {
                         .filter(|s| !s.is_empty())
                         .map(ToOwned::to_owned)
                 });
-                let usage = replay
-                    .last_usage
-                    .or_else(|| result.get("usage").and_then(parse_acp_usage));
+                let result_usage = result.get("usage").and_then(parse_acp_usage);
+                let usage = match (replay.last_usage, result_usage) {
+                    (Some(prev), Some(next)) => Some(merge_agent_usage(Some(&prev), next)),
+                    (prev, next) => next.or(prev),
+                };
                 self.emit(AgentEvent::SessionReadOnlyLoaded {
                     session_id,
                     title,
@@ -4522,7 +4546,13 @@ impl AcpSessionSlot {
                         replay.config_options = Some(options.clone());
                         return;
                     }
+                    let prev_model = self.current_model.clone();
                     self.apply_config_options(options);
+                    reconcile_usage_on_model_change(
+                        &mut self.last_usage,
+                        prev_model.as_ref(),
+                        self.current_model.as_ref(),
+                    );
                     self.emit_config_updates(caps);
                 }
             }
@@ -4868,13 +4898,16 @@ impl AcpSessionSlot {
             "usage_update" => {
                 if let Some(usage) = parse_acp_usage(update) {
                     if let Some(replay) = self.replay_buffer.as_mut() {
-                        replay.last_usage = Some(usage);
+                        replay.last_usage =
+                            Some(merge_agent_usage(replay.last_usage.as_ref(), usage));
                     } else {
-                        self.last_usage = Some(usage.clone());
+                        let merged = merge_agent_usage(self.last_usage.as_ref(), usage.clone());
+                        self.last_usage = Some(merged.clone());
                         if let Some(assistant) = self.streaming_assistant.as_mut() {
-                            assistant.usage = Some(usage.clone());
+                            assistant.usage =
+                                Some(merge_agent_usage(assistant.usage.as_ref(), usage));
                         }
-                        self.emit(AgentEvent::UsageUpdated(usage));
+                        self.emit(AgentEvent::UsageUpdated(merged));
                     }
                 }
             }
@@ -5354,7 +5387,7 @@ impl AcpSessionSlot {
             }
             "usage_update" => {
                 if let Some(usage) = parse_acp_usage(update) {
-                    sub.last_usage = Some(usage);
+                    sub.last_usage = Some(merge_agent_usage(sub.last_usage.as_ref(), usage));
                 }
             }
             "state_update" => {
@@ -5547,19 +5580,27 @@ impl AcpSessionSlot {
                     }
                 }
                 "config_option_update" | "config_options_update" => {
-                    if let Some(options) = update.get("configOptions")
-                        && apply_subagent_config_options(&mut sub.info, options)
-                    {
-                        updated_info = Some(sub.info.clone());
+                    if let Some(options) = update.get("configOptions") {
+                        let prev_model = sub.info.model.clone();
+                        if apply_subagent_config_options(&mut sub.info, options) {
+                            reconcile_usage_on_model_change(
+                                &mut sub.last_usage,
+                                prev_model.as_ref(),
+                                sub.info.model.as_ref(),
+                            );
+                            updated_info = Some(sub.info.clone());
+                        }
                     }
                 }
                 "usage_update" => {
                     if let Some(usage) = parse_acp_usage(update) {
-                        sub.last_usage = Some(usage.clone());
+                        let merged = merge_agent_usage(sub.last_usage.as_ref(), usage.clone());
+                        sub.last_usage = Some(merged.clone());
                         if let Some(assistant) = sub.streaming_assistant.as_mut() {
-                            assistant.usage = Some(usage.clone());
+                            assistant.usage =
+                                Some(merge_agent_usage(assistant.usage.as_ref(), usage));
                         }
-                        emitted.push(AgentEvent::UsageUpdated(usage));
+                        emitted.push(AgentEvent::UsageUpdated(merged));
                     }
                 }
                 "state_update" => {
@@ -7309,7 +7350,7 @@ fn format_acp_tool_content_item(item: &Value) -> Option<String> {
     }
 }
 
-fn parse_acp_usage(value: &Value) -> Option<AgentUsage> {
+pub(super) fn parse_acp_usage(value: &Value) -> Option<AgentUsage> {
     if !value.is_object() {
         return None;
     }
@@ -7321,6 +7362,11 @@ fn parse_acp_usage(value: &Value) -> Option<AgentUsage> {
     let output = value
         .get("outputTokens")
         .or_else(|| value.get("output"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let thought_tokens = value
+        .get("thoughtTokens")
+        .or_else(|| value.get("thought"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
     let cache_read = value
@@ -7353,6 +7399,7 @@ fn parse_acp_usage(value: &Value) -> Option<AgentUsage> {
 
     if input == 0
         && output == 0
+        && thought_tokens == 0
         && cache_read == 0
         && cache_write == 0
         && total_tokens == 0
@@ -7366,6 +7413,7 @@ fn parse_acp_usage(value: &Value) -> Option<AgentUsage> {
     Some(AgentUsage {
         input,
         output,
+        thought_tokens,
         cache_read,
         cache_write,
         total_tokens,
