@@ -127,7 +127,8 @@ pub(super) fn extract_proof_declarations(
                 .line_end_offset(start_pos.line as usize)
                 .min(text.len());
         }
-        let scan_end = end_offset.min(start_offset.saturating_add(HEADER_SCAN_LIMIT));
+        let scan_end = text
+            .floor_char_boundary(end_offset.min(start_offset.saturating_add(HEADER_SCAN_LIMIT)));
         if scan_end <= start_offset {
             continue;
         }
@@ -833,6 +834,55 @@ end Foo
                 ProofStatus::Elaborating,
                 ProofStatus::Error,
             ]
+        );
+    }
+
+    #[test]
+    fn extracts_proof_declarations_when_scan_limit_hits_multibyte_utf8() {
+        let mut source = String::from("namespace Big\n-- ");
+        source.push_str(&"a".repeat(HEADER_SCAN_LIMIT - 1 - source.len()));
+        source.push_str("→\ntheorem thm_after_boundary : True := by trivial\nend Big\n");
+        let text = Rope::from(source.as_str());
+        assert!(!text.is_char_boundary(HEADER_SCAN_LIMIT));
+
+        let raw = json!([
+            {
+                "name": "Big",
+                "kind": 3,
+                "range": {
+                    "start": { "line": 0, "character": 0 },
+                    "end": { "line": 3, "character": 7 }
+                },
+                "selectionRange": {
+                    "start": { "line": 0, "character": 10 },
+                    "end": { "line": 0, "character": 13 }
+                },
+                "children": [
+                    {
+                        "name": "thm_after_boundary",
+                        "kind": 6,
+                        "range": {
+                            "start": { "line": 2, "character": 0 },
+                            "end": { "line": 2, "character": 47 }
+                        },
+                        "selectionRange": {
+                            "start": { "line": 2, "character": 8 },
+                            "end": { "line": 2, "character": 26 }
+                        }
+                    }
+                ]
+            }
+        ]);
+
+        let decls = extract_proof_declarations(&text, &raw);
+        assert_eq!(
+            decls,
+            vec![LeanProofDecl {
+                name: "thm_after_boundary".into(),
+                header_line: 2,
+                start_line: 2,
+                end_line: 2,
+            }]
         );
     }
 }
