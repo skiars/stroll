@@ -1014,7 +1014,8 @@ impl Workspace {
                     )
                 },
             )
-            .child(self.theme_button(cx, colors));
+            .child(self.theme_button(cx, colors))
+            .child(self.messages_button(cx, colors));
         let topbar = h_flex().w_full().min_w_0().gap_2().pl_1().pr_2();
         #[cfg(not(target_os = "macos"))]
         let topbar = topbar.child(self.titlebar_app_menu(cx, colors));
@@ -1811,6 +1812,28 @@ fn standalone_topbar_shows_platform_menu_controls() -> Result<()> {
     assert!(visual.debug_bounds("standalone-find").is_none());
     assert!(visual.debug_bounds("standalone-save").is_none());
     assert!(visual.debug_bounds("standalone-file-title").is_some());
+    let bell = visual
+        .debug_bounds("open-messages")
+        .expect("open-messages must appear in standalone topbar");
+    visual.update(|window, cx| {
+        toast::info(window, cx, "Standalone notice");
+        window.simulate_next_frame(cx);
+        window.draw(cx).clear(cx);
+    });
+    assert!(visual.debug_bounds("messages-unread-dot").is_some());
+    visual.simulate_click(bell.center(), Modifiers::none());
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.draw(cx).clear(cx);
+    });
+    assert!(visual.debug_bounds("messages-unread-dot").is_none());
+    visual.simulate_click(bell.center(), Modifiers::none());
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.draw(cx).clear(cx);
+    });
 
     #[cfg(target_os = "macos")]
     assert!(visual.debug_bounds("app-menu-trigger").is_none());
