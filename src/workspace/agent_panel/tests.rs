@@ -22133,3 +22133,139 @@ fn agent_panel_subagents_strip_auto_collapses_on_idle_history_load() -> Result<(
 
     Ok(())
 }
+
+#[test]
+fn agent_panel_plan_strip_renders_all_step_statuses_and_readonly_agy_subagent() -> Result<()> {
+    use crate::agent::protocol::{
+        AgentPlanEntry, AgentSessionSnapshot, SubagentCapabilities, SubagentInfo, SubagentState,
+    };
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(root.join("src/lib.rs"), "pub fn answer() -> i32 { 42 }\n")?;
+    init_git_repo(&root)?;
+
+    let (app, workspace, handle) = setup_workspace(
+        &root,
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"agy\"\n[agent.profiles.agy]\nlabel = \"Antigravity\"\nprotocol = \"acp\"\ncommand = \"agy\"\n",
+        Some("src/lib.rs"),
+    )?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+    let (driver, _, _) = attach_mock_acp_agent(visual, &workspace, &root);
+
+    driver.emit(AgentEvent::Ready {
+        state: AgentSessionSnapshot {
+            session_id: Some("agy-ui-root".into()),
+            ..AgentSessionSnapshot::default()
+        },
+        models: Vec::new(),
+        thinking_levels: Vec::new(),
+        messages: vec![TranscriptItem::Assistant {
+            id: "a-1".into(),
+            blocks: vec![AssistantBlock::Subagent {
+                session_id: "agy-ui-sub".into(),
+                title: "UI Scout".into(),
+                description: Some("research".into()),
+                state: SubagentState::Running,
+                can_cancel: false,
+                latest_activity: Some("Inspecting code".into()),
+            }],
+            model: None,
+            provider: None,
+            usage: None,
+            stop_reason: None,
+            error_message: None,
+            streaming: false,
+            timestamp_ms: None,
+        }],
+    });
+    wait(visual, "agy-ui-root ready", |v| {
+        v.update(|_, cx| {
+            workspace
+                .read(cx)
+                .agent_panel
+                .snapshot
+                .session_id
+                .as_deref()
+                == Some("agy-ui-root")
+        })
+    })?;
+
+    driver.emit(AgentEvent::PlanUpdated(vec![
+        AgentPlanEntry {
+            content: "Done step".into(),
+            status: "completed".into(),
+            priority: None,
+        },
+        AgentPlanEntry {
+            content: "Active step".into(),
+            status: "in_progress".into(),
+            priority: None,
+        },
+        AgentPlanEntry {
+            content: "Pending step".into(),
+            status: "pending".into(),
+            priority: None,
+        },
+        AgentPlanEntry {
+            content: "Skipped step".into(),
+            status: "skipped".into(),
+            priority: None,
+        },
+        AgentPlanEntry {
+            content: "Failed step".into(),
+            status: "failed".into(),
+            priority: None,
+        },
+    ]));
+    driver.emit(AgentEvent::SubagentHistoryLoaded {
+        info: SubagentInfo {
+            session_id: "agy-ui-sub".into(),
+            parent_session_id: "agy-ui-root".into(),
+            title: Some("UI Scout".into()),
+            description: Some("research".into()),
+            cwd: Some(root.clone()),
+            state: SubagentState::Running,
+            capabilities: SubagentCapabilities {
+                can_cancel: false,
+                can_prompt: false,
+            },
+            model: None,
+            thinking_level: None,
+        },
+        messages: vec![TranscriptItem::SessionMessage {
+            id: "sm-1".into(),
+            message_id: "agy-msg-1".into(),
+            sender_session_id: Some("agy-ui-root".into()),
+            recipient_session_id: Some("agy-ui-sub".into()),
+            incoming: true,
+            from_parent: true,
+            peer_title: None,
+            text: "Check the plan strip.".into(),
+            timestamp_ms: None,
+        }],
+        plan: Vec::new(),
+        usage: None,
+    });
+
+    wait(visual, "plan strip and read-only subagent rendered", |v| {
+        v.debug_bounds("agent-plan-strip").is_some()
+            && v.debug_bounds("agent-plan-entries").is_some()
+            && v.debug_bounds("agent-subagent-strip-row:agy-ui-sub")
+                .is_some()
+    })?;
+
+    // Click into the read-only subagent and confirm the read-only banner and SessionMessage render.
+    let sub_row = visual
+        .debug_bounds("agent-subagent-strip-row:agy-ui-sub")
+        .unwrap();
+    visual.simulate_click(sub_row.center(), Modifiers::none());
+    wait(visual, "drilled into read-only subagent", |v| {
+        v.debug_bounds("agent-subagent-readonly-banner").is_some()
+            && v.debug_bounds("agent-session-message:agy-msg-1").is_some()
+    })?;
+
+    Ok(())
+}

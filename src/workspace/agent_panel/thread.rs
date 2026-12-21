@@ -1945,7 +1945,10 @@ impl Workspace {
         if entries.is_empty() {
             return None;
         }
-        let completed = entries.iter().filter(|e| e.status == "completed").count();
+        let completed = entries
+            .iter()
+            .filter(|e| matches!(e.status.as_str(), "completed" | "done"))
+            .count();
         let total = entries.len();
         let meta_size = (cx.theme().font_size - px(1.)).max(px(11.));
         let micro_size = (cx.theme().font_size - px(1.5)).max(px(10.5));
@@ -2014,7 +2017,7 @@ impl Workspace {
                             .gap_1()
                             .children(entries.iter().map(|entry| {
                                 let status_icon = match entry.status.as_str() {
-                                    "completed" => div()
+                                    "completed" | "done" => div()
                                         .size(px(12.))
                                         .flex()
                                         .items_center()
@@ -2032,6 +2035,28 @@ impl Workspace {
                                             Spinner::new()
                                                 .with_size(gpui_component::Size::XSmall)
                                                 .color(colors.accent),
+                                        )
+                                        .into_any_element(),
+                                    "failed" => div()
+                                        .size(px(12.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .flex_shrink_0()
+                                        .child(icon(IconName::X, colors.danger, 11.))
+                                        .into_any_element(),
+                                    "skipped" => div()
+                                        .size(px(12.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .flex_shrink_0()
+                                        .child(
+                                            div()
+                                                .w(px(7.))
+                                                .h(px(1.5))
+                                                .rounded_full()
+                                                .bg(colors.muted),
                                         )
                                         .into_any_element(),
                                     _ => div()
@@ -2054,10 +2079,10 @@ impl Workspace {
                                         .flex_1()
                                         .min_w_0()
                                         .text_size(micro_size)
-                                        .text_color(if entry.status == "completed" {
-                                            colors.muted
-                                        } else {
-                                            colors.ink
+                                        .text_color(match entry.status.as_str() {
+                                            "completed" | "done" | "skipped" => colors.muted,
+                                            "failed" => colors.danger,
+                                            _ => colors.ink,
                                         })
                                         .child(entry.content.clone()),
                                 )

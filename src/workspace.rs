@@ -2043,7 +2043,7 @@ impl Workspace {
                             let inlay_view = view.clone();
                             menu = menu.item(
                                 PopupMenuItem::new(t!("menu.inlay_hints"))
-                                    .icon(IconName::Sparkles)
+                                    .icon(Icon::default().data(app_menu::INLAY_HINTS_ICON_SVG))
                                     .checked(inlay_hints)
                                     .action(Box::new(ToggleInlayHints))
                                     .on_click(move |_, window, cx| {

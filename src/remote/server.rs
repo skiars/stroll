@@ -1779,15 +1779,21 @@ pub fn serve_agent(options: &str) -> Result<()> {
     )
     .unwrap_or_else(|| PathBuf::from(&launch.profile.command));
 
+    let launch_args = crate::agent::launch_args(&launch);
     let mut command = std::process::Command::new(program);
-    command.args(crate::agent::launch_args(&launch));
+    command.args(&launch_args);
     command.current_dir(&cwd);
     if let Some(environment) = &environment {
         command.env_clear().envs(environment);
     }
     command.envs(&launch.profile.env);
 
-    super::agent_proxy::run_stdio_proxy(command, launch.profile.protocol)
+    super::agent_proxy::run_stdio_proxy(
+        command,
+        launch.profile.protocol,
+        &launch_args,
+        &launch.profile.env,
+    )
 }
 
 #[cfg(unix)]

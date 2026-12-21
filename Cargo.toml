@@ -71,7 +71,7 @@ ratex-svg = { version = "0.1.15", features = ["embed-fonts"], optional = true }
 ratex-types = { version = "0.1.15", optional = true }
 regex = "1"
 roxmltree = { version = "0.20", optional = true }
-rusqlite = { version = "0.43.0", features = ["bundled"], optional = true }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
 rust-i18n = "4.2.4"
 self_cell = "1.3.0"
 serde = { version = "1", features = ["derive", "rc"] }
@@ -125,7 +125,7 @@ zip = { version = "9.8.2", default-features = false, features = ["deflate"] }
 
 [features]
 default = ["desktop"]
-desktop = ["dep:alacritty_terminal", "dep:arborium-scss", "dep:blocking", "dep:chrono", "dep:futures-channel", "dep:giallo", "dep:glob", "dep:gpui", "dep:gpui-base", "dep:gpui-component", "dep:gpui-kit-assets", "dep:gpui_platform", "dep:image", "dep:keyring", "dep:lsp-types", "dep:markdown", "dep:merman", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:percent-encoding", "dep:proxyres", "dep:ratex-layout", "dep:ratex-parser", "dep:ratex-svg", "dep:ratex-types", "dep:roxmltree", "dep:rusqlite", "dep:shlex", "dep:similar", "dep:sys-locale", "dep:toml_edit", "dep:tree-sitter", "dep:tree-sitter-less", "dep:tree-sitter-vue-next", "dep:tree-sitter-xml", "dep:unicode-normalization", "dep:unicode-segmentation", "dep:unicode-width"]
+desktop = ["dep:alacritty_terminal", "dep:arborium-scss", "dep:blocking", "dep:chrono", "dep:futures-channel", "dep:giallo", "dep:glob", "dep:gpui", "dep:gpui-base", "dep:gpui-component", "dep:gpui-kit-assets", "dep:gpui_platform", "dep:image", "dep:keyring", "dep:lsp-types", "dep:markdown", "dep:merman", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:percent-encoding", "dep:proxyres", "dep:ratex-layout", "dep:ratex-parser", "dep:ratex-svg", "dep:ratex-types", "dep:roxmltree", "dep:shlex", "dep:similar", "dep:sys-locale", "dep:toml_edit", "dep:tree-sitter", "dep:tree-sitter-less", "dep:tree-sitter-vue-next", "dep:tree-sitter-xml", "dep:unicode-normalization", "dep:unicode-segmentation", "dep:unicode-width"]
 
 [patch.crates-io]
 giallo = { path = "vendor/giallo-0.6.0" }

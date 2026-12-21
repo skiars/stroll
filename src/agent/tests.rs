@@ -11584,4 +11584,261 @@ for line in sys.stdin:
             } if message_id == "sm-parent" && text == "Check graph edges"
         )));
     }
+
+    #[test]
+    fn acp_agy_bridge_emits_plan_hides_update_steps_and_streams_subagents() {
+        use crate::agent::protocol::AgentDriver as _;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("agy-data");
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+
+        let root_sid = "agy-int-root";
+        let child_sid = "agy-int-child";
+        let child_log = data_dir
+            .join("brain")
+            .join(child_sid)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        let root_log = data_dir
+            .join("brain")
+            .join(root_sid)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        fs::create_dir_all(child_log.parent().unwrap()).unwrap();
+        fs::create_dir_all(root_log.parent().unwrap()).unwrap();
+
+        let db_path = data_dir.join("conversation_summaries.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                preview TEXT NOT NULL DEFAULT '',
+                step_count INTEGER NOT NULL DEFAULT 0,
+                last_modified_time TEXT NOT NULL DEFAULT '',
+                workspace_uris TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT '',
+                source TEXT NOT NULL DEFAULT '',
+                project_id TEXT NOT NULL DEFAULT '',
+                agent_name TEXT NOT NULL DEFAULT '',
+                parent_conversation_id TEXT NOT NULL DEFAULT '',
+                nesting_depth INTEGER NOT NULL DEFAULT 0,
+                battle_id TEXT NOT NULL DEFAULT '',
+                winning_conversation_id TEXT NOT NULL DEFAULT '',
+                not_fully_idle INTEGER NOT NULL DEFAULT 0,
+                killed INTEGER NOT NULL DEFAULT 0,
+                last_user_input_time TEXT NOT NULL DEFAULT '',
+                last_user_input_step_index INTEGER NOT NULL DEFAULT -1,
+                app_data_dir TEXT NOT NULL DEFAULT '',
+                raw_summary BLOB,
+                group_id TEXT NOT NULL DEFAULT ''
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries (conversation_id, parent_conversation_id, agent_name, title, status, killed, not_fully_idle, nesting_depth, last_modified_time)
+             VALUES (?1, ?2, 'research', '', 'CASCADE_RUN_STATUS_IDLE', 0, 0, 1, '2026-12-21T03:00:00Z')",
+            rusqlite::params![child_sid, root_sid],
+        )
+        .unwrap();
+
+        let child_uri = url::Url::from_file_path(&child_log).unwrap();
+        fs::write(
+            &root_log,
+            format!(
+                "{}\n{}\n",
+                json!({
+                    "step_index": 0,
+                    "type": "PLANNER_RESPONSE",
+                    "tool_calls": [{
+                        "name": "invoke_subagent",
+                        "args": { "Role": "\"Integration Scout\"", "TypeName": "\"research\"" }
+                    }]
+                }),
+                json!({
+                    "step_index": 1,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": format!("Created the following subagent:\n{{\"conversationId\": \"{child_sid}\", \"logAbsoluteUri\": \"{child_uri}\"}}")
+                }),
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &child_log,
+            format!(
+                "{}\n",
+                json!({
+                    "step_index": 0,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "content": "Scout report ready."
+                }),
+            ),
+        )
+        .unwrap();
+
+        let script_path = dir.path().join("mock_agy_bridge.py");
+        fs::write(
+            &script_path,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, sys
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({{
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {{
+                "protocolVersion": 1,
+                "agentCapabilities": {{
+                    "loadSession": True,
+                    "_meta": {{ "antigravity": {{ "tier": True }} }}
+                }},
+                "agentInfo": {{ "name": "Antigravity ACP Server", "version": "1.6.1" }}
+            }}
+        }}), flush=True)
+    elif method == "session/load":
+        sid = msg["params"]["sessionId"]
+        print(json.dumps({{
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {{
+                "sessionId": sid,
+                "update": {{
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "steps-1",
+                    "name": "update_steps",
+                    "title": "Run update_steps",
+                    "status": "completed",
+                    "rawInput": {{
+                        "steps": [
+                            {{ "title": "Plan step A", "status": "done" }},
+                            {{ "title": "Plan step B", "status": "in_progress" }}
+                        ]
+                    }}
+                }}
+            }}
+        }}), flush=True)
+        print(json.dumps({{
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {{
+                "sessionId": sid,
+                "update": {{
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "inv-1",
+                    "name": "invoke_subagent",
+                    "title": "Run invoke_subagent",
+                    "status": "completed",
+                    "rawInput": {{ "Role": "Integration Scout" }}
+                }}
+            }}
+        }}), flush=True)
+        print(json.dumps({{
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {{ "sessionId": sid }}
+        }}), flush=True)
+"#
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let pool = crate::agent::acp::AcpProcessPool::new();
+        let driver = pool
+            .start_session(
+                AgentEndpoint::Local,
+                AgentLaunch {
+                    repository: repo.clone(),
+                    cwd: repo,
+                    profile: AgentProfile {
+                        id: "agy-bridge-test".into(),
+                        label: "Antigravity".into(),
+                        protocol: AgentProtocol::Acp,
+                        command: script_path.to_string_lossy().into_owned(),
+                        args: vec![
+                            "acp".into(),
+                            "--app-data-dir".into(),
+                            data_dir.to_string_lossy().into_owned(),
+                        ],
+                        env: BTreeMap::new(),
+                    },
+                    session_path: Some(PathBuf::from(root_sid)),
+                },
+            )
+            .unwrap();
+        let events = driver.events();
+
+        let mut got_plan = None;
+        let mut got_ready_msgs = None;
+        let mut got_sub_history = None;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while (got_plan.is_none() || got_ready_msgs.is_none() || got_sub_history.is_none())
+            && std::time::Instant::now() < deadline
+        {
+            if let Ok(ev) = events.recv_blocking() {
+                match ev {
+                    AgentEvent::PlanUpdated(entries) => {
+                        if !entries.is_empty() {
+                            got_plan = Some(entries);
+                        }
+                    }
+                    AgentEvent::Ready { messages, .. } => {
+                        got_ready_msgs = Some(messages);
+                    }
+                    AgentEvent::SubagentHistoryLoaded { info, messages, .. }
+                        if info.session_id == child_sid =>
+                    {
+                        got_sub_history = Some((info, messages));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let plan = got_plan.expect("PlanUpdated should be emitted from update_steps");
+        assert_eq!(plan.len(), 2);
+        assert_eq!(plan[0].content, "Plan step A");
+        assert_eq!(plan[0].status, "completed");
+        assert_eq!(plan[1].content, "Plan step B");
+        assert_eq!(plan[1].status, "in_progress");
+
+        let msgs = got_ready_msgs.expect("Ready messages");
+        assert!(
+            !msgs.iter().any(|item| match item {
+                TranscriptItem::Assistant { blocks, .. } => blocks.iter().any(|b| matches!(
+                    b,
+                    AssistantBlock::ToolCall { name, .. } if name.contains("update_steps")
+                )),
+                _ => false,
+            }),
+            "update_steps tool call should be hidden from transcript"
+        );
+
+        let (sub_info, sub_msgs) = got_sub_history.expect("SubagentHistoryLoaded");
+        assert_eq!(sub_info.title.as_deref(), Some("Integration Scout"));
+        assert!(!sub_info.capabilities.can_cancel);
+        assert!(!sub_info.capabilities.can_prompt);
+        assert!(sub_msgs.iter().any(|item| match item {
+            TranscriptItem::Assistant { blocks, .. } => blocks.iter().any(|b| matches!(
+                b,
+                AssistantBlock::Text { text } if text.contains("Scout report ready.")
+            )),
+            _ => false,
+        }));
+
+        pool.shutdown_all();
+    }
 }

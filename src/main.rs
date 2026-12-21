@@ -43,7 +43,7 @@ fn launch() -> Result<()> {
     };
     stroll::process::warm_shell_environment();
 
-    let app = gpui_platform::application().with_assets(gpui_kit_assets::AllAssets);
+    let app = gpui_platform::application().with_assets(app_menu::AppAssets);
     let (url_tx, url_rx) = async_channel::unbounded::<Vec<String>>();
     app.on_open_urls(move |urls| {
         let _ = url_tx.try_send(urls);

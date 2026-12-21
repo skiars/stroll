@@ -1645,6 +1645,19 @@ mod layout_tests {
                     if !matches!(item, gpui::MenuItem::Separator) {
                         check_icon(item, name_key);
                     }
+                    if let gpui::MenuItem::Action { action, icon, .. } = item
+                        && action.as_any().is::<ToggleInlayHints>()
+                    {
+                        let icon = icon.as_ref().expect("inlay hints icon");
+                        assert_eq!(icon.asset.as_deref(), Some(app_menu::INLAY_HINTS_ICON_PATH));
+                        assert!(
+                            app_menu::AppAssets
+                                .load(app_menu::INLAY_HINTS_ICON_PATH)
+                                .expect("load inlay hints icon")
+                                .is_some(),
+                            "custom inlay hints icon must be loadable from AppAssets"
+                        );
+                    }
                 }
             }
 

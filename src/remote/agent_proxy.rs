@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     io::{self, BufRead, BufReader, BufWriter, Write},
     process::{Command, Stdio},
     sync::{Arc, Mutex},
@@ -9,7 +9,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Map, Value, json};
 
-use crate::agent::AgentProtocol;
+use crate::agent::{AgentProtocol, agy_bridge::AgyAcpBridge};
 
 const MAX_LIVE_TOOL_PAYLOAD_BYTES: usize = 16 * 1024;
 const MAX_HISTORY_SUMMARY_BYTES: usize = 512;
@@ -118,7 +118,10 @@ impl AgentProxy {
     pub(crate) fn observe_client_line(&self, line: &str) {
         match self.protocol {
             AgentProtocol::Acp => {
-                if !line.contains("\"session/load\"") && !line.contains("\"_session/read\"") {
+                if !line.contains("\"session/load\"")
+                    && !line.contains("\"session/resume\"")
+                    && !line.contains("\"_session/read\"")
+                {
                     return;
                 }
             }
@@ -139,7 +142,10 @@ impl AgentProxy {
         match self.protocol {
             AgentProtocol::Acp => {
                 let method = obj.get("method").and_then(Value::as_str);
-                if !matches!(method, Some("session/load" | "_session/read")) {
+                if !matches!(
+                    method,
+                    Some("session/load" | "session/resume" | "_session/read")
+                ) {
                     return;
                 }
                 let Some(id_val) = obj.get("id").filter(|v| !v.is_null()) else {
@@ -380,8 +386,13 @@ enum FilterOutcome {
     Drop,
 }
 
-/// Runs an agent process with stdin/stdout filtered through `AgentProxy`.
-pub(crate) fn run_stdio_proxy(mut command: Command, protocol: AgentProtocol) -> Result<()> {
+/// Runs an agent process with stdin/stdout filtered through `AgentProxy` (and `AgyAcpBridge` for ACP).
+pub(crate) fn run_stdio_proxy(
+    mut command: Command,
+    protocol: AgentProtocol,
+    launch_args: &[String],
+    launch_env: &BTreeMap<String, String>,
+) -> Result<()> {
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -410,8 +421,25 @@ pub(crate) fn run_stdio_proxy(mut command: Command, protocol: AgentProtocol) -> 
     let child_stdin = child.stdin.take().expect("piped child stdin");
     let child_stdout = child.stdout.take().expect("piped child stdout");
     let proxy = Arc::new(AgentProxy::new(protocol));
+    let out = Arc::new(Mutex::new(BufWriter::new(io::stdout())));
+    let bridge = (protocol == AgentProtocol::Acp).then(|| {
+        let live_proxy = Arc::clone(&proxy);
+        let live_out = Arc::clone(&out);
+        Arc::new(AgyAcpBridge::new(
+            launch_args,
+            launch_env,
+            Box::new(move |line| {
+                if let Some(filtered) = live_proxy.filter_agent_line(line)
+                    && let Ok(mut writer) = live_out.lock()
+                {
+                    _ = write_lf_line(&mut *writer, &filtered);
+                }
+            }),
+        ))
+    });
 
     let stdin_proxy = Arc::clone(&proxy);
+    let stdin_bridge = bridge.clone();
     thread::Builder::new()
         .name("stroll-remote-agent-stdin".into())
         .spawn(move || {
@@ -428,6 +456,9 @@ pub(crate) fn run_stdio_proxy(mut command: Command, protocol: AgentProtocol) -> 
                             && let Ok(text) = std::str::from_utf8(&buf[..line_end])
                         {
                             stdin_proxy.observe_client_line(text);
+                            if let Some(bridge) = &stdin_bridge {
+                                bridge.observe_client_line(text);
+                            }
                         }
                         if writer.write_all(&buf).is_err() || writer.flush().is_err() {
                             break;
@@ -438,20 +469,37 @@ pub(crate) fn run_stdio_proxy(mut command: Command, protocol: AgentProtocol) -> 
         })?;
 
     let mut reader = BufReader::new(child_stdout);
-    let mut out = BufWriter::new(io::stdout().lock());
     let mut buf = Vec::with_capacity(8192);
 
     while let Some(line) = read_lf_record(&mut reader, &mut buf)? {
         if line.is_empty() {
             continue;
         }
-        if let Some(filtered) = proxy.filter_agent_line(line) {
-            if write_lf_line(&mut out, &filtered).is_err() {
-                _ = child.kill();
-                _ = child.wait();
-                return Ok(());
+        let lines = if let Some(bridge) = &bridge {
+            bridge.process_agent_line(line)
+        } else {
+            vec![line]
+        };
+        for processed in lines {
+            if let Some(filtered) = proxy.filter_agent_line(processed) {
+                let write_res = out
+                    .lock()
+                    .map_err(|_| io::Error::other("stdout lock poisoned"))
+                    .and_then(|mut writer| write_lf_line(&mut *writer, &filtered));
+                if write_res.is_err() {
+                    if let Some(bridge) = &bridge {
+                        bridge.shutdown();
+                    }
+                    _ = child.kill();
+                    _ = child.wait();
+                    return Ok(());
+                }
             }
         }
+    }
+
+    if let Some(bridge) = &bridge {
+        bridge.shutdown();
     }
 
     let status = child.wait()?;
@@ -1290,5 +1338,179 @@ mod tests {
         let s = "你好世界🚀".repeat(5_000);
         let truncated = truncate_utf8_bytes(&s, MAX_LIVE_TOOL_PAYLOAD_BYTES).unwrap();
         assert!(truncated.contains("truncated in remote transport"));
+    }
+
+    #[test]
+    fn agy_bridge_and_agent_proxy_pipeline_preserves_plan_and_slims_subagent_history() {
+        use std::fs;
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let data_dir = dir.path();
+        let root_sid = "remote-root";
+        let child_sid = "remote-child";
+        let child_log = data_dir
+            .join("brain")
+            .join(child_sid)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        let root_log = data_dir
+            .join("brain")
+            .join(root_sid)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        fs::create_dir_all(child_log.parent().unwrap()).unwrap();
+        fs::create_dir_all(root_log.parent().unwrap()).unwrap();
+
+        let child_uri = url::Url::from_file_path(&child_log).unwrap();
+        let root_lines = [
+            json!({
+                "step_index": 0,
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [{
+                    "name": "invoke_subagent",
+                    "args": { "Role": "\"Remote Worker\"" }
+                }]
+            }),
+            json!({
+                "step_index": 1,
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": format!("Created the following subagent:\n{{\"conversationId\": \"{child_sid}\", \"logAbsoluteUri\": \"{child_uri}\"}}")
+            }),
+        ];
+        fs::write(
+            &root_log,
+            root_lines
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+
+        let huge_output = "R".repeat(8_000);
+        let child_lines = [
+            json!({
+                "step_index": 0,
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [{
+                    "name": "read_file",
+                    "args": { "Path": "\"/remote/src/main.rs\"" }
+                }]
+            }),
+            json!({
+                "step_index": 1,
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": format!("Created At: t\nCompleted At: t\n{huge_output}")
+            }),
+        ];
+        fs::write(
+            &child_log,
+            child_lines
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+
+        let launch_args = vec![
+            "acp".to_owned(),
+            "--app-data-dir".to_owned(),
+            data_dir.to_string_lossy().into_owned(),
+        ];
+        let bridge = AgyAcpBridge::new(&launch_args, &BTreeMap::new(), Box::new(|_| {}));
+        let proxy = AgentProxy::new(AgentProtocol::Acp);
+
+        let init_req = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+        proxy.observe_client_line(init_req);
+        bridge.observe_client_line(init_req);
+        let init_resp = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": { "_meta": { "antigravity": { "tier": true } } },
+                "agentInfo": { "name": "Antigravity ACP Server", "version": "1.6.1" }
+            }
+        })
+        .to_string();
+        for l in bridge.process_agent_line(init_resp) {
+            _ = proxy.filter_agent_line(l);
+        }
+
+        let load_req = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/load",
+            "params": { "sessionId": root_sid }
+        })
+        .to_string();
+        proxy.observe_client_line(&load_req);
+        bridge.observe_client_line(&load_req);
+
+        let steps_line = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": root_sid,
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "steps-remote-1",
+                    "name": "update_steps",
+                    "rawInput": { "steps": [{ "title": "Inspect remote", "status": "done" }] }
+                }
+            }
+        })
+        .to_string();
+        let mut emitted = Vec::new();
+        for l in bridge.process_agent_line(steps_line) {
+            if let Some(filtered) = proxy.filter_agent_line(l) {
+                emitted.push(serde_json::from_str::<Value>(&filtered).unwrap());
+            }
+        }
+        let load_resp = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "result": { "sessionId": root_sid }
+        })
+        .to_string();
+        for l in bridge.process_agent_line(load_resp) {
+            if let Some(filtered) = proxy.filter_agent_line(l) {
+                emitted.push(serde_json::from_str::<Value>(&filtered).unwrap());
+            }
+        }
+
+        // Plan passes through intact.
+        assert!(emitted.iter().any(|v| {
+            v["params"]["update"]["sessionUpdate"] == "plan"
+                && v["params"]["update"]["entries"][0]["status"] == "completed"
+        }));
+        // Subagent update registers child and passes through.
+        assert!(emitted.iter().any(|v| {
+            v["params"]["update"]["sessionUpdate"] == "subagent_update"
+                && v["params"]["update"]["sessionId"] == child_sid
+        }));
+        // Child tool output is slimmed during replay by AgentProxy.
+        let child_tool_upd = emitted
+            .iter()
+            .find(|v| {
+                v["params"]["sessionId"] == child_sid
+                    && v["params"]["update"]["sessionUpdate"] == "tool_call_update"
+            })
+            .expect("child tool_call_update should pass through");
+        assert!(
+            child_tool_upd["params"]["update"]
+                .get("rawOutput")
+                .is_none()
+        );
+        assert!(!proxy.state.lock().unwrap().has_acp_replay());
+        bridge.shutdown();
     }
 }

@@ -1,3 +1,4 @@
+pub(crate) mod agy_bridge;
 pub(crate) mod discovery;
 
 #[cfg(feature = "desktop")]

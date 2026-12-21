@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{borrow::Cow, path::PathBuf};
 
 #[cfg(not(target_os = "macos"))]
 use gpui::prelude::FluentBuilder as _;
@@ -277,6 +277,33 @@ pub(in crate::workspace) fn build_app_menus_for_workspace(ws: &Workspace, cx: &A
     build_app_menus_for_context(ActiveMenuContext::from_workspace(ws), cx)
 }
 
+pub(crate) const INLAY_HINTS_ICON_PATH: &str = "icons/inlay-hints.svg";
+pub(crate) const INLAY_HINTS_ICON_SVG: &[u8] = include_bytes!("icons/inlay-hints.svg");
+
+/// Application asset source extending `gpui_kit_assets::AllAssets` with custom menu icons.
+pub struct AppAssets;
+
+impl AssetSource for AppAssets {
+    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if path == INLAY_HINTS_ICON_PATH {
+            return Ok(Some(Cow::Borrowed(INLAY_HINTS_ICON_SVG)));
+        }
+        gpui_kit_assets::AllAssets.load(path)
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        let mut items = gpui_kit_assets::AllAssets.list(path)?;
+        if (path.is_empty() || path == "icons" || path == "icons/")
+            && !items
+                .iter()
+                .any(|item| item.as_ref() == INLAY_HINTS_ICON_PATH)
+        {
+            items.push(INLAY_HINTS_ICON_PATH.into());
+        }
+        Ok(items)
+    }
+}
+
 fn menu_icon(icon: IconName, sf_symbol: &'static str) -> MenuIcon {
     MenuIcon::new(icon.path(), sf_symbol)
 }
@@ -467,7 +494,7 @@ fn build_app_menus_for_context(ctx: ActiveMenuContext, cx: &App) -> Vec<Menu> {
             .disabled(!ctx.has_active_file),
         MenuItem::separator(),
         MenuItem::action(t!("menu.inlay_hints").into_owned(), ToggleInlayHints)
-            .icon(menu_icon(IconName::Sparkles, "sparkle"))
+            .icon(MenuIcon::new(INLAY_HINTS_ICON_PATH, "ellipsis.curlybraces"))
             .checked(ctx.inlay_hints)
             .disabled(!ctx.has_window),
         MenuItem::action(t!("menu.line_numbers").into_owned(), ToggleLineNumbers)

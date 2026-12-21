@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    AgentEndpoint, AgentLaunch, AgentSessionSummary,
+    AgentEndpoint, AgentLaunch, AgentSessionSummary, agy_bridge,
     pi::{normalize_repo_path, resolve_repo_root},
     protocol::{
         AgentCapabilities, AgentCommand, AgentCommandInfo, AgentConfigChoice, AgentConfigOption,
@@ -253,6 +253,7 @@ enum HostInput {
         session_id: String,
         error: Option<String>,
     },
+    SyntheticAgentLine(String),
     Transport(TransportEvent),
 }
 
@@ -941,14 +942,16 @@ fn resolve_launch_cwd(endpoint: &AgentEndpoint, launch: &AgentLaunch) -> String 
 
 struct RpcMessenger {
     transport: Transport,
+    agy_bridge: Option<Arc<agy_bridge::AgyAcpBridge>>,
     pending: HashMap<u64, (Option<u64>, PendingRpc)>,
     next_request_id: u64,
 }
 
 impl RpcMessenger {
-    fn new(transport: Transport) -> Self {
+    fn new(transport: Transport, agy_bridge: Option<Arc<agy_bridge::AgyAcpBridge>>) -> Self {
         Self {
             transport,
+            agy_bridge,
             pending: HashMap::new(),
             next_request_id: 1,
         }
@@ -987,6 +990,9 @@ impl RpcMessenger {
         self.pending.insert(id, (slot_id, kind));
         match serde_json::to_string(&request) {
             Ok(encoded) => {
+                if let Some(bridge) = &self.agy_bridge {
+                    bridge.observe_client_line(&encoded);
+                }
                 if let Err(error) = self.transport.send(encoded) {
                     self.pending.remove(&id);
                     if let Some(sink) = error_sink {
@@ -1029,6 +1035,9 @@ impl RpcMessenger {
     ) {
         match serde_json::to_string(&payload) {
             Ok(encoded) => {
+                if let Some(bridge) = &self.agy_bridge {
+                    bridge.observe_client_line(&encoded);
+                }
                 if let Err(error) = self.transport.send(encoded)
                     && let Some(sink) = error_sink
                 {
@@ -1048,6 +1057,7 @@ impl RpcMessenger {
 
 struct AcpHostLoop {
     rpc: RpcMessenger,
+    agy_bridge: Option<Arc<agy_bridge::AgyAcpBridge>>,
     endpoint: AgentEndpoint,
     launch: AgentLaunch,
     host_inputs: Sender<HostInput>,
@@ -1076,6 +1086,16 @@ impl AcpHostLoop {
         pool_cleanup: Option<PoolCleanup>,
         initial_slot: InitialSlotConfig,
     ) -> Self {
+        let agy_bridge = matches!(endpoint, AgentEndpoint::Local).then(|| {
+            let live_inputs = host_inputs.clone();
+            Arc::new(agy_bridge::AgyAcpBridge::new(
+                &super::launch_args(&launch),
+                &launch.profile.env,
+                Box::new(move |line| {
+                    _ = live_inputs.send(HostInput::SyntheticAgentLine(line));
+                }),
+            ))
+        });
         let mut slots = BTreeMap::new();
         slots.insert(
             initial_slot.slot_id,
@@ -1088,7 +1108,8 @@ impl AcpHostLoop {
             ),
         );
         Self {
-            rpc: RpcMessenger::new(transport),
+            rpc: RpcMessenger::new(transport, agy_bridge.clone()),
+            agy_bridge,
             endpoint,
             launch,
             host_inputs,
@@ -1105,8 +1126,15 @@ impl AcpHostLoop {
         }
     }
 
+    fn shutdown_agy_bridge(&self) {
+        if let Some(bridge) = &self.agy_bridge {
+            bridge.shutdown();
+        }
+    }
+
     fn run(&mut self, inputs: mpsc::Receiver<HostInput>) {
         if self.send_initialize() {
+            self.shutdown_agy_bridge();
             self.alive.store(false, Ordering::Release);
             self.remove_from_pool();
             self.rpc.transport.close_stdin();
@@ -1184,21 +1212,40 @@ impl AcpHostLoop {
                     self.drain_close_sessions_and_exit(&inputs);
                     return;
                 }
-                HostInput::Transport(TransportEvent::Line(line)) => {
+                HostInput::SyntheticAgentLine(line) => {
                     if self.handle_line(&line) {
+                        self.shutdown_agy_bridge();
                         self.alive.store(false, Ordering::Release);
                         self.remove_from_pool();
                         self.rpc.transport.close_stdin();
                         return;
                     }
                 }
+                HostInput::Transport(TransportEvent::Line(line)) => {
+                    let lines = if let Some(bridge) = &self.agy_bridge {
+                        bridge.process_agent_line(line)
+                    } else {
+                        vec![line]
+                    };
+                    for processed in lines {
+                        if self.handle_line(&processed) {
+                            self.shutdown_agy_bridge();
+                            self.alive.store(false, Ordering::Release);
+                            self.remove_from_pool();
+                            self.rpc.transport.close_stdin();
+                            return;
+                        }
+                    }
+                }
                 HostInput::Transport(TransportEvent::Disconnected(error)) => {
+                    self.shutdown_agy_bridge();
                     self.handle_disconnect(error);
                     return;
                 }
             }
         }
 
+        self.shutdown_agy_bridge();
         self.alive.store(false, Ordering::Release);
         self.remove_from_pool();
         self.rpc.transport.close_stdin();
@@ -1233,6 +1280,7 @@ impl AcpHostLoop {
     }
 
     fn drain_close_sessions_and_exit(&mut self, inputs: &mpsc::Receiver<HostInput>) {
+        self.shutdown_agy_bridge();
         self.alive.store(false, Ordering::Release);
         self.remove_from_pool();
 
@@ -1249,6 +1297,7 @@ impl AcpHostLoop {
                     Ok(HostInput::Transport(TransportEvent::Line(line))) => {
                         _ = self.handle_line(&line);
                     }
+                    Ok(HostInput::SyntheticAgentLine(_)) => {}
                     Ok(HostInput::Transport(TransportEvent::Disconnected(_))) => break,
                     Ok(HostInput::AttachSlot { ack, .. }) => {
                         _ = ack.send(false);
@@ -1982,6 +2031,7 @@ struct AcpSessionSlot {
     session_messages: HashMap<String, usize>,
     subagents: BTreeMap<String, AcpSubagentSlot>,
     subagent_order: Vec<String>,
+    suppressed_step_tool_ids: HashSet<String>,
 }
 
 impl AcpSessionSlot {
@@ -2036,6 +2086,7 @@ impl AcpSessionSlot {
             session_messages: HashMap::new(),
             subagents: BTreeMap::new(),
             subagent_order: Vec::new(),
+            suppressed_step_tool_ids: HashSet::new(),
         }
     }
 
@@ -2916,6 +2967,7 @@ impl AcpSessionSlot {
         self.session_messages.clear();
         self.subagents.clear();
         self.subagent_order.clear();
+        self.suppressed_step_tool_ids.clear();
     }
 
     fn cancel_subagent_pending_permissions(&mut self, session_id: &str, rpc: &RpcMessenger) {
@@ -5134,6 +5186,20 @@ impl AcpSessionSlot {
             return;
         };
 
+        if agy_bridge::is_update_steps_tool(update)
+            || self.suppressed_step_tool_ids.contains(&tool_call_id)
+        {
+            self.suppressed_step_tool_ids.insert(tool_call_id);
+            if let Some(entries) = parse_update_steps_plan_entries(update) {
+                if let Some(replay) = self.replay_buffer.as_mut() {
+                    replay.plan_entries = entries;
+                } else {
+                    self.emit(AgentEvent::PlanUpdated(entries));
+                }
+            }
+            return;
+        }
+
         let title = update
             .get("title")
             .and_then(Value::as_str)
@@ -5508,6 +5574,15 @@ impl AcpSessionSlot {
                 else {
                     return;
                 };
+                if agy_bridge::is_update_steps_tool(update)
+                    || self.suppressed_step_tool_ids.contains(&tool_call_id)
+                {
+                    self.suppressed_step_tool_ids.insert(tool_call_id);
+                    if let Some(entries) = parse_update_steps_plan_entries(update) {
+                        sub.plan_entries = entries;
+                    }
+                    return;
+                }
                 let title = non_empty_str_field(update, "title");
                 let tool_kind = non_empty_str_field(update, "kind");
                 let status_str = update.get("status").and_then(Value::as_str);
@@ -5711,6 +5786,16 @@ impl AcpSessionSlot {
                     else {
                         return;
                     };
+                    if agy_bridge::is_update_steps_tool(update)
+                        || self.suppressed_step_tool_ids.contains(&tool_call_id)
+                    {
+                        self.suppressed_step_tool_ids.insert(tool_call_id);
+                        if let Some(entries) = parse_update_steps_plan_entries(update) {
+                            sub.plan_entries = entries.clone();
+                            emitted.push(AgentEvent::PlanUpdated(entries));
+                        }
+                        return;
+                    }
                     let title = non_empty_str_field(update, "title");
                     let tool_kind = non_empty_str_field(update, "kind");
                     let status_str = update.get("status").and_then(Value::as_str);
@@ -7693,6 +7778,35 @@ fn parse_available_commands(update: &Value) -> Vec<AgentCommandInfo> {
         .collect()
 }
 
+fn parse_update_steps_plan_entries(update: &Value) -> Option<Vec<AgentPlanEntry>> {
+    let entries = agy_bridge::parse_update_steps_entries(update)?;
+    Some(
+        entries
+            .into_iter()
+            .filter_map(|entry| {
+                let content = entry
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())?
+                    .to_owned();
+                let status = agy_bridge::normalize_step_status(
+                    entry
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("pending"),
+                )
+                .to_owned();
+                Some(AgentPlanEntry {
+                    content,
+                    status,
+                    priority: None,
+                })
+            })
+            .collect(),
+    )
+}
+
 fn parse_plan_entries(update: &Value) -> Vec<AgentPlanEntry> {
     let Some(items) = update.get("entries").and_then(Value::as_array) else {
         return Vec::new();
@@ -7706,13 +7820,13 @@ fn parse_plan_entries(update: &Value) -> Vec<AgentPlanEntry> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())?
                 .to_owned();
-            let status = entry
-                .get("status")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("pending")
-                .to_owned();
+            let status = agy_bridge::normalize_step_status(
+                entry
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("pending"),
+            )
+            .to_owned();
             let priority = entry
                 .get("priority")
                 .and_then(Value::as_str)
