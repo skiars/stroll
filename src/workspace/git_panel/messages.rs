@@ -1,13 +1,15 @@
 use std::borrow::Cow;
 
+use gpui::SharedString;
 use gpui_component::notification::NotificationType;
 use rust_i18n::t;
 
 use super::{branch_name, git};
 use crate::{
     git::{
-        Commit, HistoryAction, HistoryEdit, HistoryPlan, HistoryProgress, HistoryResolution,
-        Integration, IntegrationOperation, PullDiverged, RewriteKind, RewriteRecord,
+        Commit, ConflictOperationKind, HistoryAction, HistoryEdit, HistoryPlan, HistoryProgress,
+        HistoryResolution, Integration, IntegrationOperation, PullDiverged, RewriteKind,
+        RewriteRecord,
     },
     workspace::toast::Message,
 };
@@ -65,7 +67,9 @@ fn commit_preview(commit: &Commit) -> String {
 }
 
 fn detail(context: String, extra: &str) -> String {
-    if extra.is_empty() {
+    if context.is_empty() {
+        extra.to_owned()
+    } else if extra.is_empty() {
         context
     } else {
         format!("{context}\n{extra}")
@@ -100,7 +104,7 @@ fn diagnostic(error: &anyhow::Error) -> Cow<'static, str> {
         return preview(&t!(key), 110).into();
     }
 
-    // Copyable history should contain a diagnosis without exposing raw hook or remote output.
+    // Keep recognized errors concise and avoid including credentials in authentication errors.
     let output = message.to_ascii_lowercase();
     if output.contains("authentication failed")
         || output.contains("could not read username")
@@ -116,6 +120,133 @@ fn diagnostic(error: &anyhow::Error) -> Cow<'static, str> {
     }
 }
 
+fn strip_ansi_escapes(text: &str) -> String {
+    let mut clean = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\x1b' {
+            clean.push(ch);
+            continue;
+        }
+        match chars.peek().copied() {
+            Some('[') => {
+                chars.next();
+                while let Some(&next) = chars.peek() {
+                    chars.next();
+                    if matches!(next, '\x40'..='\x7e') {
+                        break;
+                    }
+                    if !matches!(next, '\x20'..='\x3f') {
+                        break;
+                    }
+                }
+            }
+            Some(']') => {
+                chars.next();
+                while let Some(&next) = chars.peek() {
+                    if next == '\n' {
+                        break;
+                    }
+                    chars.next();
+                    if next == '\x07' {
+                        break;
+                    }
+                    if next == '\x1b' && chars.peek() == Some(&'\\') {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            Some('(' | ')' | '*' | '+' | '-' | '.' | '/') => {
+                chars.next();
+                chars.next();
+            }
+            Some('\x30'..='\x7e') => {
+                chars.next();
+            }
+            _ => {}
+        }
+    }
+    clean
+}
+
+fn sanitize_command_output(error: &anyhow::Error) -> String {
+    let normalized = format!("{error:#}")
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    strip_ansi_escapes(&normalized)
+        .chars()
+        .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
+        .collect::<String>()
+}
+
+fn command_failure(
+    title: impl Into<SharedString>,
+    context: String,
+    error: &anyhow::Error,
+) -> Message {
+    let diagnosis = diagnostic(error);
+    let reason = if diagnosis.is_empty() {
+        sanitize_command_output(error)
+    } else {
+        diagnosis.into_owned()
+    };
+    let reason = reason.trim();
+    let summary = reason
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("error:") || line.starts_with("fatal:"))
+        .map_or_else(
+            || {
+                reason
+                    .lines()
+                    .filter(|line| !line.trim().is_empty())
+                    .take(2)
+                    .map(|line| preview(line, 90))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            },
+            |line| preview(line, 150),
+        );
+    let message = Message::new(NotificationType::Error, title).detail(detail(context, reason));
+    if summary.is_empty() {
+        message
+    } else {
+        message.toast_preview(summary)
+    }
+}
+
+pub(in crate::workspace) fn conflict_operation_failure(
+    operation: Option<&ConflictOperationKind>,
+    context: Option<&str>,
+    error: &anyhow::Error,
+) -> Message {
+    let title = match operation {
+        Some(ConflictOperationKind::Merge { .. }) => {
+            t!("git.message_failed", operation = t!("git.message_merge"))
+        }
+        Some(ConflictOperationKind::Rebase { .. }) => {
+            t!("git.message_failed", operation = t!("git.message_rebase"))
+        }
+        Some(ConflictOperationKind::CherryPick { .. }) => {
+            t!(
+                "git.message_failed",
+                operation = t!("git.message_cherry_pick")
+            )
+        }
+        Some(ConflictOperationKind::Revert { .. }) => {
+            t!("git.message_failed", operation = t!("conflict.op_revert"))
+        }
+        Some(ConflictOperationKind::Unmerged) | None => t!("git.message_commit_failed"),
+    };
+    let context = context
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(branch_preview)
+        .unwrap_or_default();
+    command_failure(title, context, error)
+}
+
 pub(super) fn commit_message(
     branch: Option<&str>,
     result: &anyhow::Result<String>,
@@ -129,8 +260,7 @@ pub(super) fn commit_message(
                 &commit.map(commit_preview).unwrap_or_default(),
             ))
             .center_only(),
-        Err(error) => Message::new(NotificationType::Error, t!("git.message_commit_failed"))
-            .detail(detail(branch, &diagnostic(error))),
+        Err(error) => command_failure(t!("git.message_commit_failed"), branch, error),
     }
 }
 
@@ -323,6 +453,16 @@ pub(super) fn history_message(
                     );
                 }
             }
+            if matches!(
+                edit,
+                HistoryEdit::Amend(..) | HistoryEdit::Resume(_, HistoryResolution::Continue)
+            ) {
+                return Some(command_failure(
+                    t!("git.message_failed", operation = operation),
+                    context(None),
+                    error,
+                ));
+            }
             return Some(
                 Message::new(
                     NotificationType::Error,
@@ -411,5 +551,149 @@ mod tests {
         assert!(diagnostic(&error).is_empty());
         let error = anyhow::anyhow!(t!("git.worktree_changed", locale = "en"));
         assert_eq!(diagnostic(&error), t!("git.worktree_changed"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn commit_failure_strips_ansi_csi_and_osc_escapes() {
+        let error = anyhow::anyhow!(
+            "\x1b[1;31merror:\x1b[0m lint check failed\n\
+             See \x1b]8;;https://example.invalid/rule\x1b\\rule-docs\x1b]8;;\x1b\\ and \
+             \x1b]8;;https://example.invalid/bell\x07bell-docs\x1b]8;;\x07\n\
+             \x1b(Bplain\x1b=after\x1b[32"
+        );
+        let message = commit_message(Some("refs/heads/main"), &Err(error), None);
+        assert_eq!(
+            message.toast_preview_text(),
+            Some("error: lint check failed")
+        );
+        assert_eq!(
+            message.detail_text(),
+            Some("main\nerror: lint check failed\nSee rule-docs and bell-docs\nplainafter")
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn history_message_surfaces_hook_output_for_amend_and_continue_only() {
+        let tip = crate::git::HistoryTip {
+            branch: "refs/heads/main".into(),
+            oid: "0123456789abcdef0123456789abcdef01234567".into(),
+        };
+        let hook_err = || anyhow::anyhow!("\x1b[31merror:\x1b[0m pre-commit blocked");
+
+        let amend = HistoryEdit::Amend(
+            tip.clone(),
+            serde_json::from_value(serde_json::json!({
+                "checkout": { "reference": "ref: refs/heads/main", "head": tip.oid },
+                "staged": vec![0u8; 32],
+                "ready": true,
+                "blocked": false
+            }))
+            .unwrap(),
+            "Amended".into(),
+        );
+        let msg = history_message(&amend, &Err(hook_err()), None, None, None).unwrap();
+        assert_eq!(msg.toast_preview_text(), Some("error: pre-commit blocked"));
+        assert!(
+            msg.detail_text()
+                .unwrap()
+                .contains("error: pre-commit blocked")
+        );
+
+        let progress: HistoryProgress = serde_json::from_value(serde_json::json!({
+            "owner": {
+                "tip": { "branch": tip.branch, "oid": tip.oid },
+                "operation": { "Integrate": ["Merge", tip.oid] },
+                "rewrite": null
+            },
+            "commit": null,
+            "conflicts": [],
+            "stopped_before_pick": false,
+            "saved": null
+        }))
+        .unwrap();
+        let cont = HistoryEdit::Resume(progress, HistoryResolution::Continue);
+        let msg = history_message(&cont, &Err(hook_err()), None, None, None).unwrap();
+        assert_eq!(msg.toast_preview_text(), Some("error: pre-commit blocked"));
+        assert!(
+            msg.detail_text()
+                .unwrap()
+                .contains("error: pre-commit blocked")
+        );
+
+        let pull = HistoryEdit::Integrate(
+            tip,
+            Integration::Pull {
+                remote: "origin".into(),
+                upstream: "refs/remotes/origin/main".into(),
+                rebase: false,
+            },
+        );
+        let msg = history_message(&pull, &Err(hook_err()), None, None, None).unwrap();
+        assert_eq!(msg.toast_preview_text(), None);
+        assert!(!msg.detail_text().unwrap().contains("pre-commit blocked"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn conflict_operation_failure_formats_title_and_strips_ansi() {
+        let error = anyhow::anyhow!("\x1b[31mfatal:\x1b[0m hook failed");
+        let merge = conflict_operation_failure(
+            Some(&ConflictOperationKind::Merge {
+                incoming: Some("topic".into()),
+                message: "Merge topic".into(),
+            }),
+            None,
+            &error,
+        );
+        assert_eq!(
+            merge.text(),
+            t!("git.message_failed", operation = t!("git.message_merge"))
+        );
+        assert_eq!(merge.toast_preview_text(), Some("fatal: hook failed"));
+        assert_eq!(merge.detail_text(), Some("fatal: hook failed"));
+
+        let rebase = conflict_operation_failure(
+            Some(&ConflictOperationKind::Rebase {
+                onto: None,
+                head_name: None,
+                step: None,
+                commit: None,
+            }),
+            Some("main"),
+            &error,
+        );
+        assert_eq!(
+            rebase.text(),
+            t!("git.message_failed", operation = t!("git.message_rebase"))
+        );
+        assert_eq!(rebase.detail_text(), Some("main\nfatal: hook failed"));
+
+        let cherry_pick = conflict_operation_failure(
+            Some(&ConflictOperationKind::CherryPick {
+                commit: None,
+                step: None,
+            }),
+            Some("main"),
+            &error,
+        );
+        assert_eq!(
+            cherry_pick.text(),
+            t!(
+                "git.message_failed",
+                operation = t!("git.message_cherry_pick")
+            )
+        );
+
+        let revert = conflict_operation_failure(
+            Some(&ConflictOperationKind::Revert {
+                commit: None,
+                step: None,
+            }),
+            Some("main"),
+            &error,
+        );
+        assert_eq!(
+            revert.text(),
+            t!("git.message_failed", operation = t!("conflict.op_revert"))
+        );
     }
 }

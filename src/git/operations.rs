@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{
-    FileAction, FileEdit, RepoState, WorktreeStatus, capture, capture_repository, command,
-    file_version, head, read, repo::git_dir, worktree_edit::validate_path,
+    FileAction, FileEdit, RepoState, WorktreeStatus, capture, capture_commit, capture_repository,
+    command, file_version, head, read, repo::git_dir, worktree_edit::validate_path,
 };
 use crate::{remote::Bytes, repository::atomic_write};
 
@@ -240,7 +240,7 @@ pub(crate) fn create_commit(root: &Path, expected: &CommitState, message: &str) 
     ensure!(current.ready, t!("git.nothing_to_commit"));
     let mut git = command(root, ["commit", "--file=-"]);
     git.stdin(input);
-    capture_repository(git)?;
+    capture_commit(git)?;
     head(root)?.context(t!("git.worktree_changed"))
 }
 

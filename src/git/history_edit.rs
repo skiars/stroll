@@ -15,7 +15,9 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "desktop")]
 use super::Backend;
-use super::{capture_repository, command, commit_state, head, object_id, read, text};
+use super::{
+    capture_commit, capture_repository, command, commit_state, head, object_id, read, text,
+};
 use super::{operations::OperationLock, repo::git_dir};
 use backup::BackupPhase;
 pub(crate) use integration::{Integration, IntegrationOperation, PullDiverged};
@@ -1301,7 +1303,7 @@ fn amend(
     }
     let mut git = command(root, ["commit", "--amend", "--file=-"]);
     git.stdin(input);
-    capture_repository(git)?;
+    capture_commit(git)?;
     rewrite::record_success(root, &tip, RewriteKind::Amend)
 }
 
@@ -1453,7 +1455,7 @@ pub(super) fn run_history_resolution_unlocked(
         input.rewind()?;
         let mut git = command(root, ["commit", "--file=-"]);
         git.env("GIT_EDITOR", ":").stdin(input);
-        let result = capture_repository(git).map(|_| ());
+        let result = capture_commit(git);
         return settle(root, &current.owner, result);
     }
     let flag = match action {
@@ -1486,7 +1488,11 @@ pub(super) fn run_history_resolution_unlocked(
     };
     let mut git = command(root, [subcommand, flag]);
     git.env("GIT_EDITOR", ":").env("GIT_SEQUENCE_EDITOR", ":");
-    let result = capture_repository(git).map(|_| ());
+    let result = if matches!(action, HistoryResolution::Continue) {
+        capture_commit(git)
+    } else {
+        capture_repository(git).map(|_| ())
+    };
     let abort = matches!(action, HistoryResolution::Abort);
     settle_with_record(root, &current.owner, result, !abort)?;
     if abort
@@ -2571,6 +2577,33 @@ mod tests {
             fs::read_to_string(repo.root.join("file.txt"))?,
             "abandoned\n"
         );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn amend_hook_failure_captures_both_stdout_and_stderr() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let repo = Fixture::new()?;
+        repo.change("file.txt", "v1\n", "Initial")?;
+        repo.git(["config", "core.hooksPath", ".git/hooks"])?;
+        let hooks = repo.root.join(".git/hooks");
+        fs::create_dir_all(&hooks)?;
+        let hook = hooks.join("pre-commit");
+        fs::write(
+            &hook,
+            "#!/bin/sh\necho 'amend stdout line'\necho 'amend stderr line' >&2\nexit 1\n",
+        )?;
+        fs::set_permissions(hook, fs::Permissions::from_mode(0o755))?;
+        fs::write(repo.root.join("file.txt"), "v2\n")?;
+        repo.git(["add", "file.txt"])?;
+        let tip = repo.tip()?;
+        let expected = commit_state(&repo.root)?;
+        let error = amend(&repo.root, tip, expected, "Amended", true).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("amend stdout line"), "{message}");
+        assert!(message.contains("amend stderr line"), "{message}");
         Ok(())
     }
 }

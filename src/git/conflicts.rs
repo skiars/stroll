@@ -10,8 +10,9 @@ use rust_i18n::t;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    ConflictKind, FileVersion, HistoryResolution, OperationLock, RepoState, capture_repository,
-    command, file_version, read, repo::git_dir, short, worktree_edit::validate_path,
+    ConflictKind, FileVersion, HistoryResolution, OperationLock, RepoState, capture_commit,
+    capture_repository, command, file_version, read, repo::git_dir, short,
+    worktree_edit::validate_path,
 };
 
 const CONFLICT_BLOB_LIMIT: usize = 4 * 1024 * 1024;
@@ -824,11 +825,11 @@ fn run_conflict_operation_unlocked(
                 input.rewind()?;
                 let mut git = command(root, ["commit", "--file=-"]);
                 git.env("GIT_EDITOR", ":").stdin(input);
-                capture_repository(git).map(|_| ())
+                capture_commit(git)
             } else {
                 let mut git = command(root, ["merge", "--continue"]);
                 git.env("GIT_EDITOR", ":");
-                capture_repository(git).map(|_| ())
+                capture_commit(git)
             }
         }
         (ConflictOperationKind::Merge { .. }, ConflictOperationAction::Skip) => {
@@ -894,7 +895,11 @@ fn run_subcommand_action(
     };
     let mut git = command(root, [subcommand, flag]);
     git.env("GIT_EDITOR", ":").env("GIT_SEQUENCE_EDITOR", ":");
-    let result = capture_repository(git).map(|_| ());
+    let result = if matches!(action, ConflictOperationAction::Continue { .. }) {
+        capture_commit(git)
+    } else {
+        capture_repository(git).map(|_| ())
+    };
     settle_next_conflict(root, action, had_unmerged, false, result)
 }
 
@@ -1647,6 +1652,50 @@ mod tests {
         })?;
         assert!(backend.conflict_session()?.is_none());
         assert_eq!(repo.git(["log", "-1", "--format=%s"])?, "Backend merge");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn conflict_continue_hook_failure_captures_both_stdout_and_stderr() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let repo = Fixture::new()?;
+        repo.commit_file("shared.txt", b"base\n", "base")?;
+        repo.git(["switch", "-qc", "topic"])?;
+        repo.commit_file("shared.txt", b"topic\n", "topic")?;
+        repo.git(["switch", "-q", "main"])?;
+        repo.commit_file("shared.txt", b"main\n", "main")?;
+
+        run_ignoring_conflict_exit(&repo.root, &["merge", "topic"])?;
+        let data = conflict_file_data(&RepoState::oneshot(&repo.root), "shared.txt")?;
+        resolve_conflict_file(
+            &repo.root,
+            "shared.txt",
+            &data.version,
+            ConflictFileResolution::CheckoutTheirsAndStage,
+        )?;
+
+        repo.git(["config", "core.hooksPath", ".git/hooks"])?;
+        let hooks = repo.root.join(".git/hooks");
+        fs::create_dir_all(&hooks)?;
+        let hook = hooks.join("pre-commit");
+        fs::write(
+            &hook,
+            "#!/bin/sh\necho 'merge hook stdout'\necho 'merge hook stderr' >&2\nexit 1\n",
+        )?;
+        fs::set_permissions(hook, fs::Permissions::from_mode(0o755))?;
+
+        let error = run_conflict_operation(
+            &repo.root,
+            ConflictOperationAction::Continue {
+                message: Some("Merge resolved".into()),
+            },
+        )
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("merge hook stdout"), "{message}");
+        assert!(message.contains("merge hook stderr"), "{message}");
         Ok(())
     }
 }

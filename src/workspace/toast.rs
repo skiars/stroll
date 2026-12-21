@@ -118,6 +118,7 @@ pub(super) struct Message {
     title: Option<SharedString>,
     text: SharedString,
     detail: Option<SharedString>,
+    toast_preview: Option<SharedString>,
     file_failure: Option<FileFailure>,
     key: Option<SharedString>,
     actions: Vec<MessageAction>,
@@ -133,6 +134,7 @@ impl Message {
             title: None,
             text: text.into(),
             detail: None,
+            toast_preview: None,
             file_failure: None,
             key: None,
             actions: Vec::new(),
@@ -145,6 +147,26 @@ impl Message {
     pub(super) fn detail(mut self, detail: impl Into<SharedString>) -> Self {
         self.detail = Some(detail.into());
         self
+    }
+
+    pub(super) fn toast_preview(mut self, preview: impl Into<SharedString>) -> Self {
+        self.toast_preview = Some(preview.into());
+        self
+    }
+
+    #[cfg(test)]
+    pub(in crate::workspace) fn text(&self) -> &str {
+        self.text.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(in crate::workspace) fn detail_text(&self) -> Option<&str> {
+        self.detail.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(in crate::workspace) fn toast_preview_text(&self) -> Option<&str> {
+        self.toast_preview.as_deref()
     }
 
     pub(super) fn center_only(mut self) -> Self {
@@ -204,9 +226,13 @@ impl Message {
         {
             note = note.id1::<TransientMessage>(key.clone());
         }
-        note.when_some(self.title.clone(), Notification::title)
+        let (title, text) = self.toast_preview.as_ref().map_or_else(
+            || (self.title.clone(), self.text.clone()),
+            |preview| (Some(self.text.clone()), preview.clone()),
+        );
+        note.when_some(title, Notification::title)
             .with_type(self.kind)
-            .message(self.text.clone())
+            .message(text)
             .occlude_background(self.occlude_background)
             .when(!actions.is_empty(), |note| {
                 note.content(move |_, _, _| {

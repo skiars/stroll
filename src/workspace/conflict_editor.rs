@@ -2091,6 +2091,15 @@ impl Workspace {
             return;
         };
         let backend = repo.git_backend();
+        let is_continue = matches!(action, git::ConflictOperationAction::Continue { .. });
+        let operation = self
+            .conflict_session
+            .as_ref()
+            .and_then(|session| session.operation.clone());
+        let ours_label = self
+            .conflict_session
+            .as_ref()
+            .map(|session| session.ours_label.clone());
         self.conflict_busy = true;
         self.conflict_ui.conflict_status_open = false;
         cx.notify();
@@ -2124,7 +2133,19 @@ impl Workspace {
                         }
                     }
                     Err(error) => {
-                        this.show_error(error, window, cx);
+                        if is_continue {
+                            toast::post(
+                                super::git_panel::messages::conflict_operation_failure(
+                                    operation.as_ref(),
+                                    ours_label.as_deref(),
+                                    &error,
+                                ),
+                                window,
+                                cx,
+                            );
+                        } else {
+                            this.show_error(error, window, cx);
+                        }
                     }
                 }
                 cx.notify();

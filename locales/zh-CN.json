@@ -536,6 +536,8 @@
   "git.commit_details": "提交详情",
   "git.commit_message": "提交信息",
   "git.commit_message_required": "请输入提交信息。",
+  "git.commit_no_output": "Git 退出（%{status}），未提供错误详情。",
+  "git.commit_output_truncated": "… 已省略部分 Git 输出 …",
   "git.commit_missing": "找不到提交",
   "git.commit_search": "搜索提交标题、说明或 SHA",
   "git.committer": "提交者 %{name} <%{email}>  ·  %{date}",

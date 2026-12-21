@@ -536,6 +536,8 @@
   "git.commit_details": "Commit details",
   "git.commit_message": "Commit message",
   "git.commit_message_required": "Enter a commit message.",
+  "git.commit_no_output": "Git produced no error details (%{status}).",
+  "git.commit_output_truncated": "… Some Git output was omitted …",
   "git.commit_missing": "Commit not found",
   "git.commit_search": "Search commit subjects, messages, or SHAs",
   "git.committer": "Committer: %{name} <%{email}>  ·  %{date}",

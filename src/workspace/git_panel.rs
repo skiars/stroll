@@ -8,7 +8,7 @@ mod history_preview;
 mod history_rows;
 mod inline_arrow;
 mod management;
-mod messages;
+pub(super) mod messages;
 mod operations;
 mod patch;
 mod ref_picker;

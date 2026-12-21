@@ -16,6 +16,110 @@ fn settle(visual: &mut VisualTestContext) {
     }
 }
 
+#[cfg(unix)]
+#[::core::prelude::v1::test]
+fn failed_commit_shows_hook_output_and_preserves_the_draft() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("board-support");
+    fs::create_dir(&root)?;
+    git(&root, &["init", "-qb", "fix/display"]);
+    git(&root, &["config", "user.name", "Reviewer"]);
+    git(&root, &["config", "user.email", "reviewer@example.invalid"]);
+    git(&root, &["config", "commit.gpgsign", "false"]);
+    git(&root, &["config", "core.hooksPath", ".git/hooks"]);
+    fs::create_dir_all(root.join("drivers/display"))?;
+    fs::write(
+        root.join("drivers/display/panel.c"),
+        "#define PANEL_HZ 60\n",
+    )?;
+    git(&root, &["add", "."]);
+    let hooks = root.join(".git/hooks");
+    fs::create_dir_all(&hooks)?;
+    let hook = hooks.join("pre-commit");
+    fs::write(
+        &hook,
+        "#!/bin/sh\necho '[scope] Staged files exceed the allowed commit scope.'\n\
+         echo '[deny] drivers/display/panel.c' >&2\n\
+         echo 'Unstage the listed file or update the repository scope policy.' >&2\nexit 1\n",
+    )?;
+    fs::set_permissions(hook, fs::Permissions::from_mode(0o755))?;
+
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        gpui_platform::current_platform(true).text_system(),
+    );
+    app.update(gpui_component::init);
+    let store = Arc::new(Store::new(fixture.path().join("state"))?);
+    let config = crate::config::ConfigFile::load(Some(fixture.path().join("config.toml")));
+    let mut workspace = None;
+    let (_, visual) = app.add_window_view(|window, cx| {
+        let view =
+            cx.new(|cx| Workspace::with_config(store, config, WorkspaceView::Git, window, cx));
+        workspace = Some(view.clone());
+        gpui_component::Root::new(view, window, cx)
+    });
+    let workspace = workspace.unwrap();
+    visual.simulate_resize(size(px(1040.), px(720.)));
+    visual.update(|window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.open_repository(
+                Location {
+                    root: root.clone(),
+                    file: None,
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    settle(visual);
+    let draft = "Update display refresh rate";
+    let panel = visual.update(|window, cx| {
+        let panel = workspace.read(cx).git.clone().unwrap();
+        panel
+            .read(cx)
+            .commit
+            .message
+            .clone()
+            .update(cx, |input, cx| {
+                input.set_value(draft, window, cx);
+            });
+        panel
+    });
+    settle(visual);
+    let button = visual.debug_bounds("git-create-commit").unwrap().center();
+    visual.simulate_click(button, Modifiers::default());
+    settle(visual);
+
+    let title = visual.debug_bounds("notification-title").unwrap();
+    let body = visual.debug_bounds("notification-message").unwrap();
+    assert!(body.top() >= title.bottom());
+    assert!(body.size.height > title.size.height);
+    visual.update(|_, cx| assert_eq!(panel.read(cx).commit.message.read(cx).value(), draft));
+    let bell = visual.debug_bounds("open-messages").unwrap().center();
+    visual.simulate_click(bell, Modifiers::default());
+    settle(visual);
+    assert!(visual.debug_bounds("message-detail:1").is_some());
+    let copy = visual.debug_bounds("copy-message:1").unwrap().center();
+    visual.simulate_click(copy, Modifiers::default());
+    let copied = visual.read_from_clipboard().unwrap().text().unwrap();
+    let (title, details) = copied.split_once("\n\n").unwrap();
+    assert!(
+        title == t!("git.message_commit_failed", locale = "en")
+            || title == t!("git.message_commit_failed", locale = "zh-CN")
+    );
+    assert_eq!(
+        details,
+        "fix/display\n[scope] Staged files exceed the allowed commit scope.\n\
+         [deny] drivers/display/panel.c\n\
+         Unstage the listed file or update the repository scope policy."
+    );
+    Ok(())
+}
+
 #[::core::prelude::v1::test]
 fn diff_toolbar_navigates_in_unified_split_and_single_file_modes() {
     let fixture = tempfile::tempdir().unwrap();

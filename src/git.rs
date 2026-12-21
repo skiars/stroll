@@ -49,12 +49,12 @@ pub(crate) fn worktree_operation_branch(root: &Path) -> Option<String> {
 
 use std::{
     ffi::OsStr,
-    io::{Read, Seek},
+    io::{Read, Seek, SeekFrom, Write},
     path::Path,
     process::{Command, Stdio},
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 
 const METADATA_LIMIT: usize = 32 * 1024 * 1024;
 
@@ -147,6 +147,39 @@ pub(crate) fn capture_repository(mut command: Command) -> Result<Vec<u8>> {
         bail!("{}", String::from_utf8_lossy(&stderr).trim_end());
     }
     Ok(bytes)
+}
+
+/// Run a commit-producing Git command, capturing both stdout and stderr so hook output is preserved.
+fn capture_commit(mut command: Command) -> Result<()> {
+    // Hooks can report failures on either stream, so capture both in the same file.
+    let mut output = tempfile::tempfile()?;
+    let status = command
+        .stdout(output.try_clone()?)
+        .stderr(output.try_clone()?)
+        .status()
+        .context(t!("git.start_failed"))?;
+    if !status.success() {
+        const OUTPUT_LIMIT: u64 = 16 * 1024;
+        let truncated = output.seek(SeekFrom::End(0))? > OUTPUT_LIMIT;
+        output.rewind()?;
+        let mut bytes = Vec::new();
+        if truncated {
+            let half = OUTPUT_LIMIT / 2;
+            (&mut output).take(half).read_to_end(&mut bytes)?;
+            write!(bytes, "\n{}\n", t!("git.commit_output_truncated"))?;
+            output.seek(SeekFrom::End(-(half as i64)))?;
+            output.take(half).read_to_end(&mut bytes)?;
+        } else {
+            output.take(OUTPUT_LIMIT).read_to_end(&mut bytes)?;
+        }
+        let output = String::from_utf8_lossy(&bytes);
+        ensure!(
+            !output.trim().is_empty(),
+            t!("git.commit_no_output", status = status)
+        );
+        bail!("{}", output.trim());
+    }
+    Ok(())
 }
 
 fn capture_output(
