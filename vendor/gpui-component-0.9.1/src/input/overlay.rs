@@ -369,6 +369,7 @@ impl<M: OverlayMode> InputOverlayHost<M> {
     fn sync(
         &mut self,
         state: &Entity<InputBaseState<M>>,
+        floating_search: bool,
         window: &mut Window,
         cx: &mut App,
     ) -> InputOverlays {
@@ -385,8 +386,10 @@ impl<M: OverlayMode> InputOverlayHost<M> {
         };
 
         let panel_replace_mode = self.search.read(cx).replace_mode();
-        self.search
-            .update(cx, |panel, _| panel.sync_session(&search_session));
+        self.search.update(cx, |panel, _| {
+            panel.set_floating(floating_search);
+            panel.sync_session(&search_session);
+        });
 
         let search_signature = SearchSignature {
             open: search_open,
@@ -469,6 +472,7 @@ pub(super) fn search_is_composing(state: &Entity<crate::input::EditorState>, cx:
 
 pub(super) fn render_overlays<M: OverlayMode>(
     state: &Entity<InputBaseState<M>>,
+    floating_search: bool,
     window: &mut Window,
     cx: &mut App,
 ) -> InputOverlays {
@@ -509,7 +513,7 @@ pub(super) fn render_overlays<M: OverlayMode>(
         .remove(&id)
         .map(|(_, host)| host)
         .unwrap_or_else(|| InputOverlayHost::new(state.clone(), window, cx));
-    let mut overlays = host.sync(state, window, cx);
+    let mut overlays = host.sync(state, floating_search, window, cx);
     overlays.floating.extend(indicator);
     if has_overlay || !overlays.floating.is_empty() {
         // A keyed token keeps the host available to action dispatch while this
@@ -717,7 +721,7 @@ mod tests {
         });
         let state = probe.read_with(cx, |probe, _| probe.state.clone());
         cx.update(|window, cx| {
-            assert!(render_overlays(&state, window, cx).is_empty());
+            assert!(render_overlays(&state, true, window, cx).is_empty());
             assert!(state.read(cx).has_overlay_action_handler());
             state.update(cx, |state, cx| {
                 state.set_value("foo bar foo", window, cx);
@@ -756,11 +760,11 @@ mod tests {
             });
 
             let mut host = InputOverlayHost::new(state.clone(), window, cx);
-            let overlays = host.sync(&state, window, cx);
+            let overlays = host.sync(&state, true, window, cx);
             assert!(overlays.search.is_some());
             assert_eq!(overlays.floating.len(), 2);
             assert_eq!(overlays.len(), 3);
-            assert_eq!(render_overlays(&state, window, cx).len(), 3);
+            assert_eq!(render_overlays(&state, true, window, cx).len(), 3);
             assert!(
                 cx.global::<InputOverlayRegistry<crate::input::EditorMode>>()
                     .hosts
@@ -775,8 +779,8 @@ mod tests {
                 state.clear_hover_state(cx);
                 state.clear_diagnostic_popover(cx);
             });
-            assert!(host.sync(&state, window, cx).is_empty());
-            assert!(render_overlays(&state, window, cx).is_empty());
+            assert!(host.sync(&state, true, window, cx).is_empty());
+            assert!(render_overlays(&state, true, window, cx).is_empty());
             assert!(
                 !cx.global::<InputOverlayRegistry<crate::input::EditorMode>>()
                     .hosts
@@ -791,9 +795,9 @@ mod tests {
                     .searchable(true)
             });
             ephemeral.update(cx, |state, cx| state.open_search(false, cx));
-            assert_eq!(render_overlays(&ephemeral, window, cx).len(), 1);
+            assert_eq!(render_overlays(&ephemeral, true, window, cx).len(), 1);
             ephemeral.update(cx, |state, cx| state.close_search(cx));
-            assert!(render_overlays(&ephemeral, window, cx).is_empty());
+            assert!(render_overlays(&ephemeral, true, window, cx).is_empty());
             assert!(
                 !cx.global::<InputOverlayRegistry<crate::input::EditorMode>>()
                     .hosts

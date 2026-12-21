@@ -94,7 +94,9 @@ impl Workspace {
             )
             .child(self.render_agent_body(cx, colors))
             .when_some(search_panel, |region, panel| {
-                region.child(div().absolute().top_0().left_0().right_0().child(panel))
+                region.child(gpui_component::input::floating_search_overlay(
+                    panel.into_any_element(),
+                ))
             })
             .when(body_focused, |region| {
                 region.child(

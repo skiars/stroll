@@ -284,6 +284,14 @@ fn max_scroll_extent(handle: &dyn ScrollbarHandle) -> Pixels {
     (handle.content_size().height - handle.viewport_bounds().size.height).max(px(0.))
 }
 
+fn top_scroll_ceiling(handle: &dyn ScrollbarHandle) -> Pixels {
+    handle.top_inset().max(px(0.))
+}
+
+fn has_vertical_scroll(handle: &dyn ScrollbarHandle) -> bool {
+    max_scroll_extent(handle) + top_scroll_ceiling(handle) > px(0.)
+}
+
 #[doc(hidden)]
 pub struct ScrollBouncePrepaintState {
     state: Rc<RefCell<State>>,
@@ -340,7 +348,7 @@ impl Element for ScrollBounce {
             }
             if self.scroll_wheel {
                 state.overscroll.set_motion(self.motion);
-                if max_scroll_extent(self.handle.as_ref()) <= px(0.) {
+                if !has_vertical_scroll(self.handle.as_ref()) {
                     state.overscroll.reset();
                 }
                 if state.overscroll.step(cx.background_executor().now()) {
@@ -368,7 +376,7 @@ impl Element for ScrollBounce {
         });
         // The child's fresh metrics can remove overflow during a drag.
         // Reset against those metrics as well, and repaint any displaced frame.
-        if self.scroll_wheel && max_scroll_extent(self.handle.as_ref()) <= px(0.) {
+        if self.scroll_wheel && !has_vertical_scroll(self.handle.as_ref()) {
             let mut state = state.borrow_mut();
             let displaced = state.overscroll.offset() != 0.;
             state.overscroll.reset();
@@ -405,7 +413,7 @@ impl Element for ScrollBounce {
             window.on_mouse_event(move |_: &ScrollEvent, phase, window, cx| {
                 if phase == DispatchPhase::Capture
                     && hitbox.should_handle_scroll(window)
-                    && max_scroll_extent(handle.as_ref()) > px(0.)
+                    && has_vertical_scroll(handle.as_ref())
                 {
                     claim_scroll(hitbox, cx);
                 }
@@ -497,9 +505,11 @@ impl Element for ScrollBounce {
                         }
                         let remainder = state.physics.pull(delta.y.as_f32());
                         if remainder != 0. {
+                            handle.cancel_navigation();
                             let max = max_scroll_extent(handle.as_ref());
+                            let top = top_scroll_ceiling(handle.as_ref());
                             let mut offset = handle.offset();
-                            offset.y = px(before + remainder).clamp(-max, px(0.));
+                            offset.y = px(before + remainder).clamp(-max, top);
                             handle.set_offset(offset);
                             scrolled = true;
                         }
@@ -519,9 +529,11 @@ impl Element for ScrollBounce {
                     // Div applies deltas immediately but clamps during its next
                     // prepaint. Clamp here so that boundary deltas are not
                     // mistaken for consumed scrolling (ListState clamps eagerly).
+                    handle.cancel_navigation();
                     let mut offset = handle.offset();
                     let max = max_scroll_extent(handle.as_ref());
-                    let clamped = offset.y.clamp(-max, px(0.));
+                    let top = top_scroll_ceiling(handle.as_ref());
+                    let clamped = offset.y.clamp(-max, top);
                     if clamped != offset.y {
                         offset.y = clamped;
                         handle.set_offset(offset);
@@ -532,8 +544,8 @@ impl Element for ScrollBounce {
                     // scroll position. Their offset difference alone does not
                     // prove overscroll, especially after direction changes or
                     // a zero-delta Ended packet from a trackpad.
-                    let at_outward_edge = (requested > 0. && offset.y == px(0.))
-                        || (requested < 0. && offset.y == -max);
+                    let at_outward_edge = (requested > 0. && offset.y >= top)
+                        || (requested < 0. && offset.y <= -max);
                     let residual =
                         (requested - (after - before)).clamp(requested.min(0.), requested.max(0.));
                     if at_outward_edge
@@ -594,7 +606,8 @@ impl Element for ScrollBounce {
                         .lock_axis(&mut delta, event.touch_phase);
                 }
                 let max = max_scroll_extent(handle.as_ref());
-                if max <= px(0.) {
+                let top = top_scroll_ceiling(handle.as_ref());
+                if max + top <= px(0.) {
                     state.overscroll.reset();
                     return;
                 }
@@ -604,6 +617,7 @@ impl Element for ScrollBounce {
                         .touch_phase(event.touch_phase, cx.background_executor().now());
                     return;
                 }
+                handle.cancel_navigation();
                 let before = handle.offset();
                 if cx.smooth_scrolling()
                     && event.is_wheel()
@@ -614,7 +628,7 @@ impl Element for ScrollBounce {
                     drop(state);
 
                     let mut target = smooth_scroll.target(before, point(px(0.), delta.y), window);
-                    target.y = target.y.clamp(-max, px(0.));
+                    target.y = target.y.clamp(-max, top);
                     let handle = handle.clone();
                     let on_scroll = on_scroll.clone();
                     smooth_scroll.animate(
@@ -626,7 +640,9 @@ impl Element for ScrollBounce {
                             if handle.offset() != last {
                                 return None;
                             }
-                            next.y = next.y.clamp(-max_scroll_extent(handle.as_ref()), px(0.));
+                            let max = max_scroll_extent(handle.as_ref());
+                            let top = top_scroll_ceiling(handle.as_ref());
+                            next.y = next.y.clamp(-max, top);
                             if last != next {
                                 handle.set_offset(next);
                                 cx.notify(view);
@@ -647,7 +663,7 @@ impl Element for ScrollBounce {
                     let displaced = state.overscroll.offset() != 0.;
                     state.overscroll.reset();
                     let mut offset = before;
-                    offset.y = (before.y + delta.y).clamp(-max, px(0.));
+                    offset.y = (before.y + delta.y).clamp(-max, top);
                     handle.set_offset(offset);
                     displaced
                 } else {
@@ -660,7 +676,7 @@ impl Element for ScrollBounce {
                             let before = handle.offset();
                             let mut offset = before;
                             let requested = before.y + px(dy);
-                            offset.y = requested.clamp(-max, px(0.));
+                            offset.y = requested.clamp(-max, top);
                             handle.set_offset(offset);
                             // Only clamping leaves unused input; subtraction
                             // can leave a rounding residue inside the list.

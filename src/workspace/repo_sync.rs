@@ -307,7 +307,7 @@ impl Workspace {
             .all(|ancestor| self.expanded.contains(ancestor))
     }
 
-    fn tree_snapshot(&self) -> Option<&Repository> {
+    pub(super) fn tree_snapshot(&self) -> Option<&Repository> {
         self.repository_snapshot
             .as_deref()
             .or(self.repository.as_deref())

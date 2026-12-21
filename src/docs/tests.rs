@@ -3291,9 +3291,18 @@ fn markdown_find_floats_over_content_with_negative_top_scroll_and_clearance(
     assert_eq!(initial_scroll.item_ix, 0);
     assert_eq!(initial_scroll.offset_in_item, px(0.));
 
-    // Opening at top floats without shrinking viewport and animates into negative region.
+    // Opening at top floats without shrinking viewport and shifts immediately into negative region with breathing room.
     visual.update(|window, cx| reader.update(cx, |reader, cx| reader.find(window, cx)));
-    settle_frames(visual);
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.draw(cx).clear(cx);
+    });
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.draw(cx).clear(cx);
+    });
     let open_viewport =
         visual.update(|_, cx| reader.read(cx).text.read(cx).list_state().viewport_bounds());
     let bar_bounds = visual.debug_bounds("find-bar").expect("find bar rendered");
@@ -3312,11 +3321,120 @@ fn markdown_find_floats_over_content_with_negative_top_scroll_and_clearance(
     });
     assert!(
         top_after_open.item_ix == 0
-            && top_after_open.offset_in_item < -bar_bounds.size.height + px(2.),
-        "opening at top must animate into negative top-inset region: top={top_after_open:?}, bar={bar_bounds:?}"
+            && top_after_open.offset_in_item <= -bar_bounds.size.height - px(10.),
+        "opening at top must immediately reserve floating bar + breathing gap: top={top_after_open:?}, bar={bar_bounds:?}"
+    );
+    let item0_open_bounds = visual.update(|_, cx| {
+        reader
+            .read(cx)
+            .text
+            .read(cx)
+            .list_state()
+            .bounds_for_item(0)
+            .unwrap()
+    });
+    assert!(
+        item0_open_bounds.top() >= bar_bounds.bottom() + px(12.),
+        "first block must have breathing room below floating bar: item0={item0_open_bounds:?}, bar={bar_bounds:?}"
     );
 
-    // Jumping to a match near the top clears the floating search bar height.
+    // Wheel scrolling down from the negative region moves continuously through 0 (never sticks at top).
+    let doc_center = open_viewport.center();
+    visual.simulate_event(gpui::ScrollEvent {
+        position: doc_center,
+        delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-24.))),
+        source: gpui::ScrollSource::Pointer,
+        touch_phase: gpui::TouchPhase::Moved,
+        ..Default::default()
+    });
+    settle_frames(visual);
+    let mid_neg = visual.update(|_, cx| {
+        reader
+            .read(cx)
+            .text
+            .read(cx)
+            .list_state()
+            .logical_scroll_top()
+    });
+    assert!(
+        mid_neg.item_ix == 0
+            && mid_neg.offset_in_item > top_after_open.offset_in_item + px(10.)
+            && mid_neg.offset_in_item < -px(10.),
+        "downward wheel inside negative inset must move smoothly without sticking: before={top_after_open:?}, after={mid_neg:?}"
+    );
+    // Continue scrolling down into positive content, then scroll back up into the negative region.
+    visual.simulate_event(gpui::ScrollEvent {
+        position: doc_center,
+        delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-200.))),
+        source: gpui::ScrollSource::Pointer,
+        touch_phase: gpui::TouchPhase::Moved,
+        ..Default::default()
+    });
+    settle_frames(visual);
+    let in_content = visual.update(|_, cx| {
+        reader
+            .read(cx)
+            .text
+            .read(cx)
+            .list_state()
+            .logical_scroll_top()
+    });
+    assert!(
+        in_content.item_ix > 0 || in_content.offset_in_item > px(40.),
+        "expected scroll into content, got {in_content:?}"
+    );
+    // Scroll back up to just above 0, verifying we cross 0 smoothly without jumping straight to -top_inset.
+    let to_pos_10 = visual.update(|_, cx| {
+        let list = reader.read(cx).text.read(cx).list_state();
+        let current_y = -list.scroll_px_offset_for_scrollbar().y;
+        current_y - px(10.)
+    });
+    visual.simulate_event(gpui::ScrollEvent {
+        position: doc_center,
+        delta: gpui::ScrollDelta::Pixels(point(px(0.), to_pos_10)),
+        source: gpui::ScrollSource::Pointer,
+        touch_phase: gpui::TouchPhase::Moved,
+        ..Default::default()
+    });
+    settle_frames(visual);
+    let near_zero = visual.update(|_, cx| {
+        reader
+            .read(cx)
+            .text
+            .read(cx)
+            .list_state()
+            .logical_scroll_top()
+    });
+    assert!(
+        near_zero.item_ix == 0
+            && near_zero.offset_in_item > px(0.)
+            && near_zero.offset_in_item < px(20.),
+        "scrolling up to near 0 must stop near 0 instead of teleporting into negative inset: got {near_zero:?}"
+    );
+    visual.simulate_event(gpui::ScrollEvent {
+        position: doc_center,
+        delta: gpui::ScrollDelta::Pixels(point(px(0.), px(25.))),
+        source: gpui::ScrollSource::Pointer,
+        touch_phase: gpui::TouchPhase::Moved,
+        ..Default::default()
+    });
+    settle_frames(visual);
+    let crossed_zero = visual.update(|_, cx| {
+        reader
+            .read(cx)
+            .text
+            .read(cx)
+            .list_state()
+            .logical_scroll_top()
+    });
+    assert!(
+        crossed_zero.item_ix == 0
+            && crossed_zero.offset_in_item < -px(5.)
+            && crossed_zero.offset_in_item > top_after_open.offset_in_item + px(10.),
+        "scrolling up across 0 must enter negative inset smoothly without jumping to ceiling: got {crossed_zero:?}, ceiling={top_after_open:?}"
+    );
+
+    // Jumping to a match near the top clears the floating search bar height + breathing room.
     visual.simulate_input("Top Anchor");
     settle_frames(visual);
     let item0_bounds = visual.update(|_, cx| {
@@ -3329,47 +3447,28 @@ fn markdown_find_floats_over_content_with_negative_top_scroll_and_clearance(
             .unwrap()
     });
     assert!(
-        item0_bounds.top() >= bar_bounds.bottom() - px(1.),
-        "top match must clear floating bar: item0={item0_bounds:?}, bar={bar_bounds:?}"
+        item0_bounds.top() >= bar_bounds.bottom() + px(12.),
+        "top match must clear floating bar with breathing room: item0={item0_bounds:?}, bar={bar_bounds:?}"
     );
 
-    // Closing while in negative region animates smoothly back to 0.
+    // Verify scene partial repaint remains valid with a separate overlay while floating Find is open.
+    let partial = visual.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.draw(cx).clear(cx);
+        let mut key = gpui::PartialFrame::default();
+        window.rendered_scene().partial_frame(&mut key)
+    });
+    assert!(
+        matches!(partial, Some((_, _, Some(_)))),
+        "floating document find must keep partial_scroll active with a separate overlay, got {partial:?}"
+    );
+
+    // Closing while in negative region snaps immediately back to 0 without animation.
     visual.update(|window, cx| {
         let search = reader.read(cx).search.clone();
         search.update(cx, |panel, cx| panel.dismiss(window, cx));
     });
     visual.run_until_parked();
-    visual.update(|window, cx| {
-        window.simulate_next_frame(cx);
-        window.draw(cx).clear(cx);
-    });
-    let mut saw_mid = false;
-    let mut trace = Vec::new();
-    for _ in 0..20 {
-        visual.executor().advance_clock(Duration::from_millis(20));
-        visual.run_until_parked();
-        let top = visual.update(|window, cx| {
-            window.simulate_next_frame(cx);
-            window.draw(cx).clear(cx);
-            reader
-                .read(cx)
-                .text
-                .read(cx)
-                .list_state()
-                .logical_scroll_top()
-        });
-        trace.push(top);
-        if top.item_ix == 0
-            && top.offset_in_item < -px(0.5)
-            && top.offset_in_item > -bar_bounds.size.height + px(0.5)
-        {
-            saw_mid = true;
-        }
-    }
-    assert!(
-        saw_mid,
-        "closing document find from negative region should animate smoothly (bar={bar_bounds:?}, trace={trace:?})"
-    );
     let top_after_close = visual.update(|_, cx| {
         reader
             .read(cx)
@@ -3381,7 +3480,7 @@ fn markdown_find_floats_over_content_with_negative_top_scroll_and_clearance(
     assert_eq!(top_after_close.item_ix, 0);
     assert!(
         top_after_close.offset_in_item.abs() <= px(1.),
-        "closing from negative region must return to 0, got {top_after_close:?}"
+        "closing from negative region must immediately return to 0, got {top_after_close:?}"
     );
     // Negative space is cancelled: upward scroll stays clamped at 0.
     visual.update(|_, cx| {
@@ -3404,40 +3503,6 @@ fn markdown_find_floats_over_content_with_negative_top_scroll_and_clearance(
         "upward scroll after close must stay clamped at 0, got {after_up:?}"
     );
 
-    // Interrupting close rebound mid-animation must clamp cleanly to 0 with no stuck gap.
-    visual.update(|window, cx| reader.update(cx, |reader, cx| reader.find(window, cx)));
-    settle_frames(visual);
-    visual.update(|window, cx| {
-        let search = reader.read(cx).search.clone();
-        search.update(cx, |panel, cx| panel.dismiss(window, cx));
-    });
-    visual.executor().advance_clock(Duration::from_millis(20));
-    visual.run_until_parked();
-    visual.update(|window, cx| {
-        window.simulate_next_frame(cx);
-        window.draw(cx).clear(cx);
-        reader
-            .read(cx)
-            .text
-            .read(cx)
-            .list_state()
-            .cancel_navigation();
-    });
-    settle_frames(visual);
-    let after_interrupt = visual.update(|_, cx| {
-        reader
-            .read(cx)
-            .text
-            .read(cx)
-            .list_state()
-            .logical_scroll_top()
-    });
-    assert_eq!(after_interrupt.item_ix, 0);
-    assert!(
-        after_interrupt.offset_in_item.abs() <= px(1.),
-        "interrupting close rebound must clamp to 0, got {after_interrupt:?}"
-    );
-
     // Rapid open -> close before deferred prepaint settles leaves top_inset == 0 and offset == 0.
     visual.update(|window, cx| {
         reader.update(cx, |reader, cx| reader.find(window, cx));
@@ -3456,7 +3521,7 @@ fn markdown_find_floats_over_content_with_negative_top_scroll_and_clearance(
         "rapid open->close must leave offset at 0, got {rapid_top:?}"
     );
 
-    // Opening while scrolled down (with no matching query) must NOT jump scroll position.
+    // Reopening while scrolled down WITH a retained matching query must NOT jump scroll position.
     visual.update(|_, cx| {
         reader
             .read(cx)
@@ -3477,12 +3542,7 @@ fn markdown_find_floats_over_content_with_negative_top_scroll_and_clearance(
             .list_state()
             .logical_scroll_top()
     });
-    visual.update(|window, cx| {
-        let search = reader.read(cx).search.clone();
-        search.update(cx, |panel, cx| {
-            panel.open_with_query("no-such-match", window, cx)
-        });
-    });
+    visual.update(|window, cx| reader.update(cx, |reader, cx| reader.find(window, cx)));
     settle_frames(visual);
     let scrolled_after = visual.update(|_, cx| {
         reader
@@ -3494,6 +3554,6 @@ fn markdown_find_floats_over_content_with_negative_top_scroll_and_clearance(
     });
     assert_eq!(
         scrolled_after, scrolled_before,
-        "opening floating find while scrolled down must not jump"
+        "reopening floating find with a retained matching query while scrolled down must not jump"
     );
 }

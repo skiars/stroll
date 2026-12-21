@@ -625,6 +625,7 @@ impl<M: InputModeKind> Element for EditorScrollbar<M> {
             .viewport_bounds(snapshot.layout.bounds)
             .scroll_viewport_size(snapshot.layout.scroll_viewport_size)
             .scroll_size(snapshot.layout.scroll_size)
+            .top_inset(state.top_scroll_inset)
             .into_any_element()
         };
 
@@ -1639,8 +1640,6 @@ impl<M: InputModeKind> TextElement<M> {
         let (offset, affinity) = reveal.map_or((caret, state.cursor_line_end_affinity), |reveal| {
             (reveal.offset, reveal.line_end_affinity)
         });
-        let is_inset_only = projected.is_none() && reveal.is_none();
-        let dest_y = target.y;
         let revision = state.document_revision;
         let row_top = move |state: &InputBaseState<M>, height| {
             let row = state.display_map.offset_to_display_row(offset, affinity);
@@ -1705,50 +1704,29 @@ impl<M: InputModeKind> TextElement<M> {
                         // The frame callback runs before prepaint can install the
                         // queued keyboard target. Sample this curve through the
                         // handoff so the new target can inherit its velocity.
-                        let revision_mismatch = state.document_revision != revision;
-                        let cursor_mismatch = state.cursor() != caret
-                            && (projected.is_some()
-                                || (!state.pending_scroll_navigation
-                                    && !(is_inset_only && dest_y <= state.top_scroll_inset)));
-                        if revision_mismatch || cursor_mismatch {
-                            state.top_scroll_inset_ceiling = px(0.);
-                            let current = state.scroll_handle.offset();
-                            if current.y > state.top_scroll_inset {
-                                state
-                                    .scroll_handle
-                                    .set_offset(point(current.x, state.top_scroll_inset));
-                            }
+                        if state.document_revision != revision
+                            || (state.cursor() != caret
+                                && (projected.is_some() || !state.pending_scroll_navigation))
+                        {
                             return None;
                         }
                         let current = state.scroll_offset();
                         let height = state.line_height().unwrap_or(line_height);
                         let viewport = state.input_bounds.size.height;
-                        let y = if is_inset_only {
-                            dest_y
-                        } else {
-                            projected.map_or_else(
-                                || inset - row_top(state, height),
-                                |request| {
-                                    Self::projected_scroll_offset(state, request, height, viewport)
-                                        .y
-                                },
-                            )
-                        };
+                        let y = projected.map_or_else(
+                            || inset - row_top(state, height),
+                            |request| {
+                                Self::projected_scroll_offset(state, request, height, viewport).y
+                            },
+                        );
                         let y = clamp_y(state, y, height, viewport);
                         let y = if next == target {
-                            state.top_scroll_inset_ceiling = px(0.);
                             y
                         } else if target.y == last.y {
                             current.y
                         } else {
                             current.y + (y - current.y) * ((next.y - last.y) / (target.y - last.y))
                         };
-                        if next != target && state.top_scroll_inset_ceiling > state.top_scroll_inset
-                        {
-                            state.top_scroll_inset_ceiling = state
-                                .top_scroll_inset_ceiling
-                                .min(y.max(state.top_scroll_inset));
-                        }
                         state.scroll_handle.set_offset(point(next.x, y));
                         state.navigation_y = next.y;
                         cx.notify();

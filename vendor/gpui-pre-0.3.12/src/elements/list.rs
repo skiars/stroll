@@ -88,10 +88,6 @@ impl List {
             let mut preserve_end = false;
             let destination = match request {
                 NavigationRequest::Position(position) => position,
-                NavigationRequest::TopInset(offset) => ListOffset {
-                    item_ix: 0,
-                    offset_in_item: offset,
-                },
                 NavigationRequest::End => ListOffset {
                     item_ix: state.items.summary().count,
                     offset_in_item: px(0.),
@@ -199,9 +195,7 @@ impl List {
             && !matches!(request, NavigationRequest::Reveal { animate: false, .. });
         if !matches!(
             request,
-            NavigationRequest::Distance(_)
-                | NavigationRequest::Reveal { animate: true, .. }
-                | NavigationRequest::TopInset(_)
+            NavigationRequest::Distance(_) | NavigationRequest::Reveal { animate: true, .. }
         ) {
             scroll.cancel_navigation();
         }
@@ -267,7 +261,6 @@ impl List {
                 }
                 let end = state.scroll_top(&destination);
                 let position = if next == target {
-                    state.top_inset_anim_floor = px(0.);
                     state.preserve_end_position |= preserve_end;
                     if destination.offset_in_item >= px(0.) {
                         destination
@@ -278,11 +271,6 @@ impl List {
                     let start = state.scroll_top(&state.logical_scroll_top());
                     let fraction = (next.y - last.y) / (target.y - last.y);
                     let y = (start + (end - start) * fraction).max(state.min_scroll_offset());
-                    if state.top_inset_anim_floor < -state.top_inset {
-                        state.top_inset_anim_floor = state
-                            .top_inset_anim_floor
-                            .max(y.min(-state.top_inset));
-                    }
                     state.position_at(y)
                 };
                 state.follow_state.stop_following();
@@ -317,7 +305,6 @@ struct StateInner {
     scroll_end_padding: Pixels,
     top_inset: Pixels,
     top_inset_reveal_margin: Pixels,
-    top_inset_anim_floor: Pixels,
     width_independent_heights: bool,
     pixel_aligned_scroll: bool,
     painted_scroll_offset: Pixels,
@@ -337,7 +324,6 @@ struct StateInner {
 #[derive(Clone, Copy)]
 enum NavigationRequest {
     Position(ListOffset),
-    TopInset(Pixels),
     End,
     Distance(Pixels),
     Reveal {
@@ -599,7 +585,6 @@ impl ListState {
             scroll_end_padding: Pixels::ZERO,
             top_inset: Pixels::ZERO,
             top_inset_reveal_margin: Pixels::ZERO,
-            top_inset_anim_floor: Pixels::ZERO,
             width_independent_heights: false,
             pixel_aligned_scroll: false,
             painted_scroll_offset: Pixels::ZERO,
@@ -1052,10 +1037,11 @@ impl ListState {
     /// overlay such as a frosted search bar) plus extra breathing room used when
     /// revealing items near the top.
     ///
-    /// When the list is visually at the top and the inset grows, content animates
-    /// down into the negative-scroll region. When the inset shrinks while scrolled
-    /// inside the region above it, content animates smoothly back to the new ceiling.
-    /// When scrolled below the top, the scroll position is left unchanged.
+    /// When the list is visually at the top (or inside the existing inset region)
+    /// and the inset grows, content shifts immediately into the negative-scroll
+    /// region. When the inset shrinks while scrolled inside the reclaimed region,
+    /// the scroll position clamps immediately to the new ceiling. When scrolled
+    /// below the top, the scroll position is left unchanged.
     pub fn set_top_inset(&self, inset: Pixels, reveal_margin: Pixels) {
         let mut state = self.0.borrow_mut();
         let next_inset = inset.max(px(0.));
@@ -1076,47 +1062,37 @@ impl ListState {
                 .is_some_and(|dest| state.scroll_top(&dest) > px(0.5)));
         let short_tail_at_top =
             state.follow_state.is_following() && state.max_scroll_offset() <= px(0.5);
-        if next_inset == px(0.) {
-            if current_y < -px(0.5) {
-                state.top_inset_anim_floor = current_y.min(px(0.));
-                state.navigation_request = Some(NavigationRequest::TopInset(px(0.)));
-            } else if state.smooth_scroll.is_navigating()
+        if next_inset > prev_inset {
+            if !revealing_elsewhere {
+                if current_y <= -prev_inset + px(1.0) || short_tail_at_top {
+                    state.follow_state.stop_following();
+                    state.set_scroll_anchor(Some(ListOffset {
+                        item_ix: 0,
+                        offset_in_item: -next_inset,
+                    }));
+                } else if prev_inset > px(0.) && current_y < px(0.) {
+                    let target = (current_y - (next_inset - prev_inset)).max(-next_inset);
+                    state.set_scroll_anchor(Some(ListOffset {
+                        item_ix: 0,
+                        offset_in_item: target,
+                    }));
+                }
+            }
+        } else {
+            if state.smooth_scroll.is_navigating()
                 && state
                     .navigation_destination
-                    .is_some_and(|dest| dest.item_ix == 0 && dest.offset_in_item < -px(0.5))
+                    .is_some_and(|dest| dest.item_ix == 0 && dest.offset_in_item < -next_inset)
             {
-                state.top_inset_anim_floor = px(0.);
-                state.navigation_request = Some(NavigationRequest::TopInset(px(0.)));
-            } else {
-                state.top_inset_anim_floor = px(0.);
+                state.cancel_navigation();
             }
-        } else if next_inset > prev_inset {
-            state.top_inset_anim_floor = px(0.);
-            let navigating_at_top = state.smooth_scroll.is_navigating()
-                && state.navigation_destination.is_some_and(|dest| {
-                    dest.item_ix == 0 && dest.offset_in_item <= -prev_inset + px(1.0)
-                });
-            if !revealing_elsewhere
-                && (current_y <= -prev_inset + px(1.0) || short_tail_at_top || navigating_at_top)
-            {
-                state.follow_state.stop_following();
-                state.navigation_request = Some(NavigationRequest::TopInset(-next_inset));
+            let current_y = state.scroll_top(&state.logical_scroll_top());
+            if current_y < -next_inset {
+                state.set_scroll_anchor(Some(ListOffset {
+                    item_ix: 0,
+                    offset_in_item: -next_inset,
+                }));
             }
-        } else if !revealing_elsewhere
-            && (current_y < -next_inset - px(0.5)
-                || (state.smooth_scroll.is_navigating()
-                    && state.navigation_destination.is_some_and(|dest| {
-                        dest.item_ix == 0 && dest.offset_in_item < -next_inset - px(0.5)
-                    })))
-        {
-            state.top_inset_anim_floor = if current_y < -next_inset - px(0.5) {
-                current_y.min(px(0.))
-            } else {
-                px(0.)
-            };
-            state.navigation_request = Some(NavigationRequest::TopInset(-next_inset));
-        } else {
-            state.top_inset_anim_floor = px(0.);
         }
     }
 
@@ -1385,7 +1361,7 @@ impl ListState {
 
 impl StateInner {
     fn min_scroll_offset(&self) -> Pixels {
-        (-self.top_inset).min(self.top_inset_anim_floor)
+        -self.top_inset
     }
 
     fn reveal_top_clearance(&self) -> Pixels {
@@ -1399,7 +1375,6 @@ impl StateInner {
     fn cancel_navigation(&mut self) {
         self.navigation_request = None;
         self.smooth_scroll.cancel_navigation();
-        self.top_inset_anim_floor = px(0.);
         if self.scroll_top(&self.logical_scroll_top()) < -self.top_inset {
             let ceiling = ListOffset {
                 item_ix: 0,
@@ -1497,13 +1472,6 @@ impl StateInner {
         let new_scroll_top = (self.scroll_top(scroll_top) - delta.y)
             .max(self.min_scroll_offset())
             .min(scroll_max);
-        if self.top_inset_anim_floor < -self.top_inset {
-            self.top_inset_anim_floor = if new_scroll_top >= -self.top_inset - px(0.5) {
-                px(0.)
-            } else {
-                self.top_inset_anim_floor.max(new_scroll_top)
-            };
-        }
 
         if self.alignment == ListAlignment::Bottom && new_scroll_top == scroll_max {
             self.set_scroll_anchor(None);
@@ -2080,18 +2048,7 @@ impl StateInner {
         let scroll_max = (content_height + padding.top + padding.bottom + self.scroll_end_padding
             - height)
             .max(px(0.));
-        let new_scroll_top = if point.y >= px(0.) && self.top_inset > px(0.) {
-            self.min_scroll_offset()
-        } else {
-            (-point.y).max(self.min_scroll_offset()).min(scroll_max)
-        };
-        if self.top_inset_anim_floor < -self.top_inset {
-            self.top_inset_anim_floor = if new_scroll_top >= -self.top_inset - px(0.5) {
-                px(0.)
-            } else {
-                self.top_inset_anim_floor.max(new_scroll_top)
-            };
-        }
+        let new_scroll_top = (-point.y).max(self.min_scroll_offset()).min(scroll_max);
 
         // If content grew during the drag, the frozen bottom is below the
         // live bottom. Treat dragging to the frozen end as resuming tail follow.

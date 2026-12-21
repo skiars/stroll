@@ -87,7 +87,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<AnyElement> {
-        super::overlay::render_overlays(state, window, cx).search
+        super::overlay::render_overlays(state, false, window, cx).search
     }
 
     pub fn h(mut self, height: impl Into<DefiniteLength>) -> Self {

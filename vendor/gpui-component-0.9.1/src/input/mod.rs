@@ -20,6 +20,7 @@ pub use search::DocumentFind;
 #[doc(hidden)]
 pub use search::{
     FindMatchOption, FindMatchOptionsLayout, SearchPanel, SearchTarget, find_match_options,
+    floating_search_overlay,
 };
 mod search_history;
 #[doc(hidden)]

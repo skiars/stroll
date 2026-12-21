@@ -763,8 +763,6 @@ pub struct InputBaseState<M: InputModeKind> {
     pub(crate) deferred_scroll_offset: Option<Point<Pixels>>,
     /// Extra top scroll clearance reserved for a floating overlay (e.g. frosted search bar).
     pub(super) top_scroll_inset: Pixels,
-    /// Temporary upper scroll ceiling while animating back from a larger `top_scroll_inset`.
-    pub(super) top_scroll_inset_ceiling: Pixels,
     /// Whether the next deferred scroll adjustment should shift any active wheel animation.
     pub(super) preserve_wheel_scroll: bool,
     /// The size of the scrollable content.
@@ -1374,7 +1372,6 @@ impl<M: InputModeKind> InputBaseState<M> {
             editor_paddings: Edges::default(),
             deferred_scroll_offset: None,
             top_scroll_inset: px(0.),
-            top_scroll_inset_ceiling: px(0.),
             preserve_wheel_scroll: false,
             placeholder: SharedString::default(),
             mask_pattern: MaskPattern::default(),
@@ -4294,19 +4291,21 @@ impl<M: InputModeKind> InputBaseState<M> {
 
     /// Whether multi-line text is taller than the input.
     fn overflows_vertically(&self) -> bool {
-        self.is_multi_line() && self.scroll_size.height > self.input_bounds.size.height
+        self.is_multi_line()
+            && self.scroll_size.height + self.top_scroll_inset > self.input_bounds.size.height
     }
 
     pub(super) fn max_scroll_y(&self) -> Pixels {
-        self.top_scroll_inset.max(self.top_scroll_inset_ceiling)
+        self.top_scroll_inset
     }
 
     /// Reserve a negative-scroll region at the top of the editor viewport (positive
     /// `scroll_offset.y`) for a floating overlay such as a frosted search bar.
     ///
-    /// When the editor is at the top and the inset grows, content animates down into
-    /// the reserved region. When the inset shrinks while scrolled inside that region,
-    /// content animates back to the new ceiling. When scrolled below the top, scroll
+    /// When the editor is at the top (or inside the existing inset region) and the
+    /// inset grows, content shifts immediately into the reserved region. When the
+    /// inset shrinks while scrolled inside the reclaimed region, the scroll offset
+    /// clamps immediately to the new ceiling. When scrolled below the top, scroll
     /// position stays untouched.
     pub fn set_top_scroll_inset(&mut self, inset: Pixels, cx: &mut Context<Self>) {
         if self.is_single_line() {
@@ -4323,37 +4322,27 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.top_scroll_inset = next_inset;
         let has_pending_reveal =
             self.pending_caret_reveal.is_some() || self.pending_projected_scroll.is_some();
-        let is_navigating = self.scroll_handle.smooth_scroll().is_navigating();
-        if next_inset == px(0.) {
-            if current.y > px(0.5) {
-                self.pending_caret_reveal = None;
-                self.pending_projected_scroll = None;
-                self.top_scroll_inset_ceiling = current.y;
-                self.deferred_scroll_offset = Some(point(current.x, px(0.)));
-                self.animate_pending_scroll();
-            } else {
-                self.top_scroll_inset_ceiling = px(0.);
-                if !has_pending_reveal && is_navigating {
+        if next_inset > prev_inset {
+            if !has_pending_reveal {
+                if current.y >= prev_inset - px(1.0) {
                     self.cancel_scroll_navigation();
+                    self.scroll_handle.set_offset(point(current.x, next_inset));
+                    self.deferred_scroll_offset = None;
+                } else if prev_inset > px(0.) && current.y > px(0.) {
+                    let target_y = (current.y + (next_inset - prev_inset)).min(next_inset);
+                    self.cancel_scroll_navigation();
+                    self.scroll_handle.set_offset(point(current.x, target_y));
+                    self.deferred_scroll_offset = None;
                 }
             }
-        } else if next_inset > prev_inset {
-            self.top_scroll_inset_ceiling = px(0.);
-            if !has_pending_reveal
-                && (current.y >= prev_inset - px(1.0) || (is_navigating && current.y >= px(0.)))
-            {
-                self.deferred_scroll_offset = Some(point(current.x, next_inset));
-                self.animate_pending_scroll();
+        } else if current.y > next_inset {
+            if !has_pending_reveal {
+                self.cancel_scroll_navigation();
+                self.scroll_handle.set_offset(point(current.x, next_inset));
+                self.deferred_scroll_offset = None;
+            } else if let Some(deferred) = &mut self.deferred_scroll_offset {
+                deferred.y = deferred.y.min(next_inset);
             }
-        } else if !has_pending_reveal && current.y > next_inset + px(0.5) {
-            self.top_scroll_inset_ceiling = current.y;
-            self.deferred_scroll_offset = Some(point(current.x, next_inset));
-            self.animate_pending_scroll();
-        } else if !has_pending_reveal && is_navigating && current.y > px(0.) {
-            self.deferred_scroll_offset = Some(point(current.x, next_inset));
-            self.animate_pending_scroll();
-        } else if !has_pending_reveal {
-            self.top_scroll_inset_ceiling = px(0.);
         }
         cx.notify();
     }
@@ -4384,13 +4373,6 @@ impl<M: InputModeKind> InputBaseState<M> {
     ) {
         let offset =
             self.clamp_scroll_offset(offset.unwrap_or_else(|| self.scroll_handle.offset()));
-        if self.top_scroll_inset_ceiling > self.top_scroll_inset {
-            self.top_scroll_inset_ceiling = if offset.y <= self.top_scroll_inset + px(0.5) {
-                px(0.)
-            } else {
-                self.top_scroll_inset_ceiling.min(offset.y)
-            };
-        }
         if self.scroll_handle.offset() != offset {
             self.scroll_handle.set_offset(offset);
             cx.notify();
@@ -5256,7 +5238,6 @@ impl<M: InputModeKind> InputBaseState<M> {
             self.deferred_scroll_offset = None;
             self.pending_projected_scroll = None;
         }
-        self.top_scroll_inset_ceiling = px(0.);
         let offset = self.scroll_handle.offset();
         if offset.y > self.top_scroll_inset {
             self.scroll_handle

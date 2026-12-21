@@ -2546,14 +2546,9 @@ impl Render for DocReader {
             }))
             .child(body)
             .when(self.search.read(cx).is_open(), |viewport| {
-                viewport.child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .right_0()
-                        .child(self.search.clone()),
-                )
+                viewport.child(gpui_component::input::floating_search_overlay(
+                    self.search.clone().into_any_element(),
+                ))
             });
         v_flex()
             .w_full()

@@ -79,6 +79,12 @@ pub trait ScrollbarHandle: 'static {
     fn start_drag(&self) {}
     /// Called when end dragging the scrollbar thumb.
     fn end_drag(&self) {}
+    /// Extra negative-scroll region reserved at the top of the viewport for a floating overlay.
+    fn top_inset(&self) -> Pixels {
+        px(0.)
+    }
+    /// Cancel any in-flight programmatic navigation animation before manual scrolling.
+    fn cancel_navigation(&self) {}
 }
 
 impl ScrollbarHandle for ScrollHandle {
@@ -141,6 +147,14 @@ impl ScrollbarHandle for ListState {
 
     fn end_drag(&self) {
         self.scrollbar_drag_ended();
+    }
+
+    fn top_inset(&self) -> Pixels {
+        ListState::top_inset(self)
+    }
+
+    fn cancel_navigation(&self) {
+        ListState::cancel_navigation(self);
     }
 }
 
@@ -851,6 +865,7 @@ pub struct Scrollbar {
     viewport_bounds: Option<Bounds<Pixels>>,
     // Scroll range may use a smaller viewport than the padded track bounds.
     scroll_viewport_size: Option<Size<Pixels>>,
+    top_inset: Option<Pixels>,
     use_layout_bounds: bool,
     /// Maximum frames per second for scrolling by drag. Default is 120 FPS.
     ///
@@ -885,6 +900,7 @@ impl Scrollbar {
             scroll_size: None,
             viewport_bounds: None,
             scroll_viewport_size: None,
+            top_inset: None,
             use_layout_bounds: false,
             styles: ScrollbarStyles::default(),
             overview_target: None,
@@ -945,6 +961,12 @@ impl Scrollbar {
 
     pub(crate) fn scroll_viewport_size(mut self, size: Size<Pixels>) -> Self {
         self.scroll_viewport_size = Some(size);
+        self
+    }
+
+    /// Override the vertical top scroll inset reserved for a floating overlay.
+    pub fn top_inset(mut self, inset: Pixels) -> Self {
+        self.top_inset = Some(inset.max(px(0.)));
         self
     }
 
@@ -1254,6 +1276,7 @@ struct ThumbGeometry {
     length: Pixels,
     travel: Pixels,
     extent: Pixels,
+    top_inset: Pixels,
 }
 
 impl ThumbGeometry {
@@ -1262,31 +1285,44 @@ impl ThumbGeometry {
         track_size: Pixels,
         viewport_size: Pixels,
         content: Pixels,
+        top_inset: Pixels,
         margin_end: Pixels,
         inset: Pixels,
         min_length: Pixels,
     ) -> Self {
+        let top_inset = top_inset.max(px(0.));
         let track = (track_size - margin_end).max(px(0.));
-        let logical_length = (viewport_size / content * track).max(min_length).min(track);
+        let total_content = content + top_inset;
+        let logical_length = (viewport_size / total_content * track)
+            .max(min_length)
+            .min(track);
         let inset = inset.clamp(px(0.), logical_length / 2.);
+        let span = (content - viewport_size).max(px(0.)) + top_inset;
         Self {
             origin,
             inset,
             length: logical_length - inset * 2.,
             travel: track - logical_length,
-            extent: content - viewport_size,
+            extent: span,
+            top_inset,
         }
     }
 
     fn start(self, offset: Pixels) -> Pixels {
-        self.origin + self.inset + (-offset / self.extent).clamp(0., 1.) * self.travel
+        let fraction = if self.extent <= px(0.) {
+            0.
+        } else {
+            ((self.top_inset - offset) / self.extent).clamp(0., 1.)
+        };
+        self.origin + self.inset + fraction * self.travel
     }
 
     fn offset(self, position: Pixels, grab: Pixels) -> Pixels {
         if self.travel <= px(0.) {
-            return px(0.);
+            return self.top_inset;
         }
-        -self.extent * ((position - self.origin - self.inset - grab) / self.travel).clamp(0., 1.)
+        self.top_inset
+            - self.extent * ((position - self.origin - self.inset - grab) / self.travel).clamp(0., 1.)
     }
 
     fn drag_offset(
@@ -1465,8 +1501,16 @@ impl Element for Scrollbar {
                 px(0.)
             };
 
+            let top_inset = if is_vertical {
+                self.top_inset
+                    .unwrap_or_else(|| self.scroll_handle.top_inset())
+                    .max(px(0.))
+            } else {
+                px(0.)
+            };
+
             // Hide scrollbar, if the scroll area is smaller than the container.
-            if scroll_area_size <= scroll_viewport_size {
+            if scroll_area_size + top_inset <= scroll_viewport_size {
                 has_both = false;
                 continue;
             }
@@ -1551,6 +1595,7 @@ impl Element for Scrollbar {
                 container_size,
                 scroll_viewport_size,
                 scroll_area_size,
+                top_inset,
                 margin_end,
                 inset,
                 min_length,
@@ -1561,6 +1606,7 @@ impl Element for Scrollbar {
                 container_size,
                 scroll_viewport_size,
                 scroll_area_size,
+                top_inset,
                 margin_end,
                 active_inset,
                 active_min_length,
@@ -2912,8 +2958,16 @@ mod tests {
 
     #[test]
     fn full_track_thumb_does_not_reset_the_scroll_offset() {
-        let geometry =
-            ThumbGeometry::new(px(20.), px(40.), px(40.), px(500.), px(0.), px(4.), px(64.));
+        let geometry = ThumbGeometry::new(
+            px(20.),
+            px(40.),
+            px(40.),
+            px(500.),
+            px(0.),
+            px(0.),
+            px(4.),
+            px(64.),
+        );
         let offset = point(px(0.), px(-100.));
         assert_eq!(
             geometry.drag_offset(
@@ -2928,22 +2982,62 @@ mod tests {
 
     #[test]
     fn thumb_geometry_maps_content_viewport_to_padded_track() {
-        let geometry =
-            ThumbGeometry::new(px(20.), px(96.), px(80.), px(160.), px(0.), px(0.), px(0.));
+        let geometry = ThumbGeometry::new(
+            px(20.),
+            px(96.),
+            px(80.),
+            px(160.),
+            px(0.),
+            px(0.),
+            px(0.),
+            px(0.),
+        );
 
         assert_eq!(geometry.length, px(48.));
         assert_eq!(geometry.travel, px(48.));
         assert_eq!(geometry.extent, px(80.));
         assert_eq!(geometry.offset(px(68.), px(0.)), px(-80.));
 
-        let barely_overflowing =
-            ThumbGeometry::new(px(20.), px(96.), px(80.), px(85.), px(0.), px(0.), px(0.));
+        let barely_overflowing = ThumbGeometry::new(
+            px(20.),
+            px(96.),
+            px(80.),
+            px(85.),
+            px(0.),
+            px(0.),
+            px(0.),
+            px(0.),
+        );
         assert_eq!(barely_overflowing.extent, px(5.));
         assert!(barely_overflowing.travel > px(0.));
         assert_eq!(
             barely_overflowing.offset(px(20.) + barely_overflowing.travel, px(0.)),
             px(-5.)
         );
+    }
+
+    #[test]
+    fn thumb_geometry_maps_top_inset_range_continuously() {
+        let geometry = ThumbGeometry::new(
+            px(10.),
+            px(100.),
+            px(100.),
+            px(160.),
+            px(40.),
+            px(0.),
+            px(0.),
+            px(0.),
+        );
+        // Total content = 200, viewport = 100 -> thumb length 50, travel 50, span = 60 + 40 = 100.
+        assert_eq!(geometry.length, px(50.));
+        assert_eq!(geometry.travel, px(50.));
+        assert_eq!(geometry.extent, px(100.));
+        assert_eq!(geometry.start(px(40.)), px(10.));
+        assert_eq!(geometry.start(px(0.)), px(30.));
+        assert_eq!(geometry.start(px(-60.)), px(60.));
+        assert_eq!(geometry.offset(px(10.), px(0.)), px(40.));
+        assert_eq!(geometry.offset(px(30.), px(0.)), px(0.));
+        assert_eq!(geometry.offset(px(60.), px(0.)), px(-60.));
     }
 
     #[gpui::test]

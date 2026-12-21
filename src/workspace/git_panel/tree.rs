@@ -1015,6 +1015,15 @@ impl GitPanel {
                             &drag_repository,
                         )
                         .context_menu(move |mut menu, _, cx| {
+                            menu = append_reveal_in_workspace_item(
+                                menu,
+                                &directory,
+                                true,
+                                &files,
+                                &context_view,
+                                &system_workspace,
+                                cx,
+                            );
                             menu = append_system_menu(
                                 menu,
                                 Path::new(&directory),
@@ -1267,6 +1276,15 @@ impl GitPanel {
                                         }),
                                 );
                             }
+                            menu = append_reveal_in_workspace_item(
+                                menu,
+                                &path,
+                                false,
+                                &[],
+                                &menu_view,
+                                &system_workspace,
+                                cx,
+                            );
                             menu = append_system_menu(
                                 menu,
                                 Path::new(&path),
@@ -1693,6 +1711,75 @@ impl GitPanel {
             cx.notify();
         }
     }
+}
+
+fn append_reveal_in_workspace_item(
+    menu: gpui_component::menu::PopupMenu,
+    path: &str,
+    directory: bool,
+    files: &[usize],
+    panel: &WeakEntity<GitPanel>,
+    workspace: &WeakEntity<Workspace>,
+    cx: &App,
+) -> gpui_component::menu::PopupMenu {
+    let can_reveal = workspace
+        .read_with(cx, |ws, _| {
+            let Some(repo) = ws
+                .repository
+                .as_ref()
+                .filter(|_| !ws.standalone_state.standalone)
+            else {
+                return false;
+            };
+            let rel = Path::new(path);
+            if rel.as_os_str().is_empty() || rel.is_absolute() {
+                return false;
+            }
+            if repo.ssh.is_none() {
+                let target = repo.root.join(rel);
+                if directory {
+                    target.is_dir()
+                } else {
+                    target.is_file()
+                }
+            } else if directory {
+                ws.tree_snapshot()
+                    .is_some_and(|snapshot| snapshot.children.contains_key(rel))
+                    || panel
+                        .read_with(cx, |panel, _| {
+                            panel.review.as_ref().is_some_and(|review| {
+                                files
+                                    .iter()
+                                    .any(|&ix| review.openable.get(ix).copied().unwrap_or(false))
+                            })
+                        })
+                        .unwrap_or(false)
+            } else {
+                panel
+                    .read_with(cx, |panel, _| panel.openable_review_file(path).is_some())
+                    .unwrap_or(false)
+            }
+        })
+        .unwrap_or(false);
+    let reveal_workspace = workspace.clone();
+    let reveal_path = PathBuf::from(path);
+    menu.item(
+        PopupMenuItem::new(t!("docs.reveal_in_workspace"))
+            .icon(IconName::CircleDot)
+            .disabled(!can_reveal)
+            .on_click(move |_, window, cx| {
+                _ = reveal_workspace.update(cx, |ws, cx| {
+                    ws.reveal_in_file_tree(
+                        reveal_path.clone(),
+                        directory,
+                        directory,
+                        true,
+                        window,
+                        cx,
+                    );
+                });
+            }),
+    )
 }
 
 fn append_system_menu(

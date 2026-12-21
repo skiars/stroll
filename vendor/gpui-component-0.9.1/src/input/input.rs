@@ -565,7 +565,7 @@ impl Input {
                     .child(input_state.into_any_element()),
             )
             .when_some(search_panel, |view, panel| {
-                view.child(div().absolute().top_0().left_0().right_0().child(panel))
+                view.child(super::floating_search_overlay(panel))
             })
     }
 }
@@ -746,7 +746,7 @@ impl RenderOnce for Input {
             .paste_handler
             .clone()
             .filter(|_| state.presentation(cx).is_editable());
-        let mut overlays = state.render_overlays(window, cx);
+        let mut overlays = state.render_overlays(!self.external_search_panel, window, cx);
         overlays
             .floating
             .extend(Self::render_touch_selection(&state, window, cx));

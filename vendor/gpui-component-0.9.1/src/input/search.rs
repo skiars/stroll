@@ -5,10 +5,11 @@ use serde::{Deserialize, Serialize};
 use std::{ops::Range, rc::Rc};
 
 use gpui::{
-    App, AppContext as _, Context, Empty, Entity, FocusHandle, Focusable, Half, Hsla,
-    InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Pixels, Render,
-    SharedString, StatefulInteractiveElement as _, Styled, Subscription, WeakEntity, Window,
-    actions, div, prelude::FluentBuilder as _, px, rems,
+    AnyElement, App, AppContext as _, AvailableSpace, ContentMask, Context, Empty, Entity,
+    FocusHandle, Focusable, Half, Hsla, InteractiveElement as _, IntoElement, KeyBinding,
+    ParentElement as _, Pixels, Render, SharedString, StatefulInteractiveElement as _, Styled,
+    Subscription, WeakEntity, Window, actions, canvas, div, prelude::FluentBuilder as _, px, rems,
+    size,
 };
 
 use crate::{
@@ -56,10 +57,54 @@ pub struct FindHistoryEntry {
     pub regex: bool,
 }
 
+/// Mount a full-width floating [`SearchPanel`] in a clipped deferred draw layer
+/// (priority `0`) so its backdrop blur never sits inside a `partial_scroll`
+/// region or splits sibling panes into the overlay pass.
+#[doc(hidden)]
+pub fn floating_search_overlay(panel: AnyElement) -> AnyElement {
+    let mut panel = Some(panel);
+    canvas(
+        move |bounds, window, cx| {
+            let Some(panel) = panel.take() else {
+                return;
+            };
+            if bounds.size.width <= px(0.) {
+                return;
+            }
+            let clip = ContentMask {
+                bounds: bounds.intersect(&window.content_mask().bounds),
+            };
+            let mut overlay = div().w(bounds.size.width).child(panel).into_any_element();
+            overlay.layout_as_root(
+                size(
+                    AvailableSpace::Definite(bounds.size.width),
+                    AvailableSpace::MaxContent,
+                ),
+                window,
+                cx,
+            );
+            window.defer_draw(overlay, bounds.origin, 0, Some(clip));
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .inset_0()
+    .into_any_element()
+}
+
 /// A surface that supplies text and presents the shared panel's matches.
 #[doc(hidden)]
 pub trait SearchTarget: Sized + 'static {
     fn update_query(&mut self, query: &str, session: &mut SearchSession, cx: &mut Context<Self>);
+    fn update_query_with_reveal(
+        &mut self,
+        query: &str,
+        session: &mut SearchSession,
+        _reveal: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_query(query, session, cx);
+    }
     fn step_match(&mut self, previous: bool, session: &mut SearchSession, cx: &mut Context<Self>);
     fn close_search(&mut self, cx: &mut Context<Self>);
     fn focus_search_target(&mut self, window: &mut Window, cx: &mut Context<Self>);
@@ -167,6 +212,16 @@ impl SearchTarget for TextViewState {
     }
 
     fn update_query(&mut self, query: &str, session: &mut SearchSession, cx: &mut Context<Self>) {
+        self.update_query_with_reveal(query, session, true, cx);
+    }
+
+    fn update_query_with_reveal(
+        &mut self,
+        query: &str,
+        session: &mut SearchSession,
+        reveal: bool,
+        cx: &mut Context<Self>,
+    ) {
         if session.query != query {
             session.query = query.to_owned();
         }
@@ -188,7 +243,7 @@ impl SearchTarget for TextViewState {
                 session.case_insensitive,
             );
         }
-        paint_document_matches(self, session, cx);
+        paint_document_matches(self, session, reveal, cx);
     }
 
     fn step_match(&mut self, previous: bool, session: &mut SearchSession, cx: &mut Context<Self>) {
@@ -197,7 +252,7 @@ impl SearchTarget for TextViewState {
         } else {
             session.matcher.next();
         }
-        paint_document_matches(self, session, cx);
+        paint_document_matches(self, session, true, cx);
     }
 
     fn close_search(&mut self, cx: &mut Context<Self>) {
@@ -209,18 +264,21 @@ impl SearchTarget for TextViewState {
     }
 
     fn set_search_bar_height(&mut self, height: Pixels, cx: &mut Context<Self>) {
-        let reveal_margin = if height > px(0.) {
-            cx.theme().font_size * 3.0
+        if height > px(0.) {
+            let top_gap = cx.theme().font_size;
+            let inset = height + top_gap;
+            let reveal_margin = cx.theme().font_size * 2.0;
+            self.set_top_scroll_inset(inset, reveal_margin, cx);
         } else {
-            px(0.)
-        };
-        self.set_top_scroll_inset(height, reveal_margin, cx);
+            self.set_top_scroll_inset(px(0.), px(0.), cx);
+        }
     }
 }
 
 fn paint_document_matches(
     text: &mut TextViewState,
     session: &SearchSession,
+    reveal: bool,
     cx: &mut Context<TextViewState>,
 ) {
     let accent = cx.theme().accent;
@@ -235,7 +293,7 @@ fn paint_document_matches(
     let active_highlight =
         active.map(|range| RangeHighlight::new(range.clone(), accent.opacity(0.48)));
     _ = text.set_range_highlights(passive.chain(active_highlight), cx);
-    if let Some(range) = active {
+    if reveal && let Some(range) = active {
         _ = text.scroll_to_range(range.clone(), None, true, cx);
     }
 }
@@ -370,7 +428,7 @@ impl SearchField {
             if matches!(event, InputEvent::Change) {
                 if query {
                     panel.history_edited();
-                    panel.update_search_query(None, cx);
+                    panel.update_search_query(None, true, cx);
                 } else {
                     cx.notify();
                 }
@@ -396,6 +454,7 @@ pub struct SearchPanel<T: SearchTarget> {
     multiline: bool,
     selection_scope: bool,
     compact: bool,
+    floating: bool,
     session: gpui_base::input::SearchSession,
     panel_width: Option<Pixels>,
     panel_height: Option<Pixels>,
@@ -431,6 +490,13 @@ impl<T: SearchTarget> SearchPanel<T> {
         let rows = if replace_mode { 4. } else { 2. };
         let chrome = if replace_mode { 21. } else { 17. };
         window.rem_size() * rows + px(chrome)
+    }
+
+    pub(super) fn set_floating(&mut self, floating: bool) {
+        self.floating = floating && !self.compact;
+        if !self.floating {
+            self.panel_height = None;
+        }
     }
 
     pub(super) fn sync_session(&mut self, session: &gpui_base::input::SearchSession) {
@@ -485,6 +551,7 @@ impl<T: SearchTarget> SearchPanel<T> {
                 multiline,
                 selection_scope,
                 compact,
+                floating: !compact,
                 session: gpui_base::input::SearchSession::default(),
                 panel_width: None,
                 panel_height: None,
@@ -508,7 +575,7 @@ impl<T: SearchTarget> SearchPanel<T> {
     /// Refresh an open search after the target's contents change.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         if self.is_open() {
-            self.update_search_query(None, cx);
+            self.update_search_query(None, false, cx);
         }
     }
 
@@ -571,7 +638,7 @@ impl<T: SearchTarget> SearchPanel<T> {
         self.session.options.whole_word = entry.whole_word;
         self.session.options.regex = entry.regex;
         self.search_input.set_value(&entry.query, window, cx);
-        self.update_search_query(None, cx);
+        self.update_search_query(None, true, cx);
     }
 
     fn navigate_history(&mut self, previous: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -623,7 +690,7 @@ impl<T: SearchTarget> SearchPanel<T> {
         }
         self.search_input.select_query(&selected_text, window, cx);
 
-        if !self.compact {
+        if self.floating {
             let height = self
                 .panel_height
                 .unwrap_or_else(|| Self::estimated_height(replace_mode, window));
@@ -633,8 +700,10 @@ impl<T: SearchTarget> SearchPanel<T> {
         }
 
         // The `set_value` does not emit `InputEvent::Change`, so update the query
-        // here to match the value of the search input.
-        self.update_search_query(visible_range_offset, cx);
+        // here to match the value of the search input. Reopening with a retained
+        // query keeps the viewport where the user left it.
+        let reveal = !selected_text.is_empty();
+        self.update_search_query(visible_range_offset, reveal, cx);
     }
 
     /// Update the matcher by the value of the search input.
@@ -644,11 +713,12 @@ impl<T: SearchTarget> SearchPanel<T> {
     fn update_search_query(
         &mut self,
         visible_range_offset: Option<Range<usize>>,
+        reveal: bool,
         cx: &mut Context<Self>,
     ) {
         let query = self.search_input.value(cx);
         _ = self.target.update(cx, |target, cx| {
-            target.update_query(&query, &mut self.session, cx);
+            target.update_query_with_reveal(&query, &mut self.session, reveal, cx);
         });
         if let Some(visible_range_offset) = visible_range_offset {
             self.session
@@ -681,8 +751,11 @@ impl<T: SearchTarget> SearchPanel<T> {
         self.history_changed = false;
         self.session.open = false;
         self.panel_height = None;
+        let floating = self.floating;
         _ = self.target.update(cx, |target, cx| {
-            target.set_search_bar_height(px(0.), cx);
+            if floating {
+                target.set_search_bar_height(px(0.), cx);
+            }
             target.close_search(cx);
             if focus_editor {
                 target.focus_search_target(window, cx);
@@ -775,13 +848,14 @@ impl<T: SearchTarget> SearchPanel<T> {
 
         self.session.replace_mode = !self.session.replace_mode;
         let replace_mode = self.session.replace_mode;
-        if !self.compact {
+        if self.floating {
             self.panel_height = None;
         }
+        let floating = self.floating;
         let estimated = Self::estimated_height(replace_mode, window);
         _ = self.target.update(cx, |target, cx| {
             target.set_replace_mode(replace_mode, cx);
-            if !self.compact {
+            if floating {
                 target.set_search_bar_height(estimated, cx);
             }
         });
@@ -884,7 +958,7 @@ impl DocumentFind {
             if let SearchField::Single(field) = &self.search_input {
                 field.update(cx, |field, cx| field.set_value(query, window, cx));
             }
-            self.update_search_query(None, cx);
+            self.update_search_query(None, false, cx);
             self.hide(window, cx);
         } else {
             self.record_history(true, cx);
@@ -1187,7 +1261,7 @@ impl<T: SearchTarget> Render for SearchPanel<T> {
                             }
                         }
                         panel.history_edited();
-                        panel.update_search_query(None, cx);
+                        panel.update_search_query(None, true, cx);
                     });
                 }
             },
@@ -1223,7 +1297,7 @@ impl<T: SearchTarget> Render for SearchPanel<T> {
                         if width_changed {
                             panel.panel_width = Some(width);
                         }
-                        if !panel.compact
+                        if panel.floating
                             && panel
                                 .panel_height
                                 .is_none_or(|prev| (prev - height).abs() > px(0.5))
@@ -1233,7 +1307,7 @@ impl<T: SearchTarget> Render for SearchPanel<T> {
                             let panel_entity = entity.clone();
                             window.defer(cx, move |_, cx| {
                                 if !panel_entity
-                                    .read_with(cx, |panel, _| panel.is_open())
+                                    .read_with(cx, |panel, _| panel.is_open() && panel.floating)
                                     .unwrap_or(false)
                                 {
                                     return;
@@ -1258,8 +1332,11 @@ impl<T: SearchTarget> Render for SearchPanel<T> {
                 crate::popup_material(panel.border_1().shadow_md(), cx)
                     .rounded(cx.theme().radius.half())
             })
-            .when(!self.compact, |panel| {
+            .when(self.floating, |panel| {
                 crate::popup_material(panel.border_b_1().shadow_md(), cx)
+            })
+            .when(!self.compact && !self.floating, |panel| {
+                panel.bg(cx.theme().tokens.popover).border_b_1()
             })
             .border_color(cx.theme().border)
             .child(

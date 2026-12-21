@@ -5348,3 +5348,135 @@ fn git_forms_completion_validation_and_floating_popups() {
         "refs/remotes/origin/dev"
     );
 }
+
+#[::core::prelude::v1::test]
+fn git_tree_reveal_in_workspace_enables_existing_and_disables_missing_paths() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(root.join("folder")).unwrap();
+    fs::create_dir_all(root.join("removed_dir")).unwrap();
+    let existing = "folder/existing.txt";
+    let deleted = "deleted.txt";
+    let gone = "removed_dir/gone.txt";
+    fs::write(root.join(existing), "hello\n").unwrap();
+    fs::write(root.join(deleted), "bye\n").unwrap();
+    fs::write(root.join(gone), "gone\n").unwrap();
+    git(&root, &["init", "-b", "main"]);
+    git(&root, &["config", "user.name", "Test"]);
+    git(&root, &["config", "user.email", "test@example.com"]);
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-m", "base"]);
+
+    fs::write(root.join(existing), "hello updated\n").unwrap();
+    fs::remove_file(root.join(deleted)).unwrap();
+    fs::remove_dir_all(root.join("removed_dir")).unwrap();
+
+    let platform = gpui_platform::current_platform(true);
+    let mut cx = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        platform.text_system(),
+    );
+    cx.update(gpui_component::init);
+    let store = Arc::new(Store::new(fixture.path().join("state")).unwrap());
+    let config = crate::config::ConfigFile::load(Some(fixture.path().join("config.toml")));
+    let mut workspace = None;
+    let (_, visual) = cx.add_window_view(|window, cx| {
+        let view =
+            cx.new(|cx| Workspace::with_config(store, config, WorkspaceView::Git, window, cx));
+        workspace = Some(view.clone());
+        gpui_component::Root::new(view, window, cx)
+    });
+    let workspace = workspace.unwrap();
+    visual.simulate_resize(size(px(1280.), px(850.)));
+    visual.update(|window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.open_repository(
+                Location {
+                    root: root.clone(),
+                    file: None,
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    settle(visual);
+    let panel = visual.update(|window, cx| {
+        let panel = workspace.read(cx).git.clone().unwrap();
+        panel.update(cx, |panel, cx| {
+            panel.layout.show_history = false;
+            panel.layout.show_tree = true;
+            panel.load_review(Selection::Worktree(Mode::All), false, window, cx);
+        });
+        panel
+    });
+    settle(visual);
+
+    let open_menu = |visual: &mut VisualTestContext, row: &'static str| {
+        let pos = visual.debug_bounds(row).unwrap().center();
+        visual.simulate_mouse_down(pos, MouseButton::Right, Modifiers::default());
+        visual.simulate_mouse_up(pos, MouseButton::Right, Modifiers::default());
+        settle(visual);
+    };
+    let switch_to_git = |visual: &mut VisualTestContext| {
+        visual.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.switch_view(WorkspaceView::Git, window, cx);
+            });
+        });
+        settle(visual);
+    };
+
+    // Existing folder: first menu item reveals and expands the folder in workspace view.
+    open_menu(visual, "git-tree-row:folder:folder");
+    visual.simulate_keystrokes("down enter");
+    settle(visual);
+    visual.update(|_, cx| {
+        let ws = workspace.read(cx);
+        assert_eq!(ws.view, WorkspaceView::Editor);
+        assert!(ws.session.panels.editor_tree);
+        assert_eq!(ws.tree.tree_keyboard_path, PathBuf::from("folder"));
+        assert!(ws.expanded.contains(Path::new("folder")));
+    });
+
+    // Existing file: reveal in workspace (after "Open in editor") switches view and selects file.
+    switch_to_git(visual);
+    open_menu(visual, "git-tree-row:file:folder/existing.txt");
+    visual.simulate_keystrokes("down down enter");
+    settle(visual);
+    visual.update(|_, cx| {
+        let ws = workspace.read(cx);
+        assert_eq!(ws.view, WorkspaceView::Editor);
+        assert!(ws.session.panels.editor_tree);
+        assert_eq!(ws.tree.tree_keyboard_path, PathBuf::from(existing));
+    });
+
+    // Deleted file: reveal in workspace item is disabled and clicking first enabled item does not happen for it.
+    switch_to_git(visual);
+    open_menu(visual, "git-tree-row:file:deleted.txt");
+    // Open menu -> first enabled item is skipped past disabled "Open in editor" and "Reveal in workspace".
+    let menu_bounds = visual.debug_bounds("popup-menu-separator").unwrap();
+    visual.simulate_click(
+        point(menu_bounds.center().x, menu_bounds.top() - px(46.)),
+        Modifiers::default(),
+    );
+    settle(visual);
+    visual.update(|_, cx| {
+        assert_eq!(workspace.read(cx).view, WorkspaceView::Git);
+    });
+
+    // Removed folder: reveal in workspace item is disabled.
+    open_menu(visual, "git-tree-row:folder:removed_dir");
+    let menu_bounds = visual.debug_bounds("popup-menu-separator").unwrap();
+    visual.simulate_click(
+        point(menu_bounds.center().x, menu_bounds.top() - px(46.)),
+        Modifiers::default(),
+    );
+    settle(visual);
+    visual.update(|_, cx| {
+        assert_eq!(workspace.read(cx).view, WorkspaceView::Git);
+    });
+
+    let _ = panel;
+}
