@@ -46,6 +46,7 @@ use crate::{
 
 mod context_menu;
 mod heading_numbers;
+mod latex_delimiters;
 pub(crate) mod link_preview;
 mod markdown_alerts;
 pub(crate) mod online_images;
@@ -454,7 +455,7 @@ pub(crate) fn update_panel_text_view(
 ) -> MarkdownExtensions {
     let source = source.into();
     if needs_rich_markdown_extensions(source.as_ref())
-        && let Ok(ast) = parse_markdown(source.as_ref())
+        && let Ok(ast) = parse_panel_markdown(source.as_ref())
     {
         let (extensions, graphics) =
             prepared_markdown_extensions(&ast, source.as_ref(), GraphicDisplayMode::Panel);
@@ -483,7 +484,7 @@ pub(crate) fn build_panel_text_view(
 ) -> (TextViewState, MarkdownExtensions) {
     let source = source.into();
     if needs_rich_markdown_extensions(source.as_ref())
-        && let Ok(ast) = parse_markdown(source.as_ref())
+        && let Ok(ast) = parse_panel_markdown(source.as_ref())
     {
         let (extensions, graphics) =
             prepared_markdown_extensions(&ast, source.as_ref(), GraphicDisplayMode::Panel);
@@ -505,6 +506,17 @@ pub(crate) fn build_panel_text_view(
         TextViewState::markdown(source.as_ref(), cx),
         MarkdownExtensions::default(),
     )
+}
+
+fn parse_panel_markdown(source: &str) -> Result<Node> {
+    let parser = markdown_alerts::parser();
+    let root = parser
+        .parse_mdast(source)
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    if let Some(recovered) = latex_delimiters::recover(source, &root, parser) {
+        return Ok(recovered);
+    }
+    Ok(table_math::recover_body_rows(source, root, parser))
 }
 
 // Only follow text whose display order comes directly from its source.
@@ -1447,6 +1459,9 @@ impl DocReader {
         });
         text.read(cx).list_state().set_pixel_aligned_scroll(true);
         text.read(cx).list_state().set_scroll_past_end(true);
+        text.update(cx, |state, _| {
+            state.set_search_compiler(crate::workspace::find::compile);
+        });
         let search = DocumentFind::for_document(text.clone(), window, cx);
         let text_subscription = cx.observe(&text, |this: &mut Self, _, cx| this.reveal_pending(cx));
         let search_subscription = cx.observe(&search, |this: &mut Self, search, cx| {
@@ -1745,7 +1760,7 @@ impl DocReader {
         Some(DocumentPosition {
             source_offset: text.source_offset_for_block(top.item_ix),
             block: top.item_ix,
-            inset: top.offset_in_item.into(),
+            inset: top.offset_in_item.max(px(0.)).into(),
             line: text
                 .viewport_line()
                 .map(|(source_offset, inset)| DocumentLinePosition {
@@ -2466,34 +2481,10 @@ impl Render for DocReader {
         let list = self.text.read(cx).list_state().clone();
         let body = div()
             .relative()
-            .flex()
-            .flex_1()
+            .w_full()
             .h_full()
             .min_w_0()
             .min_h_0()
-            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                let text = this.text.read(cx);
-                if event.keystroke.modifiers.modified() || !text.focus_handle().is_focused(window) {
-                    return;
-                }
-                if let Some(key) = event.keystroke.key.chars().next()
-                    && event.keystroke.key.len() == 1
-                    && this.scroll_or_jump(key, cx)
-                {
-                    window.prevent_default();
-                    cx.stop_propagation();
-                    return;
-                }
-                let direction = match event.keystroke.key.as_str() {
-                    "pageup" => -1.,
-                    "pagedown" => 1.,
-                    _ => return,
-                };
-                let list = this.text.read(cx).list_state();
-                list.navigate_by(list.viewport_bounds().size.height * (direction * 0.9));
-                cx.stop_propagation();
-                cx.notify();
-            }))
             .when(colors.bg.is_opaque(), |viewport| {
                 viewport
                     .partial_scroll(move |_| list.painted_scroll_offset())
@@ -2523,6 +2514,47 @@ impl Render for DocReader {
                     .size_full(),
                 )
             });
+        let body = div()
+            .relative()
+            .flex()
+            .flex_1()
+            .h_full()
+            .min_w_0()
+            .min_h_0()
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                let text = this.text.read(cx);
+                if event.keystroke.modifiers.modified() || !text.focus_handle().is_focused(window) {
+                    return;
+                }
+                if let Some(key) = event.keystroke.key.chars().next()
+                    && event.keystroke.key.len() == 1
+                    && this.scroll_or_jump(key, cx)
+                {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
+                let direction = match event.keystroke.key.as_str() {
+                    "pageup" => -1.,
+                    "pagedown" => 1.,
+                    _ => return,
+                };
+                let list = this.text.read(cx).list_state();
+                list.navigate_by(list.viewport_bounds().size.height * (direction * 0.9));
+                cx.stop_propagation();
+                cx.notify();
+            }))
+            .child(body)
+            .when(self.search.read(cx).is_open(), |viewport| {
+                viewport.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .child(self.search.clone()),
+                )
+            });
         v_flex()
             .w_full()
             .h_full()
@@ -2531,12 +2563,12 @@ impl Render for DocReader {
             .min_w_0()
             .overflow_hidden()
             .when(self.search.read(cx).is_open(), |el| {
-                el.key_context("DocumentFind")
-                    .on_action(cx.listener(|this, _: &Escape, window, cx| {
+                el.key_context("DocumentFind").on_action(cx.listener(
+                    |this, _: &Escape, window, cx| {
                         this.search
                             .update(cx, |search, cx| search.dismiss(window, cx));
-                    }))
-                    .child(self.search.clone())
+                    },
+                ))
             })
             .child(
                 h_flex()
