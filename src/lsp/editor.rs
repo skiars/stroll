@@ -507,11 +507,12 @@ pub(crate) fn editor_diagnostics(
             if diagnostic.range.start == diagnostic.range.end {
                 let start = editor_position(text, diagnostic.range.start)?;
                 let line = text.slice_line(start.line as usize);
-                let mut chars = line.chars_at(start.character as usize);
+                let byte = line.utf16_to_byte_idx(diagnostic.range.start.character as usize);
+                let mut chars = line.chars_at(byte);
                 if let Some(ch) = chars.next().filter(|ch| *ch != '\r') {
                     diagnostic.range.end.character += ch.len_utf16() as u32;
                 } else {
-                    let ch = line.chars_at(start.character as usize).prev()?;
+                    let ch = line.chars_at(byte).prev()?;
                     diagnostic.range.start.character -= ch.len_utf16() as u32;
                 }
             }
@@ -676,6 +677,59 @@ mod tests {
         assert_eq!(
             SEMANTIC_ROLES[(comment.token_type / SEMANTIC_VARIANTS) as usize],
             "comment"
+        );
+    }
+
+    #[test]
+    fn expands_point_diagnostics_on_lines_with_multibyte_utf8() {
+        let text = Rope::from("→→x");
+        // UTF-16 column 2 is right after "→→" (byte offset 6, char index 2).
+        // Previously `chars_at(2)` panicked because byte 2 is inside the first "→".
+        let at_x = lsp_types::Diagnostic {
+            range: Range::new(Position::new(0, 2), Position::new(0, 2)),
+            message: "point before x".into(),
+            ..Default::default()
+        };
+        let at_end = lsp_types::Diagnostic {
+            range: Range::new(Position::new(0, 3), Position::new(0, 3)),
+            message: "point at end".into(),
+            ..Default::default()
+        };
+        let translated = editor_diagnostics(&text, vec![at_x, at_end]);
+        assert_eq!(translated.len(), 2);
+        assert_eq!(
+            translated[0].range,
+            Range::new(Position::new(0, 2), Position::new(0, 3))
+        );
+        assert_eq!(
+            translated[1].range,
+            Range::new(Position::new(0, 2), Position::new(0, 3))
+        );
+
+        let emoji_text = Rope::from("∀ x, 😀 y");
+        let after_emoji_col = "∀ x, 😀".encode_utf16().count() as u32;
+        let at_emoji = lsp_types::Diagnostic {
+            range: Range::new(Position::new(0, 5), Position::new(0, 5)),
+            message: "point at emoji".into(),
+            ..Default::default()
+        };
+        let after_emoji = lsp_types::Diagnostic {
+            range: Range::new(
+                Position::new(0, after_emoji_col),
+                Position::new(0, after_emoji_col),
+            ),
+            message: "point after emoji".into(),
+            ..Default::default()
+        };
+        let translated = editor_diagnostics(&emoji_text, vec![at_emoji, after_emoji]);
+        assert_eq!(translated.len(), 2);
+        assert_eq!(
+            translated[0].range,
+            Range::new(Position::new(0, 5), Position::new(0, 6))
+        );
+        assert_eq!(
+            translated[1].range,
+            Range::new(Position::new(0, 6), Position::new(0, 7))
         );
     }
 }
