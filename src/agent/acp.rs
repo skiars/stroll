@@ -4839,39 +4839,207 @@ impl AcpSessionSlot {
                     })
                     .or_else(|| self.session_id.clone())
                     .unwrap_or_default();
+                let message_id = non_empty_str_field(update, "messageId");
                 if let Some(replay) = self.replay_buffer.as_mut() {
-                    let is_existing = update
-                        .get("messageId")
-                        .and_then(Value::as_str)
-                        .is_some_and(|mid| replay.session_messages.contains_key(mid.trim()));
-                    if !is_existing {
-                        flush_replay_user(replay, &mut self.next_message_seq);
-                        flush_replay_assistant(
-                            replay,
+                    let enclosing_parent_sid = replay
+                        .subagents
+                        .get(&enclosing_sid)
+                        .map(|s| s.info.parent_session_id.clone());
+                    let peer_title_map: HashMap<String, String> = replay
+                        .subagents
+                        .iter()
+                        .map(|(k, v)| (k.clone(), subagent_display_title(&v.info)))
+                        .collect();
+                    let lookup = |sid: &str| peer_title_map.get(sid).cloned();
+                    let is_existing_top_level = message_id
+                        .as_deref()
+                        .is_some_and(|mid| replay.session_messages.contains_key(mid));
+                    let from_parent = if is_existing_top_level {
+                        true
+                    } else {
+                        is_incoming_from_parent_update(
+                            &enclosing_sid,
+                            enclosing_parent_sid.as_deref(),
+                            update,
+                        )
+                    };
+                    if from_parent {
+                        if !is_existing_top_level {
+                            flush_replay_user(replay, &mut self.next_message_seq);
+                            flush_replay_assistant(
+                                replay,
+                                &mut self.next_message_seq,
+                                &self.current_model,
+                            );
+                        }
+                        apply_session_message_update(
+                            &mut replay.messages,
+                            &mut replay.session_messages,
                             &mut self.next_message_seq,
-                            &self.current_model,
+                            &enclosing_sid,
+                            enclosing_parent_sid.as_deref(),
+                            update,
+                            is_chunk,
+                            lookup,
                         );
+                    } else {
+                        let updated_pending =
+                            replay.pending_assistant.as_mut().is_some_and(|blocks| {
+                                update_existing_session_message_block(
+                                    blocks,
+                                    &enclosing_sid,
+                                    enclosing_parent_sid.as_deref(),
+                                    update,
+                                    is_chunk,
+                                    lookup,
+                                )
+                            });
+                        if !updated_pending {
+                            let updated_prior = update_existing_session_message_in_messages(
+                                &mut replay.messages,
+                                &enclosing_sid,
+                                enclosing_parent_sid.as_deref(),
+                                update,
+                                is_chunk,
+                                lookup,
+                            )
+                            .is_some();
+                            if !updated_prior
+                                && let Some(block) = build_session_message_block(
+                                    &enclosing_sid,
+                                    enclosing_parent_sid.as_deref(),
+                                    update,
+                                    lookup,
+                                )
+                            {
+                                flush_replay_user(replay, &mut self.next_message_seq);
+                                replay
+                                    .pending_assistant
+                                    .get_or_insert_with(Vec::new)
+                                    .push(block);
+                            }
+                        }
                     }
-                    apply_session_message_update(
-                        &mut replay.messages,
-                        &mut replay.session_messages,
-                        &mut self.next_message_seq,
+                } else {
+                    let enclosing_parent_sid = self
+                        .subagents
+                        .get(&enclosing_sid)
+                        .map(|s| s.info.parent_session_id.clone());
+                    let peer_title_map: HashMap<String, String> = self
+                        .subagents
+                        .iter()
+                        .map(|(k, v)| (k.clone(), subagent_display_title(&v.info)))
+                        .collect();
+                    let lookup = |sid: &str| peer_title_map.get(sid).cloned();
+                    let is_existing_top_level = message_id
+                        .as_deref()
+                        .is_some_and(|mid| self.session_messages.contains_key(mid));
+                    let updated_streaming =
+                        self.streaming_assistant.as_mut().is_some_and(|assistant| {
+                            update_existing_session_message_block(
+                                &mut assistant.blocks,
+                                &enclosing_sid,
+                                enclosing_parent_sid.as_deref(),
+                                update,
+                                is_chunk,
+                                lookup,
+                            )
+                        });
+                    if updated_streaming {
+                        if let Some(assistant) = &self.streaming_assistant {
+                            self.emit(AgentEvent::MessageUpdated {
+                                id: assistant.id.clone(),
+                                blocks: assistant.blocks.clone(),
+                                usage: assistant.usage.clone(),
+                            });
+                        }
+                    } else if is_existing_top_level {
+                        if let Some((item, is_new)) = apply_session_message_update(
+                            &mut self.transcript,
+                            &mut self.session_messages,
+                            &mut self.next_message_seq,
+                            &enclosing_sid,
+                            enclosing_parent_sid.as_deref(),
+                            update,
+                            is_chunk,
+                            lookup,
+                        ) {
+                            if is_new {
+                                self.emit(AgentEvent::MessageStarted { item });
+                            } else {
+                                self.emit(AgentEvent::MessageEnded { item });
+                            }
+                        }
+                    } else if let Some(idx) = update_existing_session_message_in_messages(
+                        &mut self.transcript,
                         &enclosing_sid,
+                        enclosing_parent_sid.as_deref(),
                         update,
                         is_chunk,
-                    );
-                } else if let Some((item, is_new)) = apply_session_message_update(
-                    &mut self.transcript,
-                    &mut self.session_messages,
-                    &mut self.next_message_seq,
-                    &enclosing_sid,
-                    update,
-                    is_chunk,
-                ) {
-                    if is_new {
-                        self.emit(AgentEvent::MessageStarted { item });
-                    } else {
-                        self.emit(AgentEvent::MessageEnded { item });
+                        lookup,
+                    ) {
+                        if let Some(TranscriptItem::Assistant {
+                            id, blocks, usage, ..
+                        }) = self.transcript.get(idx)
+                        {
+                            self.emit(AgentEvent::MessageUpdated {
+                                id: id.clone(),
+                                blocks: blocks.clone(),
+                                usage: usage.clone(),
+                            });
+                        }
+                    } else if is_incoming_from_parent_update(
+                        &enclosing_sid,
+                        enclosing_parent_sid.as_deref(),
+                        update,
+                    ) {
+                        if let Some((item, is_new)) = apply_session_message_update(
+                            &mut self.transcript,
+                            &mut self.session_messages,
+                            &mut self.next_message_seq,
+                            &enclosing_sid,
+                            enclosing_parent_sid.as_deref(),
+                            update,
+                            is_chunk,
+                            lookup,
+                        ) {
+                            if is_new {
+                                self.emit(AgentEvent::MessageStarted { item });
+                            } else {
+                                self.emit(AgentEvent::MessageEnded { item });
+                            }
+                        }
+                    } else if self.streaming_assistant.is_some() || self.is_streaming {
+                        if let Some(block) = build_session_message_block(
+                            &enclosing_sid,
+                            enclosing_parent_sid.as_deref(),
+                            update,
+                            lookup,
+                        ) {
+                            self.ensure_streaming_assistant();
+                            if let Some(assistant) = self.streaming_assistant.as_mut() {
+                                assistant.blocks.push(block);
+                                let id = assistant.id.clone();
+                                let blocks = assistant.blocks.clone();
+                                let usage = assistant.usage.clone();
+                                self.emit(AgentEvent::MessageUpdated { id, blocks, usage });
+                            }
+                        }
+                    } else if let Some((item, is_new)) = apply_session_message_update(
+                        &mut self.transcript,
+                        &mut self.session_messages,
+                        &mut self.next_message_seq,
+                        &enclosing_sid,
+                        enclosing_parent_sid.as_deref(),
+                        update,
+                        is_chunk,
+                        lookup,
+                    ) {
+                        if is_new {
+                            self.emit(AgentEvent::MessageStarted { item });
+                        } else {
+                            self.emit(AgentEvent::MessageEnded { item });
+                        }
                     }
                 }
             }
@@ -5285,6 +5453,21 @@ impl AcpSessionSlot {
         let Some(replay) = self.replay_buffer.as_mut() else {
             return;
         };
+        let (enclosing_parent_sid, peer_title_map) =
+            if matches!(kind, "session_message" | "session_message_chunk") {
+                let parent = replay
+                    .subagents
+                    .get(sid)
+                    .map(|s| s.info.parent_session_id.clone());
+                let titles: HashMap<String, String> = replay
+                    .subagents
+                    .iter()
+                    .map(|(k, v)| (k.clone(), subagent_display_title(&v.info)))
+                    .collect();
+                (parent, titles)
+            } else {
+                (None, HashMap::new())
+            };
         let Some(sub) = replay.subagents.get_mut(sid) else {
             return;
         };
@@ -5355,23 +5538,66 @@ impl AcpSessionSlot {
             }
             "session_message" | "session_message_chunk" => {
                 let is_chunk = kind == "session_message_chunk";
-                let is_existing = update
-                    .get("messageId")
-                    .and_then(Value::as_str)
-                    .is_some_and(|mid| sub.session_messages.contains_key(mid.trim()));
-                if !is_existing {
-                    flush_subagent_replay_user(sub, &mut self.next_message_seq);
-                    let model = sub.info.model.clone();
-                    flush_subagent_replay_assistant(sub, &mut self.next_message_seq, &model);
+                let lookup = |peer_sid: &str| peer_title_map.get(peer_sid).cloned();
+                let is_existing_top_level = non_empty_str_field(update, "messageId")
+                    .is_some_and(|mid| sub.session_messages.contains_key(&mid));
+                let from_parent = if is_existing_top_level {
+                    true
+                } else {
+                    is_incoming_from_parent_update(sid, enclosing_parent_sid.as_deref(), update)
+                };
+                if from_parent {
+                    if !is_existing_top_level {
+                        flush_subagent_replay_user(sub, &mut self.next_message_seq);
+                        let model = sub.info.model.clone();
+                        flush_subagent_replay_assistant(sub, &mut self.next_message_seq, &model);
+                    }
+                    apply_session_message_update(
+                        &mut sub.messages,
+                        &mut sub.session_messages,
+                        &mut self.next_message_seq,
+                        sid,
+                        enclosing_parent_sid.as_deref(),
+                        update,
+                        is_chunk,
+                        lookup,
+                    );
+                } else {
+                    let updated_pending = sub.pending_assistant.as_mut().is_some_and(|blocks| {
+                        update_existing_session_message_block(
+                            blocks,
+                            sid,
+                            enclosing_parent_sid.as_deref(),
+                            update,
+                            is_chunk,
+                            lookup,
+                        )
+                    });
+                    if !updated_pending {
+                        let updated_prior = update_existing_session_message_in_messages(
+                            &mut sub.messages,
+                            sid,
+                            enclosing_parent_sid.as_deref(),
+                            update,
+                            is_chunk,
+                            lookup,
+                        )
+                        .is_some();
+                        if !updated_prior
+                            && let Some(block) = build_session_message_block(
+                                sid,
+                                enclosing_parent_sid.as_deref(),
+                                update,
+                                lookup,
+                            )
+                        {
+                            flush_subagent_replay_user(sub, &mut self.next_message_seq);
+                            sub.pending_assistant
+                                .get_or_insert_with(Vec::new)
+                                .push(block);
+                        }
+                    }
                 }
-                apply_session_message_update(
-                    &mut sub.messages,
-                    &mut sub.session_messages,
-                    &mut self.next_message_seq,
-                    sid,
-                    update,
-                    is_chunk,
-                );
             }
             "plan" => {
                 sub.plan_entries = parse_plan_entries(update);
@@ -5415,6 +5641,22 @@ impl AcpSessionSlot {
         }
         let mut emitted: Vec<AgentEvent> = Vec::new();
         let mut updated_info: Option<SubagentInfo> = None;
+
+        let (enclosing_parent_sid, peer_title_map) =
+            if matches!(kind, "session_message" | "session_message_chunk") {
+                let parent = self
+                    .subagents
+                    .get(sid)
+                    .map(|s| s.info.parent_session_id.clone());
+                let titles: HashMap<String, String> = self
+                    .subagents
+                    .iter()
+                    .map(|(k, v)| (k.clone(), subagent_display_title(&v.info)))
+                    .collect();
+                (parent, titles)
+            } else {
+                (None, HashMap::new())
+            };
 
         {
             let Some(sub) = self.subagents.get_mut(sid) else {
@@ -5549,13 +5791,115 @@ impl AcpSessionSlot {
                 }
                 "session_message" | "session_message_chunk" => {
                     let is_chunk = kind == "session_message_chunk";
-                    if let Some((item, is_new)) = apply_session_message_update(
+                    let lookup = |peer_sid: &str| peer_title_map.get(peer_sid).cloned();
+                    let is_existing_top_level = non_empty_str_field(update, "messageId")
+                        .is_some_and(|mid| sub.session_messages.contains_key(&mid));
+                    let updated_streaming =
+                        sub.streaming_assistant.as_mut().is_some_and(|assistant| {
+                            update_existing_session_message_block(
+                                &mut assistant.blocks,
+                                sid,
+                                enclosing_parent_sid.as_deref(),
+                                update,
+                                is_chunk,
+                                lookup,
+                            )
+                        });
+                    if updated_streaming {
+                        if let Some(assistant) = &sub.streaming_assistant {
+                            emitted.push(AgentEvent::MessageUpdated {
+                                id: assistant.id.clone(),
+                                blocks: assistant.blocks.clone(),
+                                usage: assistant.usage.clone(),
+                            });
+                        }
+                    } else if is_existing_top_level {
+                        if let Some((item, is_new)) = apply_session_message_update(
+                            &mut sub.transcript,
+                            &mut sub.session_messages,
+                            &mut self.next_message_seq,
+                            sid,
+                            enclosing_parent_sid.as_deref(),
+                            update,
+                            is_chunk,
+                            lookup,
+                        ) {
+                            if is_new {
+                                emitted.push(AgentEvent::MessageStarted { item });
+                            } else {
+                                emitted.push(AgentEvent::MessageEnded { item });
+                            }
+                        }
+                    } else if let Some(idx) = update_existing_session_message_in_messages(
+                        &mut sub.transcript,
+                        sid,
+                        enclosing_parent_sid.as_deref(),
+                        update,
+                        is_chunk,
+                        lookup,
+                    ) {
+                        if let Some(TranscriptItem::Assistant {
+                            id, blocks, usage, ..
+                        }) = sub.transcript.get(idx)
+                        {
+                            emitted.push(AgentEvent::MessageUpdated {
+                                id: id.clone(),
+                                blocks: blocks.clone(),
+                                usage: usage.clone(),
+                            });
+                        }
+                    } else if is_incoming_from_parent_update(
+                        sid,
+                        enclosing_parent_sid.as_deref(),
+                        update,
+                    ) {
+                        flush_subagent_streaming_assistant(sub, &mut emitted);
+                        if let Some((item, is_new)) = apply_session_message_update(
+                            &mut sub.transcript,
+                            &mut sub.session_messages,
+                            &mut self.next_message_seq,
+                            sid,
+                            enclosing_parent_sid.as_deref(),
+                            update,
+                            is_chunk,
+                            lookup,
+                        ) {
+                            if is_new {
+                                emitted.push(AgentEvent::MessageStarted { item });
+                            } else {
+                                emitted.push(AgentEvent::MessageEnded { item });
+                            }
+                        }
+                    } else if sub.streaming_assistant.is_some() || sub.is_streaming {
+                        if let Some(block) = build_session_message_block(
+                            sid,
+                            enclosing_parent_sid.as_deref(),
+                            update,
+                            lookup,
+                        ) {
+                            ensure_subagent_streaming_assistant(
+                                sub,
+                                &mut self.next_message_seq,
+                                &mut emitted,
+                            );
+                            if let Some(assistant) = sub.streaming_assistant.as_mut() {
+                                assistant.blocks.push(block);
+                                emitted.push(AgentEvent::MessageUpdated {
+                                    id: assistant.id.clone(),
+                                    blocks: assistant.blocks.clone(),
+                                    usage: assistant.usage.clone(),
+                                });
+                            }
+                        }
+                    } else if let Some((item, is_new)) = apply_session_message_update(
                         &mut sub.transcript,
                         &mut sub.session_messages,
                         &mut self.next_message_seq,
                         sid,
+                        enclosing_parent_sid.as_deref(),
                         update,
                         is_chunk,
+                        lookup,
                     ) {
                         if is_new {
                             emitted.push(AgentEvent::MessageStarted { item });
@@ -6253,6 +6597,9 @@ fn upsert_live_parent_inline_subagent(
                 return InlineSubagentSync::StreamingAssistantUpdated;
             }
         }
+        if !info.state.is_active() && update_existing_inline_subagent(transcript, info, &title) {
+            return InlineSubagentSync::UpdatedInTranscript;
+        }
         blocks.push(AssistantBlock::Subagent {
             session_id: info.session_id.clone(),
             title,
@@ -6280,13 +6627,223 @@ fn upsert_live_parent_inline_subagent(
     InlineSubagentSync::CardStarted(item)
 }
 
+fn flush_subagent_streaming_assistant(sub: &mut AcpSubagentSlot, emitted: &mut Vec<AgentEvent>) {
+    let Some(mut assistant) = sub.streaming_assistant.take() else {
+        return;
+    };
+    settle_unfinished_tool_calls(&mut assistant.blocks, false);
+    let item = TranscriptItem::Assistant {
+        id: assistant.id,
+        blocks: assistant.blocks,
+        model: sub.info.model.as_ref().map(|m| m.id.clone()),
+        provider: sub
+            .info
+            .model
+            .as_ref()
+            .map(|m| m.provider.clone())
+            .filter(|p| !p.is_empty()),
+        usage: assistant.usage,
+        stop_reason: None,
+        error_message: None,
+        streaming: false,
+        timestamp_ms: None,
+    };
+    sub.transcript.push(item.clone());
+    emitted.push(AgentEvent::MessageEnded { item });
+}
+
+fn is_incoming_from_parent_update(
+    enclosing_sid: &str,
+    enclosing_parent_sid: Option<&str>,
+    update: &Value,
+) -> bool {
+    let sender_session_id = non_empty_str_field(update, "senderSessionId");
+    let recipient_session_id = non_empty_str_field(update, "recipientSessionId");
+    let incoming = compute_session_message_incoming(
+        enclosing_sid,
+        sender_session_id.as_deref(),
+        recipient_session_id.as_deref(),
+    );
+    compute_session_message_from_parent(
+        incoming,
+        enclosing_parent_sid,
+        sender_session_id.as_deref(),
+    )
+}
+
+fn compute_session_message_from_parent(
+    incoming: bool,
+    enclosing_parent_sid: Option<&str>,
+    sender_session_id: Option<&str>,
+) -> bool {
+    if !incoming {
+        return false;
+    }
+    match enclosing_parent_sid {
+        Some(parent_sid) => match sender_session_id {
+            Some(sender) => !parent_sid.is_empty() && sender == parent_sid,
+            None => true,
+        },
+        None => false,
+    }
+}
+
+fn classify_session_message(
+    enclosing_sid: &str,
+    enclosing_parent_sid: Option<&str>,
+    sender_session_id: Option<&str>,
+    recipient_session_id: Option<&str>,
+    peer_title_lookup: impl Fn(&str) -> Option<String>,
+) -> (bool, bool, Option<String>) {
+    let incoming =
+        compute_session_message_incoming(enclosing_sid, sender_session_id, recipient_session_id);
+    let from_parent =
+        compute_session_message_from_parent(incoming, enclosing_parent_sid, sender_session_id);
+    let peer_sid = if incoming {
+        sender_session_id
+    } else {
+        recipient_session_id
+    };
+    let peer_title = peer_sid.and_then(peer_title_lookup);
+    (incoming, from_parent, peer_title)
+}
+
+fn build_session_message_block(
+    enclosing_sid: &str,
+    enclosing_parent_sid: Option<&str>,
+    update: &Value,
+    peer_title_lookup: impl Fn(&str) -> Option<String>,
+) -> Option<AssistantBlock> {
+    let message_id = non_empty_str_field(update, "messageId")?;
+    let text = update
+        .get("content")
+        .map(extract_acp_content_text)
+        .unwrap_or_default();
+    let sender_session_id = non_empty_str_field(update, "senderSessionId");
+    let recipient_session_id = non_empty_str_field(update, "recipientSessionId");
+    let (incoming, from_parent, peer_title) = classify_session_message(
+        enclosing_sid,
+        enclosing_parent_sid,
+        sender_session_id.as_deref(),
+        recipient_session_id.as_deref(),
+        peer_title_lookup,
+    );
+    Some(AssistantBlock::SessionMessage {
+        message_id,
+        sender_session_id,
+        recipient_session_id,
+        incoming,
+        from_parent,
+        peer_title,
+        text,
+    })
+}
+
+fn update_existing_session_message_block(
+    blocks: &mut [AssistantBlock],
+    enclosing_sid: &str,
+    enclosing_parent_sid: Option<&str>,
+    update: &Value,
+    is_chunk: bool,
+    peer_title_lookup: impl Fn(&str) -> Option<String>,
+) -> bool {
+    let Some(target_mid) = non_empty_str_field(update, "messageId") else {
+        return false;
+    };
+    let content_text = update
+        .get("content")
+        .map(extract_acp_content_text)
+        .unwrap_or_default();
+    for block in blocks.iter_mut().rev() {
+        if let AssistantBlock::SessionMessage {
+            message_id,
+            sender_session_id,
+            recipient_session_id,
+            incoming,
+            from_parent,
+            peer_title,
+            text,
+        } = block
+            && message_id == &target_mid
+        {
+            if let Some(obj) = update.as_object() {
+                if let Some(val) = obj.get("senderSessionId") {
+                    *sender_session_id = val
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
+                }
+                if let Some(val) = obj.get("recipientSessionId") {
+                    *recipient_session_id = val
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
+                }
+                let (next_incoming, next_from_parent, next_peer_title) = classify_session_message(
+                    enclosing_sid,
+                    enclosing_parent_sid,
+                    sender_session_id.as_deref(),
+                    recipient_session_id.as_deref(),
+                    peer_title_lookup,
+                );
+                *incoming = next_incoming;
+                *from_parent = next_from_parent;
+                if next_peer_title.is_some() {
+                    *peer_title = next_peer_title;
+                }
+                if is_chunk {
+                    text.push_str(&content_text);
+                } else if let Some(val) = obj.get("content") {
+                    if val.is_null() {
+                        text.clear();
+                    } else {
+                        *text = content_text;
+                    }
+                }
+            }
+            return true;
+        }
+    }
+    false
+}
+
+fn update_existing_session_message_in_messages(
+    messages: &mut [TranscriptItem],
+    enclosing_sid: &str,
+    enclosing_parent_sid: Option<&str>,
+    update: &Value,
+    is_chunk: bool,
+    peer_title_lookup: impl Fn(&str) -> Option<String>,
+) -> Option<usize> {
+    for (idx, item) in messages.iter_mut().enumerate().rev() {
+        if let TranscriptItem::Assistant { blocks, .. } = item
+            && update_existing_session_message_block(
+                blocks,
+                enclosing_sid,
+                enclosing_parent_sid,
+                update,
+                is_chunk,
+                &peer_title_lookup,
+            )
+        {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
 fn apply_session_message_update(
     messages: &mut Vec<TranscriptItem>,
     index_map: &mut HashMap<String, usize>,
     seq: &mut u64,
     enclosing_sid: &str,
+    enclosing_parent_sid: Option<&str>,
     update: &Value,
     is_chunk: bool,
+    peer_title_lookup: impl Fn(&str) -> Option<String>,
 ) -> Option<(TranscriptItem, bool)> {
     let message_id = non_empty_str_field(update, "messageId")?;
     let content_text = update
@@ -6299,6 +6856,8 @@ fn apply_session_message_update(
             sender_session_id,
             recipient_session_id,
             incoming,
+            from_parent,
+            peer_title,
             text,
             ..
         }) = messages.get_mut(idx)
@@ -6318,11 +6877,18 @@ fn apply_session_message_update(
                     .filter(|s| !s.is_empty())
                     .map(ToOwned::to_owned);
             }
-            *incoming = compute_session_message_incoming(
+            let (next_incoming, next_from_parent, next_peer_title) = classify_session_message(
                 enclosing_sid,
+                enclosing_parent_sid,
                 sender_session_id.as_deref(),
                 recipient_session_id.as_deref(),
+                peer_title_lookup,
             );
+            *incoming = next_incoming;
+            *from_parent = next_from_parent;
+            if next_peer_title.is_some() {
+                *peer_title = next_peer_title;
+            }
             if is_chunk {
                 text.push_str(&content_text);
             } else if let Some(val) = obj.get("content") {
@@ -6338,10 +6904,12 @@ fn apply_session_message_update(
 
     let sender_session_id = non_empty_str_field(update, "senderSessionId");
     let recipient_session_id = non_empty_str_field(update, "recipientSessionId");
-    let incoming = compute_session_message_incoming(
+    let (incoming, from_parent, peer_title) = classify_session_message(
         enclosing_sid,
+        enclosing_parent_sid,
         sender_session_id.as_deref(),
         recipient_session_id.as_deref(),
+        peer_title_lookup,
     );
     let item = TranscriptItem::SessionMessage {
         id: alloc_msg_id(seq),
@@ -6349,6 +6917,8 @@ fn apply_session_message_update(
         sender_session_id,
         recipient_session_id,
         incoming,
+        from_parent,
+        peer_title,
         text: content_text,
         timestamp_ms: None,
     };

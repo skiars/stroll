@@ -11313,4 +11313,275 @@ for raw in sys.stdin.buffer:
         assert_eq!(after_switch.input, 1200);
         assert_eq!(after_switch.cost_total, 0.05);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn acp_session_message_live_and_replay_preserve_order_and_dedup_subagents() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let script_path = write_python_script(
+            dir.path(),
+            "mock-acp-smsg-order.py",
+            r#"#!/usr/bin/env python3
+import json, sys
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def emit_sequence(root_sid):
+    # Turn 1: thinking -> spawn tool -> subagent running -> session_message + chunk -> spawn completed -> read tool -> final text -> subagent idle
+    emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": root_sid, "update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "Inspect graph"}}}})
+    emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": root_sid, "update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "Planning"}}}})
+    emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": root_sid, "update": {"sessionUpdate": "tool_call", "toolCallId": "tc-spawn", "title": "spawn_agent", "status": "in_progress"}}})
+    emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": root_sid, "update": {"sessionUpdate": "subagent_update", "sessionId": "sub-graph", "title": "Graph Explorer", "state": {"state": "running"}, "capabilities": {"canCancel": True, "canPrompt": False}}}})
+    # Inside subagent: message from parent stays top-level with from_parent == true
+    emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "sub-graph", "update": {"sessionUpdate": "session_message", "messageId": "sm-parent", "senderSessionId": root_sid, "recipientSessionId": "sub-graph", "content": {"type": "text", "text": "Check graph edges"}}}})
+    # Back on root: subagent replies while root is streaming and tc-spawn is in progress
+    emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": root_sid, "update": {"sessionUpdate": "session_message", "messageId": "sm-reply", "senderSessionId": "sub-graph", "recipientSessionId": root_sid, "content": {"type": "text", "text": "Message Type: MESSAGE\nResult line"}}}})
+    emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": root_sid, "update": {"sessionUpdate": "session_message_chunk", "messageId": "sm-reply", "content": {"type": "text", "text": "\nMore detail"}}}})
+    emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": root_sid, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "tc-spawn", "status": "completed", "rawOutput": {"ok": True}}}})
+    emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": root_sid, "update": {"sessionUpdate": "tool_call", "toolCallId": "tc-read", "title": "read", "status": "in_progress"}}})
+    emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": root_sid, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "tc-read", "status": "completed", "rawOutput": "ok"}}})
+    emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": root_sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Final answer."}}}})
+    emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": root_sid, "update": {"sessionUpdate": "subagent_update", "sessionId": "sub-graph", "state": {"state": "idle", "stopReason": "end_turn"}}}})
+
+prompt_count = 0
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    req_id = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {"loadSession": True},
+                "authMethods": [],
+            },
+        })
+    elif method == "session/new":
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": "root-live"}})
+    elif method == "session/load":
+        emit_sequence("root-replay")
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": "root-replay"}})
+    elif method == "session/prompt":
+        prompt_count += 1
+        if prompt_count == 1:
+            emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "root-live", "update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "Planning"}}}})
+            emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "root-live", "update": {"sessionUpdate": "tool_call", "toolCallId": "tc-spawn", "title": "spawn_agent", "status": "in_progress"}}})
+            emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "root-live", "update": {"sessionUpdate": "subagent_update", "sessionId": "sub-graph", "title": "Graph Explorer", "state": {"state": "running"}, "capabilities": {"canCancel": True, "canPrompt": False}}}})
+            emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "sub-graph", "update": {"sessionUpdate": "session_message", "messageId": "sm-parent", "senderSessionId": "root-live", "recipientSessionId": "sub-graph", "content": {"type": "text", "text": "Check graph edges"}}}})
+            emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "root-live", "update": {"sessionUpdate": "session_message", "messageId": "sm-reply", "senderSessionId": "sub-graph", "recipientSessionId": "root-live", "content": {"type": "text", "text": "Message Type: MESSAGE\nResult line"}}}})
+            emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "root-live", "update": {"sessionUpdate": "session_message_chunk", "messageId": "sm-reply", "content": {"type": "text", "text": "\nMore detail"}}}})
+            emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "root-live", "update": {"sessionUpdate": "tool_call_update", "toolCallId": "tc-spawn", "status": "completed", "rawOutput": {"ok": True}}}})
+            emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "root-live", "update": {"sessionUpdate": "tool_call", "toolCallId": "tc-read", "title": "read", "status": "in_progress"}}})
+            emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "root-live", "update": {"sessionUpdate": "tool_call_update", "toolCallId": "tc-read", "status": "completed", "rawOutput": "ok"}}})
+            emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "root-live", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Final answer."}}}})
+            emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "root-live", "update": {"sessionUpdate": "subagent_update", "sessionId": "sub-graph", "state": {"state": "idle", "stopReason": "end_turn"}}}})
+            emit({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+        else:
+            # Turn 2: late idle update for earlier turn's subagent must NOT duplicate a card into turn 2.
+            emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "root-live", "update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "Turn 2"}}}})
+            emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "root-live", "update": {"sessionUpdate": "subagent_update", "sessionId": "sub-graph", "description": "Late settle", "state": {"state": "idle", "stopReason": "end_turn"}}}})
+            emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "root-live", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Turn 2 done."}}}})
+            emit({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+"#,
+        );
+
+        let profile = AgentProfile {
+            id: "acp-smsg".into(),
+            label: "ACP SMsg".into(),
+            protocol: AgentProtocol::Acp,
+            command: script_path.to_string_lossy().into_owned(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+        };
+
+        // 1. Live streaming path.
+        let driver = AgentEndpoint::Local
+            .start_driver(AgentLaunch {
+                repository: repo.clone(),
+                cwd: repo.clone(),
+                profile: profile.clone(),
+                session_path: None,
+            })
+            .unwrap();
+        let events = driver.events();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready { .. } => Some(()),
+            _ => None,
+        });
+
+        driver
+            .send(AgentCommand::Prompt {
+                text: "Inspect graph".into(),
+                images: Vec::new(),
+                delivery: DeliveryMode::Normal,
+            })
+            .unwrap();
+
+        let mut live_turn1_blocks = None;
+        let mut saw_sub_from_parent = false;
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::SubagentEvent { session_id, event } if session_id == "sub-graph" => {
+                if let AgentEvent::MessageStarted {
+                    item:
+                        TranscriptItem::SessionMessage {
+                            from_parent: true,
+                            incoming: true,
+                            text,
+                            ..
+                        },
+                } = event.as_ref()
+                    && text == "Check graph edges"
+                {
+                    saw_sub_from_parent = true;
+                }
+                None
+            }
+            AgentEvent::MessageEnded {
+                item: TranscriptItem::Assistant { blocks, .. },
+            } => {
+                live_turn1_blocks = Some(blocks.clone());
+                None
+            }
+            AgentEvent::AgentSettled { .. } => Some(()),
+            _ => None,
+        });
+        assert!(saw_sub_from_parent);
+        let live_blocks = live_turn1_blocks.expect("live turn 1 assistant ended");
+        let block_order = |blocks: &[AssistantBlock]| -> Vec<&'static str> {
+            blocks
+                .iter()
+                .map(|b| match b {
+                    AssistantBlock::Thinking { .. } => "thinking",
+                    AssistantBlock::ToolCall { id, .. } if id == "tc-spawn" => "tc-spawn",
+                    AssistantBlock::ToolCall { id, .. } if id == "tc-read" => "tc-read",
+                    AssistantBlock::ToolCall { .. } => "tc-other",
+                    AssistantBlock::Subagent { .. } => "subagent",
+                    AssistantBlock::SessionMessage { .. } => "session_message",
+                    AssistantBlock::Text { .. } => "text",
+                })
+                .collect()
+        };
+        let expected_order = vec![
+            "thinking",
+            "tc-spawn",
+            "subagent",
+            "session_message",
+            "tc-read",
+            "text",
+        ];
+        assert_eq!(block_order(&live_blocks), expected_order);
+        assert!(live_blocks.iter().any(|b| matches!(
+            b,
+            AssistantBlock::ToolCall { id, status: ToolCallStatus::Completed, .. } if id == "tc-spawn"
+        )));
+        assert!(live_blocks.iter().any(|b| matches!(
+            b,
+            AssistantBlock::SessionMessage {
+                message_id,
+                incoming: true,
+                from_parent: false,
+                peer_title,
+                text,
+                ..
+            } if message_id == "sm-reply"
+                && peer_title.as_deref() == Some("Graph Explorer")
+                && text == "Message Type: MESSAGE\nResult line\nMore detail"
+        )));
+
+        // Turn 2: late idle update for earlier turn's subagent must NOT duplicate a card into turn 2.
+        driver
+            .send(AgentCommand::Prompt {
+                text: "Next".into(),
+                images: Vec::new(),
+                delivery: DeliveryMode::Normal,
+            })
+            .unwrap();
+        let mut live_turn2_blocks = None;
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::MessageEnded {
+                item: TranscriptItem::Assistant { blocks, .. },
+            } => {
+                live_turn2_blocks = Some(blocks.clone());
+                None
+            }
+            AgentEvent::AgentSettled { .. } => Some(()),
+            _ => None,
+        });
+        let turn2_blocks = live_turn2_blocks.expect("live turn 2 assistant ended");
+        assert!(
+            !turn2_blocks
+                .iter()
+                .any(|b| matches!(b, AssistantBlock::Subagent { .. })),
+            "idle subagent update from turn 1 must not duplicate card in turn 2: {turn2_blocks:?}"
+        );
+
+        // 2. Replay parity path via session/load.
+        let replay_driver = AgentEndpoint::Local
+            .start_driver(AgentLaunch {
+                repository: repo.clone(),
+                cwd: repo,
+                profile,
+                session_path: Some(PathBuf::from("root-replay")),
+            })
+            .unwrap();
+        let replay_events = replay_driver.events();
+        let mut replay_items = None;
+        let mut replay_sub_items = None;
+        recv_until(&replay_events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready { messages, .. } => {
+                replay_items = Some(messages.clone());
+                None
+            }
+            AgentEvent::SubagentHistoryLoaded { info, messages, .. }
+                if info.session_id == "sub-graph" =>
+            {
+                replay_sub_items = Some(messages.clone());
+                replay_items.is_some().then_some(())
+            }
+            _ => None,
+        });
+
+        let replay_items = replay_items.expect("replay transcript");
+        let replay_assistant_blocks = replay_items
+            .iter()
+            .find_map(|item| match item {
+                TranscriptItem::Assistant { blocks, .. } => Some(blocks),
+                _ => None,
+            })
+            .expect("replay assistant item");
+        assert_eq!(block_order(replay_assistant_blocks), expected_order);
+        assert!(replay_assistant_blocks.iter().any(|b| matches!(
+            b,
+            AssistantBlock::SessionMessage {
+                message_id,
+                incoming: true,
+                from_parent: false,
+                peer_title,
+                text,
+                ..
+            } if message_id == "sm-reply"
+                && peer_title.as_deref() == Some("Graph Explorer")
+                && text == "Message Type: MESSAGE\nResult line\nMore detail"
+        )));
+        let replay_sub_items = replay_sub_items.expect("replay subagent history");
+        assert!(replay_sub_items.iter().any(|item| matches!(
+            item,
+            TranscriptItem::SessionMessage {
+                message_id,
+                from_parent: true,
+                incoming: true,
+                text,
+                ..
+            } if message_id == "sm-parent" && text == "Check graph edges"
+        )));
+    }
 }

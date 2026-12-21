@@ -364,6 +364,15 @@ pub(crate) enum AssistantBlock {
         can_cancel: bool,
         latest_activity: Option<String>,
     },
+    SessionMessage {
+        message_id: String,
+        sender_session_id: Option<String>,
+        recipient_session_id: Option<String>,
+        incoming: bool,
+        from_parent: bool,
+        peer_title: Option<String>,
+        text: String,
+    },
 }
 
 /// Normalized conversation transcript item.
@@ -430,6 +439,8 @@ pub(crate) enum TranscriptItem {
         sender_session_id: Option<String>,
         recipient_session_id: Option<String>,
         incoming: bool,
+        from_parent: bool,
+        peer_title: Option<String>,
         text: String,
         timestamp_ms: Option<u64>,
     },

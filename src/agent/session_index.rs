@@ -1081,6 +1081,12 @@ fn extract_transcript_index_data(transcript: &[TranscriptItem]) -> ExtractedTran
                                 push_search(&format!("{name} {}", repo_paths.join(" ")));
                             }
                         }
+                        AssistantBlock::SessionMessage { text, .. } => {
+                            let t = text.trim();
+                            if !t.is_empty() {
+                                push_search(t);
+                            }
+                        }
                         AssistantBlock::Thinking { .. } | AssistantBlock::Subagent { .. } => {}
                     }
                 }

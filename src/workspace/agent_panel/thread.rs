@@ -6,7 +6,7 @@ use gpui_component::{
     button::ButtonVariants as _,
     checkbox::Checkbox,
     h_flex,
-    input::{Escape as InputEscape, Input},
+    input::{Escape as InputEscape, Input, Search as InputSearch},
     menu::{DropdownMenu as _, PopupMenuItem},
     popover::{Popover, PopoverState},
     spinner::Spinner,
@@ -22,13 +22,16 @@ use crate::{
     },
     session::{RightInspectorLayout, RightInspectorTab},
     workspace::{
-        Palette, Workspace, WorkspaceView, action_button, compact_icon_button, file_name,
-        file_tabs::TabDrag, icon, quiet_button, shortcuts, toast, tree_transfer::TreeDrag,
-        ui_code_font,
+        FindNextMatch, FindPreviousMatch, Palette, Workspace, WorkspaceView, action_button,
+        compact_icon_button, file_name, file_tabs::TabDrag, icon, quiet_button, shortcuts, toast,
+        tree_transfer::TreeDrag, ui_code_font,
     },
 };
 
-use super::{attach_agent_path_hover, transcript_view::split_path_and_line};
+use super::{
+    FindInAgent, attach_agent_path_hover,
+    transcript_view::{collapse_single_line, split_path_and_line},
+};
 
 pub(in crate::workspace) struct AgentHeaderView(pub(super) WeakEntity<Workspace>);
 
@@ -62,6 +65,12 @@ impl Workspace {
             .cached(div().w_full().h(px(36.)).flex_shrink_0().style().clone());
         let body_focused =
             self.config.current().keyboard.vim_mode && self.agent_transcript_focused(window, cx);
+        let search_panel = self
+            .agent_panel
+            .transcript_view
+            .read(cx)
+            .search_panel()
+            .filter(|panel| panel.read(cx).is_open());
         let body = div()
             .id("agent-body-region")
             .debug_selector(|| "agent-body-region".into())
@@ -84,6 +93,9 @@ impl Workspace {
                 }),
             )
             .child(self.render_agent_body(cx, colors))
+            .when_some(search_panel, |region, panel| {
+                region.child(div().absolute().top_0().left_0().right_0().child(panel))
+            })
             .when(body_focused, |region| {
                 region.child(
                     div()
@@ -116,7 +128,36 @@ impl Workspace {
         v_flex()
             .id("agent-panel")
             .debug_selector(|| "agent-panel".into())
+            .key_context("AgentThread")
             .track_focus(&self.agent_panel.panel_focus)
+            .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                if event.button == MouseButton::Left
+                    && !this.agent_panel.panel_focus.contains_focused(window, cx)
+                {
+                    this.agent_panel.transcript_focus.focus(window, cx);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FindInAgent, window, cx| {
+                this.open_agent_find(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &InputSearch, window, cx| {
+                this.open_agent_find(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FindNextMatch, _, cx| {
+                this.step_agent_find_match(false, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FindPreviousMatch, _, cx| {
+                this.step_agent_find_match(true, cx);
+            }))
+            .on_action(cx.listener(|this, _: &InputEscape, window, cx| {
+                let tv = this.agent_panel.transcript_view.clone();
+                if tv.read(cx).search_is_open(cx) {
+                    super::AgentTranscriptView::dismiss_find(&tv, window, cx);
+                } else {
+                    cx.propagate();
+                }
+            }))
             .relative()
             .flex_1()
             .min_w_0()
@@ -345,7 +386,7 @@ impl Workspace {
                             .dropdown_menu_with_anchor(
                                 Anchor::TopRight,
                                 move |mut menu, _, cx| {
-                                    menu = menu.max_h(px(260.));
+                                    menu = menu.max_h(px(300.));
                                     let Some((
                                         has_handle,
                                         running,
@@ -455,6 +496,22 @@ impl Workspace {
                                             );
                                         }
                                     }
+
+                                    menu = menu.separator();
+                                    let ws_find = actions_ws.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(t!("agent.find_in_conversation"))
+                                            .icon(IconName::Search)
+                                            .action(Box::new(FindInAgent))
+                                            .on_click(move |_, window, _| {
+                                                let ws_find = ws_find.clone();
+                                                window.on_next_frame(move |window, cx| {
+                                                    _ = ws_find.update(cx, |this, cx| {
+                                                        this.open_agent_find(window, cx);
+                                                    });
+                                                });
+                                            }),
+                                    );
 
                                     menu = menu.separator();
                                     let ws_restart = actions_ws.clone();
@@ -1507,6 +1564,7 @@ impl Workspace {
                         .overflow_hidden()
                         .children(chain.into_iter().enumerate().map(
                             |(idx, (target_id, label))| {
+                                let label = collapse_single_line(&label);
                                 let is_current = idx == last_idx;
                                 let sep = (idx > 0)
                                     .then(|| icon(IconName::ChevronRight, colors.muted, 11.));
@@ -1794,13 +1852,17 @@ impl Workspace {
                                         icon(IconName::Bot, colors.muted, 12.).into_any_element()
                                     }
                                 };
+                                let display_title = collapse_single_line(&sub.display_title());
                                 let subtitle = match &sub.info.state {
                                     SubagentState::Idle {
                                         error_message: Some(err),
                                         ..
                                     } => Some(err.as_str()),
                                     _ => sub.latest_activity.as_deref(),
-                                };
+                                }
+                                .map(collapse_single_line)
+                                .filter(|s| !s.is_empty());
+                                let has_subtitle = subtitle.is_some();
 
                                 h_flex()
                                     .id(SharedString::from(row_selector.clone()))
@@ -1821,27 +1883,25 @@ impl Workspace {
                                     .child(
                                         div()
                                             .min_w_0()
-                                            .max_w(px(170.))
+                                            .when(!has_subtitle, |el| el.flex_1())
+                                            .when(has_subtitle, |el| el.max_w(px(170.)))
                                             .truncate()
                                             .text_size(micro_size)
                                             .font_medium()
                                             .text_color(colors.ink)
-                                            .child(sub.display_title()),
+                                            .child(display_title),
                                     )
-                                    .when_some(
-                                        subtitle.filter(|s| !s.trim().is_empty()),
-                                        |row, line| {
-                                            row.child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .text_size(micro_size)
-                                                    .text_color(colors.muted)
-                                                    .child(line.to_owned()),
-                                            )
-                                        },
-                                    )
+                                    .when_some(subtitle, |row, line| {
+                                        row.child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(micro_size)
+                                                .text_color(colors.muted)
+                                                .child(line),
+                                        )
+                                    })
                                     .when(can_cancel && active, |row| {
                                         row.child(
                                             compact_icon_button(
