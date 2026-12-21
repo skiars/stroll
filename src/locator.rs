@@ -258,6 +258,27 @@ fn visible_candidates(paths: Vec<PathBuf>) -> Vec<Candidate> {
 }
 
 #[cfg(feature = "desktop")]
+fn with_ancestor_directories(mut candidates: Vec<Candidate>) -> Vec<Candidate> {
+    let mut dirs = std::collections::BTreeSet::new();
+    for candidate in &candidates {
+        if candidate.directory {
+            continue;
+        }
+        for ancestor in candidate.path.ancestors().skip(1) {
+            if ancestor.as_os_str().is_empty() {
+                break;
+            }
+            dirs.insert(ancestor.to_owned());
+        }
+    }
+    candidates.extend(
+        dirs.into_iter()
+            .map(|dir| Candidate::new(Priority::Visible, dir, true, false)),
+    );
+    candidates
+}
+
+#[cfg(feature = "desktop")]
 pub(crate) fn legacy_remote_paths(repo: &Repository) -> Result<Vec<Candidate>> {
     let ssh = repo
         .ssh
@@ -273,7 +294,7 @@ pub(crate) fn legacy_remote_paths(repo: &Repository) -> Result<Vec<Candidate>> {
             .map(|entry| entry.path.clone())
             .collect()
     };
-    Ok(visible_candidates(paths))
+    Ok(with_ancestor_directories(visible_candidates(paths)))
 }
 
 #[cfg(test)]
@@ -571,7 +592,7 @@ pub(crate) struct FileSearch {
     first_page: bool,
 }
 
-fn parse_file_query(raw: &str) -> (bool, String) {
+pub(crate) fn parse_file_query(raw: &str) -> (bool, String) {
     let normalized = raw.replace(std::path::MAIN_SEPARATOR, "/").to_lowercase();
     let trimmed = normalized.trim_end();
     if trimmed.ends_with('/') {
@@ -579,6 +600,279 @@ fn parse_file_query(raw: &str) -> (bool, String) {
     } else {
         (false, normalized)
     }
+}
+
+#[cfg(feature = "desktop")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct QuickPathHit {
+    pub path: String,
+    pub is_dir: bool,
+    pub is_open: bool,
+}
+
+#[cfg(feature = "desktop")]
+fn normalize_str_path(raw: &str) -> String {
+    if std::path::MAIN_SEPARATOR != '/' && raw.contains(std::path::MAIN_SEPARATOR) {
+        raw.replace(std::path::MAIN_SEPARATOR, "/").to_lowercase()
+    } else {
+        raw.to_lowercase()
+    }
+}
+
+#[cfg(feature = "desktop")]
+fn display_path_cow(path: &Path) -> std::borrow::Cow<'_, str> {
+    let raw = path.to_string_lossy();
+    if std::path::MAIN_SEPARATOR != '/' && raw.contains(std::path::MAIN_SEPARATOR) {
+        std::borrow::Cow::Owned(raw.replace(std::path::MAIN_SEPARATOR, "/"))
+    } else {
+        raw
+    }
+}
+
+#[cfg(feature = "desktop")]
+pub(crate) fn match_path_query(path: &str, raw_query: &str) -> Option<(u8, isize)> {
+    let (dirs_only, needle) = parse_file_query(raw_query.trim());
+    if dirs_only {
+        return None;
+    }
+    let lower = normalize_str_path(path);
+    let name = lower.rsplit('/').next().unwrap_or(&lower);
+    file_score_parts(&lower, name, &needle)
+}
+
+#[cfg(feature = "desktop")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rank_catalog_paths<'a>(
+    catalog: &'a [Candidate],
+    extra_files: &'a [String],
+    extra_dirs: &'a [String],
+    open_paths: &std::collections::BTreeSet<String>,
+    exclude_files: &[&str],
+    query: &str,
+    limit: usize,
+    prefer_open: bool,
+) -> Vec<QuickPathHit> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let (dirs_only, needle) = parse_file_query(query.trim());
+    let check_typo = typo_query_eligible(&needle);
+
+    let extra_file_lookup: HashSet<&str> = if !dirs_only && !extra_files.is_empty() {
+        extra_files.iter().map(String::as_str).collect()
+    } else {
+        HashSet::new()
+    };
+    let extra_dir_lookup: HashSet<&str> = if !extra_dirs.is_empty() {
+        extra_dirs
+            .iter()
+            .map(|dir| dir.trim_end_matches('/'))
+            .collect()
+    } else {
+        HashSet::new()
+    };
+    let mut seen_extra_files: HashSet<&str> = HashSet::new();
+    let mut seen_extra_dirs: HashSet<&str> = HashSet::new();
+
+    #[derive(Clone, Copy)]
+    enum EntrySource {
+        Catalog(usize),
+        ExtraFile(usize),
+        ExtraDir(usize),
+    }
+
+    type RankKey<'a> = (
+        Reverse<bool>,
+        Reverse<u8>,
+        Priority,
+        Reverse<isize>,
+        bool,
+        usize,
+        &'a str,
+        bool,
+        EntrySource,
+    );
+
+    let mut ranked: Vec<RankKey<'_>> = Vec::new();
+    let mut typo_candidates: Vec<usize> = Vec::new();
+
+    let make_entry = |is_open: bool,
+                      quality: u8,
+                      priority: Priority,
+                      score: isize,
+                      is_dir: bool,
+                      display_len: usize,
+                      sort_key: &'a str,
+                      source: EntrySource| {
+        let open_rank = prefer_open && is_open;
+        (
+            Reverse(open_rank),
+            Reverse(quality),
+            priority,
+            Reverse(score),
+            is_dir,
+            display_len,
+            sort_key,
+            is_open,
+            source,
+        )
+    };
+
+    for (index, candidate) in catalog.iter().enumerate() {
+        if dirs_only && !candidate.directory {
+            continue;
+        }
+        let display = display_path_cow(&candidate.path);
+        let raw_str = display.as_ref();
+        if candidate.directory {
+            if !extra_dir_lookup.is_empty()
+                && let Some(&orig) = extra_dir_lookup.get(raw_str)
+            {
+                seen_extra_dirs.insert(orig);
+            }
+        } else {
+            if exclude_files.contains(&raw_str) {
+                continue;
+            }
+            if !extra_file_lookup.is_empty()
+                && let Some(&orig) = extra_file_lookup.get(raw_str)
+            {
+                seen_extra_files.insert(orig);
+            }
+        }
+
+        if let Some((quality, score)) = candidate_score(candidate, &needle) {
+            let is_open =
+                !candidate.directory && !open_paths.is_empty() && open_paths.contains(raw_str);
+            let display_len = raw_str.len() + usize::from(candidate.directory);
+            let sort_key = candidate.path.to_str().unwrap_or("");
+            ranked.push(make_entry(
+                is_open,
+                quality,
+                candidate.priority,
+                score,
+                candidate.directory,
+                display_len,
+                sort_key,
+                EntrySource::Catalog(index),
+            ));
+        } else if check_typo {
+            typo_candidates.push(index);
+        }
+    }
+
+    if !dirs_only {
+        for (index, path) in extra_files.iter().enumerate() {
+            let key = path.as_str();
+            if seen_extra_files.contains(key) || exclude_files.contains(&key) {
+                continue;
+            }
+            if let Some((quality, score)) = match_path_query(key, query) {
+                let is_open = !open_paths.is_empty() && open_paths.contains(key);
+                ranked.push(make_entry(
+                    is_open,
+                    quality,
+                    Priority::Visible,
+                    score,
+                    false,
+                    key.len(),
+                    key,
+                    EntrySource::ExtraFile(index),
+                ));
+            }
+        }
+    }
+
+    for (index, dir) in extra_dirs.iter().enumerate() {
+        let trimmed = dir.trim_end_matches('/');
+        if trimmed.is_empty() || seen_extra_dirs.contains(trimmed) {
+            continue;
+        }
+        let lower = normalize_str_path(trimmed);
+        let name = lower.rsplit('/').next().unwrap_or(&lower);
+        if let Some((quality, score)) = file_score_parts(&lower, name, &needle) {
+            ranked.push(make_entry(
+                false,
+                quality,
+                Priority::Visible,
+                score,
+                true,
+                trimmed.len() + 1,
+                trimmed,
+                EntrySource::ExtraDir(index),
+            ));
+        }
+    }
+
+    if ranked.len() < limit && check_typo {
+        for index in typo_candidates {
+            let candidate = &catalog[index];
+            if let Some((quality, score)) = candidate_typo_score(candidate, &needle) {
+                let display = display_path_cow(&candidate.path);
+                let raw_str = display.as_ref();
+                let is_open =
+                    !candidate.directory && !open_paths.is_empty() && open_paths.contains(raw_str);
+                let display_len = raw_str.len() + usize::from(candidate.directory);
+                let sort_key = candidate.path.to_str().unwrap_or("");
+                ranked.push(make_entry(
+                    is_open,
+                    quality,
+                    candidate.priority,
+                    score,
+                    candidate.directory,
+                    display_len,
+                    sort_key,
+                    EntrySource::Catalog(index),
+                ));
+            }
+        }
+    }
+
+    let cmp_key = |a: &RankKey<'_>, b: &RankKey<'_>| {
+        (a.0, a.1, a.2, a.3, a.4, a.5, a.6).cmp(&(b.0, b.1, b.2, b.3, b.4, b.5, b.6))
+    };
+
+    if ranked.len() > limit {
+        ranked.select_nth_unstable_by(limit, cmp_key);
+        ranked.truncate(limit);
+    }
+    ranked.sort_unstable_by(cmp_key);
+
+    ranked
+        .into_iter()
+        .map(|entry| {
+            let is_open = entry.7;
+            match entry.8 {
+                EntrySource::Catalog(index) => {
+                    let candidate = &catalog[index];
+                    let display = display_path_cow(&candidate.path);
+                    let path = if candidate.directory {
+                        format!("{display}/")
+                    } else {
+                        display.into_owned()
+                    };
+                    QuickPathHit {
+                        path,
+                        is_dir: candidate.directory,
+                        is_open,
+                    }
+                }
+                EntrySource::ExtraFile(index) => QuickPathHit {
+                    path: extra_files[index].clone(),
+                    is_dir: false,
+                    is_open,
+                },
+                EntrySource::ExtraDir(index) => {
+                    let trimmed = extra_dirs[index].trim_end_matches('/');
+                    QuickPathHit {
+                        path: format!("{trimmed}/"),
+                        is_dir: true,
+                        is_open: false,
+                    }
+                }
+            }
+        })
+        .collect()
 }
 
 impl FileSearch {
@@ -2642,5 +2936,77 @@ mod tests {
             vec![Path::new("b/note1.rs"), Path::new("a/notes_long_name.rs")]
         );
         Ok(())
+    }
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn match_path_query_and_rank_catalog_paths() {
+        assert!(match_path_query("src/lib.rs:12", "lib").is_some());
+        assert!(match_path_query("src/lib.rs:12-20", "src/lib.rs").is_some());
+        assert!(match_path_query("src/lib.rs:12", "lib.rs:12").is_some());
+        assert!(match_path_query("src/lib.rs", "lib.rs:12").is_none());
+        assert!(match_path_query("src/lib.rs", "alpha").is_none());
+        assert!(match_path_query("src/lib.rs", "src/").is_none());
+
+        let catalog = with_ancestor_directories(vec![
+            Candidate::new(
+                Priority::Other,
+                PathBuf::from("target/foo.rs"),
+                false,
+                false,
+            ),
+            Candidate::new(Priority::Tracked, PathBuf::from("src/foo.rs"), false, false),
+            Candidate::new(
+                Priority::Tracked,
+                PathBuf::from("src/alpha.rs"),
+                false,
+                false,
+            ),
+            Candidate::new(
+                Priority::Tracked,
+                PathBuf::from("src/beta.rs"),
+                false,
+                false,
+            ),
+            Candidate::new(Priority::Tracked, PathBuf::from("README.md"), false, false),
+        ]);
+        let empty_open = std::collections::BTreeSet::new();
+
+        // Priority::Tracked outranks Priority::Other (ignored target/ files).
+        let hits = rank_catalog_paths(&catalog, &[], &[], &empty_open, &[], "foo", 10, false);
+        assert_eq!(hits[0].path, "src/foo.rs");
+        assert_eq!(hits[1].path, "target/foo.rs");
+
+        // Top-K truncation returns exact top limit entries.
+        let top2 = rank_catalog_paths(&catalog, &[], &[], &empty_open, &[], "", 2, false);
+        assert_eq!(top2.len(), 2);
+        assert!(top2.iter().all(|h| h.path != "target/foo.rs"));
+
+        // Trailing slash filters to directories only and formats with trailing slash.
+        let dirs = rank_catalog_paths(&catalog, &[], &[], &empty_open, &[], "src/", 10, false);
+        assert_eq!(dirs.len(), 1);
+        assert_eq!(dirs[0].path, "src/");
+        assert!(dirs[0].is_dir);
+
+        // prefer_open promotes open files and marks is_open.
+        let mut open = std::collections::BTreeSet::new();
+        open.insert("README.md".to_owned());
+        let open_hits = rank_catalog_paths(&catalog, &[], &[], &open, &[], "", 3, true);
+        assert_eq!(open_hits[0].path, "README.md");
+        assert!(open_hits[0].is_open);
+
+        // exclude_files omits the excluded file without losing a result slot.
+        let excluded = rank_catalog_paths(
+            &catalog,
+            &[],
+            &[],
+            &empty_open,
+            &["src/foo.rs"],
+            "foo",
+            1,
+            false,
+        );
+        assert_eq!(excluded.len(), 1);
+        assert_eq!(excluded[0].path, "target/foo.rs");
     }
 }

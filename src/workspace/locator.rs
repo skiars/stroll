@@ -1283,6 +1283,38 @@ impl Workspace {
         self.start_locator_warm(Some(Duration::from_millis(350)), true, window, cx);
     }
 
+    pub(in crate::workspace) fn locator_catalog_snapshot(&self) -> Option<crate::locator::Catalog> {
+        let repo = self.repository.as_ref()?;
+        let session = self.locator.sessions.get(repo.storage_key())?;
+        session
+            .paths
+            .snapshot_fast(session.path_revision, self.repository_watch_active)
+            .catalog
+    }
+
+    pub(in crate::workspace) fn ensure_locator_catalog_warm(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repo) = self.repository.as_ref() else {
+            return;
+        };
+        let is_remote = repo.ssh.is_some();
+        let needs_warm = match self.locator.sessions.get(repo.storage_key()) {
+            None => true,
+            Some(session) => {
+                let snapshot = session
+                    .paths
+                    .snapshot_fast(session.path_revision, self.repository_watch_active);
+                snapshot.needs_tier1 || (!is_remote && snapshot.needs_tier2)
+            }
+        };
+        if needs_warm {
+            self.start_locator_warm(None, !is_remote, window, cx);
+        }
+    }
+
     fn start_locator_warm(
         &mut self,
         delay: Option<Duration>,
@@ -1290,7 +1322,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(repo) = self.repository.clone().filter(|repo| repo.ssh.is_none()) else {
+        let Some(repo) = self
+            .repository
+            .clone()
+            .filter(|repo| repo.ssh.is_none() || (delay.is_none() && !build_tier2))
+        else {
             return;
         };
         let key = repo.storage_key().to_vec();
@@ -1356,13 +1392,19 @@ impl Workspace {
                 if cancel.load(Ordering::Relaxed) {
                     return;
                 }
-                let _ = this.update(cx, |this, _| {
+                let _ = this.update(cx, |this, cx| {
                     if this
                         .repository
                         .as_ref()
                         .is_some_and(|current| Arc::ptr_eq(current, &repo))
                     {
                         this.locator.trim_caches(Some(&key));
+                        if this.agent_panel.completion.is_some()
+                            || this.agent_panel.file_picker_open
+                            || this.agent_panel_open()
+                        {
+                            cx.notify();
+                        }
                     }
                 });
             }
@@ -1397,6 +1439,12 @@ impl Workspace {
                         this.locator.warm_revision = None;
                     }
                     this.locator.trim_caches(Some(&key));
+                    if this.agent_panel.completion.is_some()
+                        || this.agent_panel.file_picker_open
+                        || this.agent_panel_open()
+                    {
+                        cx.notify();
+                    }
                     if this.locator.open
                         && this.locator.mode == Mode::Files
                         && this.view != WorkspaceView::Docs

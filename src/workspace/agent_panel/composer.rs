@@ -27,8 +27,8 @@ use rust_i18n::t;
 use crate::{
     agent::protocol::{AgentRunState, DeliveryMode},
     workspace::{
-        Palette, Workspace, action_button, compact_icon_button, hover_info::ArrowHover, icon,
-        pane_scrollbar, quiet_button,
+        Palette, Workspace, WorkspaceView, action_button, compact_icon_button,
+        hover_info::ArrowHover, icon, pane_scrollbar, quiet_button,
     },
 };
 
@@ -47,11 +47,43 @@ enum BuiltinSlashCommand {
     Compact,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct CompletionFileCacheKey {
+    catalog_ptr: usize,
+    catalog_len: usize,
+    query: String,
+    limit: usize,
+    active_target: Option<(String, Option<String>)>,
+    open_files: Vec<String>,
+    fallback_children_len: usize,
+}
+
+pub(super) struct CompletionFileCache {
+    key: CompletionFileCacheKey,
+    items: Vec<(String, bool, bool)>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct FilePickerCacheKey {
+    catalog_ptr: usize,
+    catalog_len: usize,
+    query: String,
+    active_path: Option<String>,
+    open_paths: Vec<String>,
+    fallback_children_len: usize,
+}
+
+pub(super) struct FilePickerCache {
+    key: FilePickerCacheKey,
+    items: Vec<(String, bool, bool)>,
+}
+
 #[derive(Clone)]
 enum CompletionCandidate {
     File {
         path: String,
         is_dir: bool,
+        has_line: bool,
     },
     Command {
         name: String,
@@ -127,7 +159,11 @@ fn find_completion_token(before: &str) -> Option<(CompletionTrigger, usize, &str
 }
 
 impl Workspace {
-    pub(super) fn update_composer_completion(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn update_composer_completion(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let state = self.agent_panel.composer_input.read(cx);
         let text = state.value().to_string();
         let cursor = state.cursor().min(text.len());
@@ -150,17 +186,25 @@ impl Workspace {
             query: query.to_owned(),
             selected_index,
         });
+        if trigger == CompletionTrigger::File && self.locator_catalog_snapshot().is_none() {
+            self.ensure_locator_catalog_warm(window, cx);
+        }
     }
 
     fn collect_completion_candidates(
         &self,
         state: &ComposerCompletionState,
+        cx: &App,
     ) -> Vec<CompletionCandidate> {
         match state.trigger {
             CompletionTrigger::File => self
-                .collect_agent_completion_paths(&state.query, MAX_COMPLETIONS)
+                .collect_agent_completion_files(&state.query, MAX_COMPLETIONS, cx)
                 .into_iter()
-                .map(|(path, is_dir)| CompletionCandidate::File { path, is_dir })
+                .map(|(path, is_dir, has_line)| CompletionCandidate::File {
+                    path,
+                    is_dir,
+                    has_line,
+                })
                 .collect(),
             CompletionTrigger::Command => {
                 let mut seen = BTreeSet::new();
@@ -289,71 +333,138 @@ impl Workspace {
         }
     }
 
-    pub(super) fn collect_agent_completion_paths(
-        &self,
-        query: &str,
-        limit: usize,
-    ) -> Vec<(String, bool)> {
-        let mut unique_files = BTreeSet::new();
-        let mut unique_dirs = BTreeSet::new();
+    fn collect_fallback_children(&self) -> (Vec<String>, Vec<String>) {
+        let mut files = Vec::new();
+        let mut dirs = Vec::new();
         if let Some(repo) = &self.repository {
-            for entries in repo.children.values() {
-                for entry in entries {
-                    if entry.directory {
-                        if !entry.path.as_os_str().is_empty() {
-                            unique_dirs.insert(format!("{}/", entry.path.to_string_lossy()));
-                        }
-                    } else {
-                        unique_files.insert(entry.path.to_string_lossy().into_owned());
+            for entry in repo.children.values().flatten() {
+                if entry.ignored {
+                    continue;
+                }
+                let raw = entry.path.to_string_lossy();
+                let normalized = if std::path::MAIN_SEPARATOR != '/'
+                    && raw.contains(std::path::MAIN_SEPARATOR)
+                {
+                    raw.replace(std::path::MAIN_SEPARATOR, "/")
+                } else {
+                    raw.into_owned()
+                };
+                if entry.directory {
+                    if !normalized.is_empty() {
+                        dirs.push(format!("{normalized}/"));
                     }
+                } else {
+                    files.push(normalized);
                 }
             }
         }
-        for path in &self.agent_panel.repo_files_cache {
-            unique_files.insert(path.clone());
+        (files, dirs)
+    }
+
+    pub(super) fn collect_agent_completion_files(
+        &self,
+        query: &str,
+        limit: usize,
+        cx: &App,
+    ) -> Vec<(String, bool, bool)> {
+        if limit == 0 {
+            return Vec::new();
         }
-        for dir in &self.agent_panel.repo_dirs_cache {
-            unique_dirs.insert(dir.clone());
-        }
+        let catalog = self.locator_catalog_snapshot();
+        let catalog_ptr = catalog
+            .as_ref()
+            .map_or(0, |c| std::sync::Arc::as_ptr(c) as *const () as usize);
+        let catalog_len = catalog.as_ref().map_or(0, |c| c.len());
+        let fallback_children_len = if catalog.is_none() {
+            self.repository
+                .as_ref()
+                .map_or(0, |repo| repo.children.values().map(Vec::len).sum())
+        } else {
+            0
+        };
+        let active_target = self.active_file_mention_target(cx);
+        let mut open_set = BTreeSet::new();
         for path in self.files.keys() {
-            unique_files.insert(self.agent_display_path(path));
+            open_set.insert(self.agent_display_path(path));
+        }
+        if let Some(doc) = &self.doc {
+            open_set.insert(self.agent_display_path(&doc.read(cx).path));
+        }
+        let open_files: Vec<String> = open_set.iter().cloned().collect();
+        let trimmed = query.trim();
+
+        let key = CompletionFileCacheKey {
+            catalog_ptr,
+            catalog_len,
+            query: trimmed.to_owned(),
+            limit,
+            active_target: active_target.clone(),
+            open_files: open_files.clone(),
+            fallback_children_len,
+        };
+        if let Some(cached) = self.agent_panel.completion_file_cache.borrow().as_ref()
+            && cached.key == key
+        {
+            return cached.items.clone();
         }
 
-        let active_path = self.active_file().map(|f| self.agent_display_path(&f.path));
-        let query_lower = query.trim().to_ascii_lowercase();
-        let mut matches: Vec<(u8, bool, String)> = unique_files
-            .into_iter()
-            .filter_map(|path| {
-                fuzzy_match_score(&path, &query_lower).map(|score| (score, false, path))
-            })
-            .chain(unique_dirs.into_iter().filter_map(|path| {
-                fuzzy_match_score(&path, &query_lower).map(|score| (score, true, path))
-            }))
-            .collect();
+        let (dirs_only, needle) = crate::locator::parse_file_query(trimmed);
+        let mut pinned: Vec<(String, bool, bool)> = Vec::new();
+        let mut exclude_active: Option<&str> = None;
+        if !dirs_only && let Some((active_path, active_with_line)) = &active_target {
+            if let Some(with_line) = active_with_line
+                && (needle.is_empty()
+                    || crate::locator::match_path_query(with_line, trimmed).is_some())
+                && pinned.len() < limit
+            {
+                pinned.push((with_line.clone(), false, true));
+            }
+            if (needle.is_empty()
+                || crate::locator::match_path_query(active_path, trimmed).is_some())
+                && pinned.len() < limit
+            {
+                pinned.push((active_path.clone(), false, false));
+                exclude_active = Some(active_path.as_str());
+            }
+        }
 
-        matches.sort_by(|(score_a, dir_a, a), (score_b, dir_b, b)| {
-            let a_active = !dir_a && active_path.as_deref() == Some(a.as_str());
-            let b_active = !dir_b && active_path.as_deref() == Some(b.as_str());
-            b_active
-                .cmp(&a_active)
-                .then_with(|| score_b.cmp(score_a))
-                .then_with(|| {
-                    let a_prefix =
-                        !query_lower.is_empty() && a.to_ascii_lowercase().starts_with(&query_lower);
-                    let b_prefix =
-                        !query_lower.is_empty() && b.to_ascii_lowercase().starts_with(&query_lower);
-                    b_prefix
-                        .cmp(&a_prefix)
-                        .then_with(|| a.len().cmp(&b.len()))
-                        .then_with(|| dir_a.cmp(dir_b))
-                        .then_with(|| a.cmp(b))
-                })
+        let remaining = limit.saturating_sub(pinned.len());
+        let mut items = pinned;
+        if remaining > 0 {
+            let exclude_slice: Vec<&str> = exclude_active.into_iter().collect();
+            let hits = if let Some(catalog) = catalog.as_deref() {
+                crate::locator::rank_catalog_paths(
+                    catalog,
+                    &open_files,
+                    &[],
+                    &open_set,
+                    &exclude_slice,
+                    trimmed,
+                    remaining,
+                    true,
+                )
+            } else {
+                let (mut extra_files, extra_dirs) = self.collect_fallback_children();
+                extra_files.extend(open_files.iter().cloned());
+                crate::locator::rank_catalog_paths(
+                    &[],
+                    &extra_files,
+                    &extra_dirs,
+                    &open_set,
+                    &exclude_slice,
+                    trimmed,
+                    remaining,
+                    true,
+                )
+            };
+            items.extend(hits.into_iter().map(|hit| (hit.path, hit.is_dir, false)));
+        }
+
+        *self.agent_panel.completion_file_cache.borrow_mut() = Some(CompletionFileCache {
+            key,
+            items: items.clone(),
         });
-        matches.truncate(limit);
-        matches
-            .into_iter()
-            .map(|(_, is_dir, path)| (path, is_dir))
-            .collect()
+        items
     }
 
     pub(super) fn set_agent_file_picker_open(
@@ -369,90 +480,124 @@ impl Workspace {
                 state.set_value("", window, cx);
                 state.focus(window, cx);
             });
+            if self.locator_catalog_snapshot().is_none() {
+                self.ensure_locator_catalog_warm(window, cx);
+            }
+        } else {
+            self.agent_panel.file_picker_cache.borrow_mut().take();
         }
         cx.notify();
     }
 
-    fn collect_agent_file_picker_items(&self, cx: &App) -> Vec<(String, bool, bool)> {
+    pub(super) fn collect_agent_file_picker_items(&self, cx: &App) -> Vec<(String, bool, bool)> {
         let query = self
             .agent_panel
             .file_picker_filter
             .read(cx)
             .value()
             .trim()
-            .to_ascii_lowercase();
-        let mut open_paths = BTreeSet::new();
+            .to_owned();
+        let catalog = self.locator_catalog_snapshot();
+        let catalog_ptr = catalog
+            .as_ref()
+            .map_or(0, |c| std::sync::Arc::as_ptr(c) as *const () as usize);
+        let catalog_len = catalog.as_ref().map_or(0, |c| c.len());
+        let fallback_children_len = if catalog.is_none() {
+            self.repository
+                .as_ref()
+                .map_or(0, |repo| repo.children.values().map(Vec::len).sum())
+        } else {
+            0
+        };
+
+        let mut open_set = BTreeSet::new();
         for path in self.tabs.paths() {
             if !crate::workspace::untitled::is_untitled(path) {
-                open_paths.insert(self.agent_display_path(path));
+                open_set.insert(self.agent_display_path(path));
             }
         }
         if let Some(doc) = &self.doc {
-            open_paths.insert(self.agent_display_path(&doc.read(cx).path));
+            open_set.insert(self.agent_display_path(&doc.read(cx).path));
         }
-        let active_path = self
-            .active_file()
-            .map(|f| self.agent_display_path(&f.path))
-            .or_else(|| {
-                self.doc
-                    .as_ref()
-                    .map(|d| self.agent_display_path(&d.read(cx).path))
-            });
-
-        let mut unique_files = BTreeSet::new();
-        let mut unique_dirs = BTreeSet::new();
-        if let Some(repo) = &self.repository {
-            for entries in repo.children.values() {
-                for entry in entries {
-                    if entry.directory {
-                        if !entry.path.as_os_str().is_empty() {
-                            unique_dirs.insert(format!("{}/", entry.path.to_string_lossy()));
-                        }
-                    } else {
-                        unique_files.insert(entry.path.to_string_lossy().into_owned());
-                    }
-                }
-            }
-        }
-        for path in &self.agent_panel.repo_files_cache {
-            unique_files.insert(path.clone());
-        }
-        for dir in &self.agent_panel.repo_dirs_cache {
-            unique_dirs.insert(dir.clone());
-        }
-        for path in &open_paths {
-            unique_files.insert(path.clone());
-        }
-
-        let mut matches: Vec<(u8, bool, bool, String)> = unique_files
-            .into_iter()
-            .filter_map(|path| {
-                fuzzy_match_score(&path, &query).map(|score| {
-                    let is_open = open_paths.contains(&path);
-                    (score, is_open, false, path)
+        let open_paths_vec: Vec<String> = open_set.iter().cloned().collect();
+        let active_path = if self.view == WorkspaceView::Docs
+            && let Some(doc) = &self.doc
+        {
+            Some(self.agent_display_path(&doc.read(cx).path))
+        } else {
+            self.active_file()
+                .map(|f| self.agent_display_path(&f.path))
+                .or_else(|| {
+                    self.doc
+                        .as_ref()
+                        .map(|d| self.agent_display_path(&d.read(cx).path))
                 })
-            })
-            .chain(unique_dirs.into_iter().filter_map(|path| {
-                fuzzy_match_score(&path, &query).map(|score| (score, false, true, path))
-            }))
-            .collect();
+        };
 
-        matches.sort_by(|(sa, oa, da, a), (sb, ob, db, b)| {
-            let a_active = !da && active_path.as_deref() == Some(a.as_str());
-            let b_active = !db && active_path.as_deref() == Some(b.as_str());
-            b_active
-                .cmp(&a_active)
-                .then_with(|| ob.cmp(oa))
-                .then_with(|| sb.cmp(sa))
-                .then_with(|| da.cmp(db))
-                .then_with(|| a.len().cmp(&b.len()))
-                .then_with(|| a.cmp(b))
+        let key = FilePickerCacheKey {
+            catalog_ptr,
+            catalog_len,
+            query: query.clone(),
+            active_path: active_path.clone(),
+            open_paths: open_paths_vec.clone(),
+            fallback_children_len,
+        };
+        if let Some(cached) = self.agent_panel.file_picker_cache.borrow().as_ref()
+            && cached.key == key
+        {
+            return cached.items.clone();
+        }
+
+        let (dirs_only, needle) = crate::locator::parse_file_query(&query);
+        let mut items: Vec<(String, bool, bool)> = Vec::new();
+        let mut exclude_active: Option<&str> = None;
+        if !dirs_only
+            && let Some(active) = &active_path
+            && (needle.is_empty() || crate::locator::match_path_query(active, &query).is_some())
+        {
+            items.push((active.clone(), open_set.contains(active), false));
+            exclude_active = Some(active.as_str());
+        }
+
+        let remaining = MAX_FILE_PICKER_ITEMS.saturating_sub(items.len());
+        if remaining > 0 {
+            let exclude_slice: Vec<&str> = exclude_active.into_iter().collect();
+            let hits = if let Some(catalog) = catalog.as_deref() {
+                crate::locator::rank_catalog_paths(
+                    catalog,
+                    &open_paths_vec,
+                    &[],
+                    &open_set,
+                    &exclude_slice,
+                    &query,
+                    remaining,
+                    true,
+                )
+            } else {
+                let (mut extra_files, extra_dirs) = self.collect_fallback_children();
+                extra_files.extend(open_paths_vec.iter().cloned());
+                crate::locator::rank_catalog_paths(
+                    &[],
+                    &extra_files,
+                    &extra_dirs,
+                    &open_set,
+                    &exclude_slice,
+                    &query,
+                    remaining,
+                    true,
+                )
+            };
+            items.extend(
+                hits.into_iter()
+                    .map(|hit| (hit.path, hit.is_open, hit.is_dir)),
+            );
+        }
+
+        *self.agent_panel.file_picker_cache.borrow_mut() = Some(FilePickerCache {
+            key,
+            items: items.clone(),
         });
-        matches.truncate(MAX_FILE_PICKER_ITEMS);
-        matches
-            .into_iter()
-            .map(|(_, is_open, is_dir, path)| (path, is_open, is_dir))
-            .collect()
+        items
     }
 
     fn move_agent_file_picker_selection(
@@ -722,7 +867,7 @@ impl Workspace {
             .agent_panel
             .completion
             .as_ref()
-            .map(|s| self.collect_completion_candidates(s))
+            .map(|s| self.collect_completion_candidates(s, cx))
             .unwrap_or_default();
         if let Some(state) = &self.agent_panel.completion {
             let idx = state.selected_index.min(candidates.len().saturating_sub(1));
@@ -744,7 +889,7 @@ impl Workspace {
         let Some(state) = &self.agent_panel.completion else {
             return false;
         };
-        let count = self.collect_completion_candidates(state).len();
+        let count = self.collect_completion_candidates(state, cx).len();
         window.prevent_default();
         cx.stop_propagation();
         if count > 0
@@ -832,11 +977,9 @@ impl Workspace {
             CompletionCandidate::Command { name, .. } => format!("/{name} "),
             CompletionCandidate::Skill { name, .. } => format!("${name} "),
         };
-        let next = format!("{}{insertion}{}", &current[..start], &current[end..]);
-        let caret = start + insertion.len();
+        self.agent_panel.suppress_next_completion_update = true;
         self.agent_panel.composer_input.update(cx, |input, cx| {
-            input.set_value(next, window, cx);
-            input.set_selected_range(caret..caret, cx);
+            input.edit_ranges(&[(start..end, insertion)], window, cx);
             input.focus(window, cx);
         });
         cx.notify();
@@ -1386,7 +1529,7 @@ impl Workspace {
             .agent_panel
             .completion
             .as_ref()
-            .map(|state| self.collect_completion_candidates(state))
+            .map(|state| self.collect_completion_candidates(state, cx))
             .unwrap_or_default();
         let completion_selected = self
             .agent_panel
@@ -1498,9 +1641,15 @@ impl Workspace {
                         let selected = idx == completion_selected;
                         let chosen = candidate.clone();
                         let (row_icon, primary, hint, desc) = match candidate {
-                            CompletionCandidate::File { path, is_dir } => (
+                            CompletionCandidate::File {
+                                path,
+                                is_dir,
+                                has_line,
+                            } => (
                                 if is_dir {
                                     IconName::Folder
+                                } else if has_line {
+                                    IconName::Code
                                 } else {
                                     IconName::FileText
                                 },
@@ -1781,9 +1930,9 @@ impl Workspace {
                         }
                         "left" | "right" | "home" | "end" => {
                             let ws = cx.weak_entity();
-                            window.defer(cx, move |_, cx| {
+                            window.defer(cx, move |window, cx| {
                                 _ = ws.update(cx, |this, cx| {
-                                    this.update_composer_completion(cx);
+                                    this.update_composer_completion(window, cx);
                                     cx.notify();
                                 });
                             });
@@ -2199,9 +2348,9 @@ impl Workspace {
                                 cx.listener(|this, _, window, cx| {
                                     if this.agent_panel.completion.is_some() {
                                         let ws = cx.weak_entity();
-                                        window.defer(cx, move |_, cx| {
+                                        window.defer(cx, move |window, cx| {
                                             _ = ws.update(cx, |this, cx| {
-                                                this.update_composer_completion(cx);
+                                                this.update_composer_completion(window, cx);
                                                 cx.notify();
                                             });
                                         });
