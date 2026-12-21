@@ -22,6 +22,8 @@ mod text_view;
 mod utils;
 
 #[doc(hidden)]
+pub use editor_host::rendered_markdown_text;
+#[doc(hidden)]
 pub use format::html::html_ids;
 use gpui::{App, ElementId, IntoElement, RenderOnce, SharedString, Window};
 pub use inline_element::*;

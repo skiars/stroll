@@ -1602,7 +1602,7 @@ impl Workspace {
                 let reader = cx.new(|cx| {
                     let mut reader =
                         DocReader::new(root, path.clone(), document, None, workspace, window, cx);
-                    reader.set_find_history(this.file_find_history(), cx);
+                    reader.set_find_history(this.doc_find_history(), cx);
                     reader
                 });
                 let typography = this.config.current().docs;

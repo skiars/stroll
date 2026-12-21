@@ -336,7 +336,7 @@ impl Workspace {
                             let mut reader = DocReader::new(
                                 root, path, document, fragment, workspace, window, cx,
                             );
-                            reader.set_find_history(this.file_find_history(), cx);
+                            reader.set_find_history(this.doc_find_history(), cx);
                             reader.set_typography(typography, cx);
                             reader.set_outline_layout(
                                 this.outline_width,

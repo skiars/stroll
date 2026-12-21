@@ -12,7 +12,7 @@ use crate::input::clear_button;
 use crate::native_menu::NativeMenu;
 use crate::spinner::Spinner;
 use crate::touch_selection::{EditMenuItem, TouchSelectionOverlay};
-use crate::{ActiveTheme, Colorize, v_flex};
+use crate::{ActiveTheme, Colorize};
 use crate::{IconName, Size};
 use crate::{RoleOverride, Selectable, StyledExt, h_flex};
 use crate::{Sizable, StyleSized};
@@ -554,16 +554,19 @@ impl Input {
         search_panel: Option<AnyElement>,
         compact: bool,
     ) -> impl IntoElement {
-        v_flex()
+        div()
+            .relative()
             .size_full()
             .when(compact, |view| view.flex_1().min_w_0().overflow_hidden())
-            .children(search_panel)
             .child(
                 div()
                     .relative()
-                    .flex_1()
+                    .size_full()
                     .child(input_state.into_any_element()),
             )
+            .when_some(search_panel, |view, panel| {
+                view.child(div().absolute().top_0().left_0().right_0().child(panel))
+            })
     }
 }
 

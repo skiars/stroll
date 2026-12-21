@@ -66,6 +66,13 @@ pub trait SearchTarget: Sized + 'static {
     fn has_advanced_find(&self) -> bool {
         false
     }
+    fn supports_multiline_find(&self) -> bool {
+        false
+    }
+    fn supports_selection_scope(&self) -> bool {
+        false
+    }
+    fn set_search_bar_height(&mut self, _: Pixels, _: &mut Context<Self>) {}
     fn can_find_in_selection(&self) -> bool {
         false
     }
@@ -107,6 +114,18 @@ impl<M: InputModeKind> SearchTarget for InputBaseState<M> {
         InputBaseState::has_advanced_find(self)
     }
 
+    fn supports_multiline_find(&self) -> bool {
+        InputBaseState::has_advanced_find(self)
+    }
+
+    fn supports_selection_scope(&self) -> bool {
+        InputBaseState::has_advanced_find(self)
+    }
+
+    fn set_search_bar_height(&mut self, height: Pixels, cx: &mut Context<Self>) {
+        self.set_top_scroll_inset(height, cx);
+    }
+
     fn can_find_in_selection(&self) -> bool {
         InputBaseState::can_find_in_selection(self)
     }
@@ -143,12 +162,32 @@ impl<M: InputModeKind> SearchTarget for InputBaseState<M> {
 }
 
 impl SearchTarget for TextViewState {
+    fn has_advanced_find(&self) -> bool {
+        self.search_compiler().is_some()
+    }
+
     fn update_query(&mut self, query: &str, session: &mut SearchSession, cx: &mut Context<Self>) {
-        session.matcher.update_document(
-            Rope::from(self.rendered_text().as_str()),
-            query,
-            session.case_insensitive,
-        );
+        if session.query != query {
+            session.query = query.to_owned();
+        }
+        if query.is_empty() {
+            session
+                .matcher
+                .update_document(Rope::new(), "", session.case_insensitive);
+        } else if let Some(compiler) = self.search_compiler()
+            && (session.options.regex || session.options.whole_word)
+        {
+            let pattern = compiler(query, session.case_insensitive, session.options);
+            session
+                .matcher
+                .update_compiled_document(Rope::from(self.rendered_text().as_str()), pattern);
+        } else {
+            session.matcher.update_document(
+                Rope::from(self.rendered_text().as_str()),
+                query,
+                session.case_insensitive,
+            );
+        }
         paint_document_matches(self, session, cx);
     }
 
@@ -167,6 +206,15 @@ impl SearchTarget for TextViewState {
 
     fn focus_search_target(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.focus_handle().clone().focus(window, cx);
+    }
+
+    fn set_search_bar_height(&mut self, height: Pixels, cx: &mut Context<Self>) {
+        let reveal_margin = if height > px(0.) {
+            cx.theme().font_size * 3.0
+        } else {
+            px(0.)
+        };
+        self.set_top_scroll_inset(height, reveal_margin, cx);
     }
 }
 
@@ -345,9 +393,12 @@ pub struct SearchPanel<T: SearchTarget> {
     search_input: SearchField,
     replace_input: SearchField,
     advanced: bool,
+    multiline: bool,
+    selection_scope: bool,
     compact: bool,
     session: gpui_base::input::SearchSession,
     panel_width: Option<Pixels>,
+    panel_height: Option<Pixels>,
     history: Option<Rc<dyn SearchHistory<FindHistoryEntry>>>,
     history_cursor: SearchHistoryCursor<FindHistoryEntry>,
     history_changed: bool,
@@ -356,15 +407,36 @@ pub struct SearchPanel<T: SearchTarget> {
 }
 
 impl<T: SearchTarget> SearchPanel<T> {
-    pub(super) fn is_composing(&self, cx: &App) -> bool {
+    pub fn is_composing(&self, cx: &App) -> bool {
         self.search_input.is_composing(cx) || self.replace_input.is_composing(cx)
+    }
+
+    pub fn has_matches(&self) -> bool {
+        self.session.open && !self.session.matcher.is_empty()
+    }
+
+    pub fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_open() {
+            self.hide(window, cx);
+        } else {
+            cx.propagate();
+        }
     }
 
     pub(super) fn replace_mode(&self) -> bool {
         self.session.replace_mode
     }
 
+    fn estimated_height(replace_mode: bool, window: &Window) -> Pixels {
+        let rows = if replace_mode { 4. } else { 2. };
+        let chrome = if replace_mode { 21. } else { 17. };
+        window.rem_size() * rows + px(chrome)
+    }
+
     pub(super) fn sync_session(&mut self, session: &gpui_base::input::SearchSession) {
+        if !session.open {
+            self.panel_height = None;
+        }
         self.session = session.clone();
     }
 
@@ -394,8 +466,10 @@ impl<T: SearchTarget> SearchPanel<T> {
 
     fn build(target: Entity<T>, compact: bool, window: &mut Window, cx: &mut App) -> Entity<Self> {
         let advanced = compact || target.read(cx).has_advanced_find();
-        let search_input = SearchField::new(advanced && !compact, "Find…", window, cx);
-        let replace_input = SearchField::new(advanced && !compact, "Replace…", window, cx);
+        let multiline = !compact && target.read(cx).supports_multiline_find();
+        let selection_scope = !compact && target.read(cx).supports_selection_scope();
+        let search_input = SearchField::new(multiline, "Find…", window, cx);
+        let replace_input = SearchField::new(multiline, "Replace…", window, cx);
 
         cx.new(|cx| {
             let _subscriptions = vec![
@@ -408,9 +482,12 @@ impl<T: SearchTarget> SearchPanel<T> {
                 search_input,
                 replace_input,
                 advanced,
+                multiline,
+                selection_scope,
                 compact,
                 session: gpui_base::input::SearchSession::default(),
                 panel_width: None,
+                panel_height: None,
                 history: None,
                 history_cursor: SearchHistoryCursor::default(),
                 history_changed: false,
@@ -452,13 +529,13 @@ impl<T: SearchTarget> SearchPanel<T> {
     fn compatible_history(
         history: &dyn SearchHistory<FindHistoryEntry>,
         advanced: bool,
+        multiline: bool,
     ) -> Vec<FindHistoryEntry> {
         let mut entries = history.entries();
-        if !advanced {
-            entries.retain(|entry| {
-                !entry.regex && !entry.whole_word && !entry.query.contains(['\r', '\n'])
-            });
-        }
+        entries.retain(|entry| {
+            (advanced || (!entry.regex && !entry.whole_word))
+                && (multiline || !entry.query.contains(['\r', '\n']))
+        });
         entries
     }
 
@@ -506,10 +583,11 @@ impl<T: SearchTarget> SearchPanel<T> {
         }
         let current = self.history_entry(cx);
         let advanced = self.advanced;
+        let multiline = self.multiline;
         if let Some((entry, changed)) =
             self.history_cursor
                 .recall(previous, current, self.history_changed, || {
-                    Self::compatible_history(history.as_ref(), advanced)
+                    Self::compatible_history(history.as_ref(), advanced, multiline)
                 })
         {
             self.recall_history(entry, window, cx);
@@ -527,8 +605,12 @@ impl<T: SearchTarget> SearchPanel<T> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let mode_changed = self.session.replace_mode != replace_mode;
         self.session.open = true;
         self.session.replace_mode = replace_mode;
+        if mode_changed {
+            self.panel_height = None;
+        }
         if focus {
             // A field created during this frame can receive focus before its listener is active.
             self.search_input.focus(window, cx);
@@ -540,6 +622,15 @@ impl<T: SearchTarget> SearchPanel<T> {
             self.history_changed = false;
         }
         self.search_input.select_query(&selected_text, window, cx);
+
+        if !self.compact {
+            let height = self
+                .panel_height
+                .unwrap_or_else(|| Self::estimated_height(replace_mode, window));
+            _ = self.target.update(cx, |target, cx| {
+                target.set_search_bar_height(height, cx);
+            });
+        }
 
         // The `set_value` does not emit `InputEvent::Change`, so update the query
         // here to match the value of the search input.
@@ -589,7 +680,9 @@ impl<T: SearchTarget> SearchPanel<T> {
         self.history_cursor.reset();
         self.history_changed = false;
         self.session.open = false;
+        self.panel_height = None;
         _ = self.target.update(cx, |target, cx| {
+            target.set_search_bar_height(px(0.), cx);
             target.close_search(cx);
             if focus_editor {
                 target.focus_search_target(window, cx);
@@ -682,9 +775,16 @@ impl<T: SearchTarget> SearchPanel<T> {
 
         self.session.replace_mode = !self.session.replace_mode;
         let replace_mode = self.session.replace_mode;
-        _ = self
-            .target
-            .update(cx, |target, cx| target.set_replace_mode(replace_mode, cx));
+        if !self.compact {
+            self.panel_height = None;
+        }
+        let estimated = Self::estimated_height(replace_mode, window);
+        _ = self.target.update(cx, |target, cx| {
+            target.set_replace_mode(replace_mode, cx);
+            if !self.compact {
+                target.set_search_bar_height(estimated, cx);
+            }
+        });
         let focus_handle = if self.session.replace_mode {
             self.replace_input.focus_handle(cx)
         } else {
@@ -754,10 +854,6 @@ impl DocumentFind {
         }
     }
 
-    pub fn has_matches(&self) -> bool {
-        self.session.open && !self.session.matcher.is_empty()
-    }
-
     pub fn toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_open() {
             self.dismiss(window, cx);
@@ -798,18 +894,10 @@ impl DocumentFind {
         }
         true
     }
-
-    pub fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_open() {
-            self.hide(window, cx);
-        } else {
-            cx.propagate();
-        }
-    }
 }
 
 impl<T: SearchTarget> SearchPanel<T> {
-    pub(super) fn has_focus(&self, window: &Window, cx: &App) -> bool {
+    pub fn has_focus(&self, window: &Window, cx: &App) -> bool {
         self.search_input
             .focus_handle(cx)
             .contains_focused(window, cx)
@@ -1056,7 +1144,7 @@ impl<T: SearchTarget> Render for SearchPanel<T> {
         let side_padding = px(if self.compact { 6. } else { 8. });
         let count_chars = matcher.len().to_string().len() * 2 + 1;
         let count_width = icon_size * (count_chars as f32 * 0.62).max(3.3);
-        let selection_scope = self.advanced && !self.compact;
+        let selection_scope = self.selection_scope;
         let leading_buttons = u8::from(allow_replace) + u8::from(selection_scope);
         let before_navigation = count_width + (button_size + gap) * f32::from(leading_buttons);
         let expanded_width =
@@ -1127,10 +1215,35 @@ impl<T: SearchTarget> Render for SearchPanel<T> {
             .on_action(cx.listener(Self::on_action_select_all_matches))
             .on_prepaint({
                 let entity = cx.weak_entity();
-                move |bounds, _, cx| {
+                move |bounds, window, cx| {
+                    let width = bounds.size.width;
+                    let height = bounds.size.height;
                     _ = entity.update(cx, |panel, cx| {
-                        if panel.panel_width != Some(bounds.size.width) {
-                            panel.panel_width = Some(bounds.size.width);
+                        let width_changed = panel.panel_width != Some(width);
+                        if width_changed {
+                            panel.panel_width = Some(width);
+                        }
+                        if !panel.compact
+                            && panel
+                                .panel_height
+                                .is_none_or(|prev| (prev - height).abs() > px(0.5))
+                        {
+                            panel.panel_height = Some(height);
+                            let target = panel.target.clone();
+                            let panel_entity = entity.clone();
+                            window.defer(cx, move |_, cx| {
+                                if !panel_entity
+                                    .read_with(cx, |panel, _| panel.is_open())
+                                    .unwrap_or(false)
+                                {
+                                    return;
+                                }
+                                _ = target.update(cx, |target, cx| {
+                                    target.set_search_bar_height(height, cx);
+                                });
+                            });
+                        }
+                        if width_changed {
                             cx.notify();
                         }
                     });
@@ -1143,11 +1256,11 @@ impl<T: SearchTarget> Render for SearchPanel<T> {
             .gap(px(4.))
             .when(self.compact, |panel| {
                 crate::popup_material(panel.border_1().shadow_md(), cx)
+                    .rounded(cx.theme().radius.half())
             })
             .when(!self.compact, |panel| {
-                panel.bg(cx.theme().tokens.popover).border_b_1()
+                crate::popup_material(panel.border_b_1().shadow_md(), cx)
             })
-            .rounded(cx.theme().radius.half())
             .border_color(cx.theme().border)
             .child(
                 h_flex()

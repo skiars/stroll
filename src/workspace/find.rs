@@ -18,7 +18,7 @@ const BACKGROUND_SEARCH_BUDGET: Duration = Duration::from_secs(10);
 const LONG_LINE_SCAN_CHUNK_BYTES: usize = 512 * 1024;
 const LONG_LINE_SCAN_OVERLAP_BYTES: usize = 4 * 1024;
 
-pub(super) fn compile(
+pub(crate) fn compile(
     query: &str,
     case_insensitive: bool,
     options: SearchOptions,
@@ -1050,6 +1050,170 @@ mod tests {
             visual.update(|_, cx| {
                 assert_eq!(editor.read(cx).selection_endpoints().count(), 1);
             });
+        })
+    }
+
+    #[test]
+    fn editor_find_floats_over_content_with_top_inset_scroll_and_clearance() -> Result<()> {
+        let source = (0..120)
+            .map(|i| format!("line {i} marker_{i}\n"))
+            .collect::<String>();
+        with_file(&source, |visual, _, editor| {
+            let find = if cfg!(target_os = "macos") {
+                "cmd-f"
+            } else {
+                "ctrl-f"
+            };
+            let settle_frames = |visual: &mut VisualTestContext| {
+                for _ in 0..20 {
+                    visual.executor().advance_clock(Duration::from_millis(25));
+                    visual.run_until_parked();
+                    visual.update(|window, cx| {
+                        window.simulate_next_frame(cx);
+                        window.draw(cx).clear(cx);
+                    });
+                }
+            };
+            settle_frames(visual);
+
+            let initial_bounds = visual.update(|_, cx| editor.read(cx).input_bounds());
+            let initial_offset = visual.update(|_, cx| editor.read(cx).scroll_offset().y);
+            assert_eq!(initial_offset, px(0.));
+
+            // Opening at top floats over editor without shrinking it and animates down.
+            visual.simulate_keystrokes(find);
+            settle_frames(visual);
+            let bar_bounds = visual.debug_bounds("find-bar").expect("find bar rendered");
+            let open_bounds = visual.update(|_, cx| editor.read(cx).input_bounds());
+            assert_eq!(open_bounds.size.height, initial_bounds.size.height);
+            let open_offset = visual.update(|_, cx| editor.read(cx).scroll_offset().y);
+            assert!(
+                (open_offset - bar_bounds.size.height).abs() <= px(2.),
+                "opening at top should animate into positive top inset: offset={open_offset}, bar_height={}",
+                bar_bounds.size.height
+            );
+
+            // Jumping to line 0 leaves top clearance >= search bar height.
+            visual.simulate_input("marker_0");
+            settle_frames(visual);
+            let match_bounds = visual
+                .update(|_, cx| editor.read(cx).range_to_bounds(&(7..15)))
+                .expect("marker_0 bounds");
+            assert!(
+                match_bounds.top() >= bar_bounds.bottom() - px(1.),
+                "line 0 match must clear floating bar: match={match_bounds:?}, bar={bar_bounds:?}"
+            );
+
+            // Closing while in the top-inset region animates smoothly back to 0.
+            visual.simulate_keystrokes("escape");
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                window.simulate_next_frame(cx);
+                window.draw(cx).clear(cx);
+            });
+            let mut saw_mid = false;
+            for _ in 0..20 {
+                visual.executor().advance_clock(Duration::from_millis(20));
+                visual.run_until_parked();
+                let y = visual.update(|window, cx| {
+                    window.simulate_next_frame(cx);
+                    window.draw(cx).clear(cx);
+                    editor.read(cx).scroll_offset().y
+                });
+                if y > px(0.5) && y < bar_bounds.size.height - px(0.5) {
+                    saw_mid = true;
+                }
+            }
+            assert!(
+                saw_mid,
+                "closing editor find from top-inset region should animate smoothly"
+            );
+            let closed_offset = visual.update(|_, cx| editor.read(cx).scroll_offset().y);
+            assert!(
+                closed_offset.abs() <= px(1.),
+                "closing from top-inset region must return to 0, got {closed_offset}"
+            );
+
+            // Closing via Escape while focus is in the Editor must also reset inset and rebound.
+            visual.simulate_keystrokes(find);
+            settle_frames(visual);
+            let open_again = visual.update(|_, cx| editor.read(cx).scroll_offset().y);
+            assert!(open_again > px(20.));
+            visual.update(|window, cx| editor.update(cx, |ed, cx| ed.focus(window, cx)));
+            frame(visual);
+            visual.simulate_keystrokes("escape");
+            settle_frames(visual);
+            let escaped_offset = visual.update(|_, cx| editor.read(cx).scroll_offset().y);
+            assert!(
+                escaped_offset.abs() <= px(1.),
+                "Escape from editor focus must rebound top inset to 0, got {escaped_offset}"
+            );
+            // Negative space is cancelled: upward scroll wheel stays clamped at 0.
+            let editor_center = visual.update(|_, cx| editor.read(cx).input_bounds().center());
+            visual.simulate_event(gpui::ScrollEvent {
+                position: editor_center,
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(120.))),
+                ..Default::default()
+            });
+            settle_frames(visual);
+            let after_up = visual.update(|_, cx| editor.read(cx).scroll_offset().y);
+            assert!(
+                after_up <= px(0.5),
+                "upward scroll after close must stay clamped at 0, got {after_up}"
+            );
+
+            // Replace mode expands top inset at top and closes cleanly back to 0.
+            let replace = if cfg!(target_os = "macos") {
+                "cmd-shift-f"
+            } else {
+                "ctrl-h"
+            };
+            visual.simulate_keystrokes(replace);
+            settle_frames(visual);
+            let replace_bar = visual.debug_bounds("find-bar").expect("replace bar");
+            let replace_offset = visual.update(|_, cx| editor.read(cx).scroll_offset().y);
+            assert!(
+                (replace_offset - replace_bar.size.height).abs() <= px(2.),
+                "replace mode at top should expand inset: offset={replace_offset}, bar={replace_bar:?}"
+            );
+            // Interrupting close rebound mid-animation must not leave a stuck blank gap.
+            visual.simulate_keystrokes("escape");
+            visual.executor().advance_clock(Duration::from_millis(20));
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                window.simulate_next_frame(cx);
+                window.draw(cx).clear(cx);
+                editor.update(cx, |ed, _| ed.cancel_scroll_navigation());
+            });
+            settle_frames(visual);
+            let interrupted_offset = visual.update(|_, cx| editor.read(cx).scroll_offset().y);
+            assert!(
+                interrupted_offset.abs() <= px(1.),
+                "interrupting close rebound must clamp to 0, got {interrupted_offset}"
+            );
+
+            // Opening while scrolled down must NOT shift scroll_offset.y.
+            visual.update(|_, cx| {
+                editor.update(cx, |state, cx| {
+                    state.set_selected_range(
+                        source.find("marker_60").unwrap()..source.find("marker_60").unwrap(),
+                        cx,
+                    );
+                });
+            });
+            settle_frames(visual);
+            let scrolled_before = visual.update(|_, cx| editor.read(cx).scroll_offset().y);
+            assert!(
+                scrolled_before < px(-50.),
+                "expected editor scrolled down, got {scrolled_before}"
+            );
+            visual.simulate_keystrokes(find);
+            settle_frames(visual);
+            let scrolled_after = visual.update(|_, cx| editor.read(cx).scroll_offset().y);
+            assert!(
+                (scrolled_after - scrolled_before).abs() <= px(1.),
+                "opening floating find while scrolled down must not jump: before={scrolled_before}, after={scrolled_after}"
+            );
         })
     }
 }

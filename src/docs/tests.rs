@@ -3139,3 +3139,361 @@ fn graphic_render_failure_copies_quiet_source_and_render_error(cx: &mut TestAppC
     let copied_err = visual.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap());
     assert!(!copied_err.trim().is_empty());
 }
+
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn markdown_find_supports_whole_word_regex_invalid_pattern_and_narrow_options(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        crate::workspace::apply_theme(gpui_component::ThemeMode::Light, cx);
+    });
+    let source = "cat catalog scatter cat\n\nitem-123 item-abc item-456\n";
+    let (reader, visual) = cx.add_window_view(|window, cx| {
+        DocReader::new(
+            PathBuf::new(),
+            PathBuf::from("search.md"),
+            PreparedDocument::new(source.into()).unwrap(),
+            None,
+            WeakEntity::new_invalid(),
+            window,
+            cx,
+        )
+    });
+    visual.simulate_resize(size(px(800.), px(420.)));
+    let draw = |visual: &mut VisualTestContext| {
+        for _ in 0..3 {
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                window.simulate_next_frame(cx);
+                window.draw(cx).clear(cx);
+            });
+        }
+    };
+    draw(visual);
+    visual.update(|window, cx| reader.update(cx, |reader, cx| reader.find(window, cx)));
+    draw(visual);
+
+    // Substring match hits cat, catalog, scatter, cat.
+    visual.simulate_input("cat");
+    draw(visual);
+    let label = |visual: &mut VisualTestContext| {
+        visual.update(|_, cx| {
+            let search = reader.read(cx).search.read(cx);
+            search.has_matches()
+        })
+    };
+    assert!(label(visual));
+
+    // Toggle whole-word button.
+    let whole_word = visual
+        .debug_bounds("find-whole-word")
+        .expect("document find exposes whole-word button");
+    visual.simulate_click(whole_word.center(), gpui::Modifiers::none());
+    draw(visual);
+    assert!(label(visual));
+
+    // Verify whole-word excludes partial matches ("scatter" has 0 matches).
+    visual.update(|window, cx| {
+        let search = reader.read(cx).search.clone();
+        search.update(cx, |panel, cx| panel.open_with_query("atalo", window, cx));
+    });
+    draw(visual);
+    assert!(!label(visual));
+
+    // Enable regex and disable whole-word.
+    visual.simulate_click(whole_word.center(), gpui::Modifiers::none());
+    let regex = visual
+        .debug_bounds("find-regex")
+        .expect("document find exposes regex button");
+    visual.simulate_click(regex.center(), gpui::Modifiers::none());
+    visual.update(|window, cx| {
+        let search = reader.read(cx).search.clone();
+        search.update(cx, |panel, cx| {
+            panel.open_with_query(r"item-\d+", window, cx)
+        });
+    });
+    draw(visual);
+    assert!(label(visual));
+
+    // Invalid regex reports no matches without panicking.
+    visual.update(|window, cx| {
+        let search = reader.read(cx).search.clone();
+        search.update(cx, |panel, cx| {
+            panel.open_with_query("[unclosed", window, cx)
+        });
+    });
+    draw(visual);
+    assert!(!label(visual));
+
+    // Narrow viewport folds options into the `...` popover trigger.
+    visual.simulate_resize(size(px(260.), px(420.)));
+    draw(visual);
+    let trigger = visual
+        .debug_bounds("find-options-trigger")
+        .expect("narrow document find folds options into popover");
+    visual.simulate_click(trigger.center(), gpui::Modifiers::none());
+    draw(visual);
+    assert!(visual.debug_bounds("find-options-actions").is_some());
+}
+
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn markdown_find_floats_over_content_with_negative_top_scroll_and_clearance(
+    cx: &mut TestAppContext,
+) {
+    use std::time::Duration;
+
+    cx.update(|cx| {
+        cx.set_smooth_scrolling(true);
+        gpui_component::init(cx);
+        crate::workspace::apply_theme(gpui_component::ThemeMode::Light, cx);
+    });
+    let mut source = String::from("# Top Anchor\n\n");
+    for i in 0..80 {
+        source.push_str(&format!("Paragraph {i} body text with marker-{i}.\n\n"));
+    }
+    let (reader, visual) = cx.add_window_view(|window, cx| {
+        DocReader::new(
+            PathBuf::new(),
+            PathBuf::from("float.md"),
+            PreparedDocument::new(source).unwrap(),
+            None,
+            WeakEntity::new_invalid(),
+            window,
+            cx,
+        )
+    });
+    visual.simulate_resize(size(px(720.), px(360.)));
+    let settle_frames = |visual: &mut VisualTestContext| {
+        for _ in 0..20 {
+            visual.executor().advance_clock(Duration::from_millis(25));
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                window.simulate_next_frame(cx);
+                window.draw(cx).clear(cx);
+            });
+        }
+    };
+    settle_frames(visual);
+
+    let initial_viewport =
+        visual.update(|_, cx| reader.read(cx).text.read(cx).list_state().viewport_bounds());
+    let initial_scroll = visual.update(|_, cx| {
+        reader
+            .read(cx)
+            .text
+            .read(cx)
+            .list_state()
+            .logical_scroll_top()
+    });
+    assert_eq!(initial_scroll.item_ix, 0);
+    assert_eq!(initial_scroll.offset_in_item, px(0.));
+
+    // Opening at top floats without shrinking viewport and animates into negative region.
+    visual.update(|window, cx| reader.update(cx, |reader, cx| reader.find(window, cx)));
+    settle_frames(visual);
+    let open_viewport =
+        visual.update(|_, cx| reader.read(cx).text.read(cx).list_state().viewport_bounds());
+    let bar_bounds = visual.debug_bounds("find-bar").expect("find bar rendered");
+    assert_eq!(
+        open_viewport.size.height, initial_viewport.size.height,
+        "floating find bar must not shrink document viewport"
+    );
+    assert_eq!(bar_bounds.top(), open_viewport.top());
+    let top_after_open = visual.update(|_, cx| {
+        reader
+            .read(cx)
+            .text
+            .read(cx)
+            .list_state()
+            .logical_scroll_top()
+    });
+    assert!(
+        top_after_open.item_ix == 0
+            && top_after_open.offset_in_item < -bar_bounds.size.height + px(2.),
+        "opening at top must animate into negative top-inset region: top={top_after_open:?}, bar={bar_bounds:?}"
+    );
+
+    // Jumping to a match near the top clears the floating search bar height.
+    visual.simulate_input("Top Anchor");
+    settle_frames(visual);
+    let item0_bounds = visual.update(|_, cx| {
+        reader
+            .read(cx)
+            .text
+            .read(cx)
+            .list_state()
+            .bounds_for_item(0)
+            .unwrap()
+    });
+    assert!(
+        item0_bounds.top() >= bar_bounds.bottom() - px(1.),
+        "top match must clear floating bar: item0={item0_bounds:?}, bar={bar_bounds:?}"
+    );
+
+    // Closing while in negative region animates smoothly back to 0.
+    visual.update(|window, cx| {
+        let search = reader.read(cx).search.clone();
+        search.update(cx, |panel, cx| panel.dismiss(window, cx));
+    });
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.draw(cx).clear(cx);
+    });
+    let mut saw_mid = false;
+    let mut trace = Vec::new();
+    for _ in 0..20 {
+        visual.executor().advance_clock(Duration::from_millis(20));
+        visual.run_until_parked();
+        let top = visual.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.draw(cx).clear(cx);
+            reader
+                .read(cx)
+                .text
+                .read(cx)
+                .list_state()
+                .logical_scroll_top()
+        });
+        trace.push(top);
+        if top.item_ix == 0
+            && top.offset_in_item < -px(0.5)
+            && top.offset_in_item > -bar_bounds.size.height + px(0.5)
+        {
+            saw_mid = true;
+        }
+    }
+    assert!(
+        saw_mid,
+        "closing document find from negative region should animate smoothly (bar={bar_bounds:?}, trace={trace:?})"
+    );
+    let top_after_close = visual.update(|_, cx| {
+        reader
+            .read(cx)
+            .text
+            .read(cx)
+            .list_state()
+            .logical_scroll_top()
+    });
+    assert_eq!(top_after_close.item_ix, 0);
+    assert!(
+        top_after_close.offset_in_item.abs() <= px(1.),
+        "closing from negative region must return to 0, got {top_after_close:?}"
+    );
+    // Negative space is cancelled: upward scroll stays clamped at 0.
+    visual.update(|_, cx| {
+        let list = reader.read(cx).text.read(cx).list_state();
+        assert_eq!(list.top_inset(), px(0.));
+        list.scroll_by(px(-80.));
+    });
+    settle_frames(visual);
+    let after_up = visual.update(|_, cx| {
+        reader
+            .read(cx)
+            .text
+            .read(cx)
+            .list_state()
+            .logical_scroll_top()
+    });
+    assert_eq!(after_up.item_ix, 0);
+    assert!(
+        after_up.offset_in_item >= -px(0.5),
+        "upward scroll after close must stay clamped at 0, got {after_up:?}"
+    );
+
+    // Interrupting close rebound mid-animation must clamp cleanly to 0 with no stuck gap.
+    visual.update(|window, cx| reader.update(cx, |reader, cx| reader.find(window, cx)));
+    settle_frames(visual);
+    visual.update(|window, cx| {
+        let search = reader.read(cx).search.clone();
+        search.update(cx, |panel, cx| panel.dismiss(window, cx));
+    });
+    visual.executor().advance_clock(Duration::from_millis(20));
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.draw(cx).clear(cx);
+        reader
+            .read(cx)
+            .text
+            .read(cx)
+            .list_state()
+            .cancel_navigation();
+    });
+    settle_frames(visual);
+    let after_interrupt = visual.update(|_, cx| {
+        reader
+            .read(cx)
+            .text
+            .read(cx)
+            .list_state()
+            .logical_scroll_top()
+    });
+    assert_eq!(after_interrupt.item_ix, 0);
+    assert!(
+        after_interrupt.offset_in_item.abs() <= px(1.),
+        "interrupting close rebound must clamp to 0, got {after_interrupt:?}"
+    );
+
+    // Rapid open -> close before deferred prepaint settles leaves top_inset == 0 and offset == 0.
+    visual.update(|window, cx| {
+        reader.update(cx, |reader, cx| reader.find(window, cx));
+        let search = reader.read(cx).search.clone();
+        search.update(cx, |panel, cx| panel.dismiss(window, cx));
+    });
+    settle_frames(visual);
+    let (rapid_inset, rapid_top) = visual.update(|_, cx| {
+        let list = reader.read(cx).text.read(cx).list_state();
+        (list.top_inset(), list.logical_scroll_top())
+    });
+    assert_eq!(rapid_inset, px(0.));
+    assert_eq!(rapid_top.item_ix, 0);
+    assert!(
+        rapid_top.offset_in_item.abs() <= px(1.),
+        "rapid open->close must leave offset at 0, got {rapid_top:?}"
+    );
+
+    // Opening while scrolled down (with no matching query) must NOT jump scroll position.
+    visual.update(|_, cx| {
+        reader
+            .read(cx)
+            .text
+            .read(cx)
+            .list_state()
+            .scroll_to(gpui::ListOffset {
+                item_ix: 20,
+                offset_in_item: px(0.),
+            });
+    });
+    settle_frames(visual);
+    let scrolled_before = visual.update(|_, cx| {
+        reader
+            .read(cx)
+            .text
+            .read(cx)
+            .list_state()
+            .logical_scroll_top()
+    });
+    visual.update(|window, cx| {
+        let search = reader.read(cx).search.clone();
+        search.update(cx, |panel, cx| {
+            panel.open_with_query("no-such-match", window, cx)
+        });
+    });
+    settle_frames(visual);
+    let scrolled_after = visual.update(|_, cx| {
+        reader
+            .read(cx)
+            .text
+            .read(cx)
+            .list_state()
+            .logical_scroll_top()
+    });
+    assert_eq!(
+        scrolled_after, scrolled_before,
+        "opening floating find while scrolled down must not jump"
+    );
+}

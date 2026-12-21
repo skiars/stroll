@@ -678,8 +678,9 @@ fn clamp_vertical_scroll_offset(
     scroll_top: Pixels,
     scroll_height: Pixels,
     input_height: Pixels,
+    max_scroll_y: Pixels,
 ) -> Pixels {
-    scroll_top.clamp((input_height - scroll_height).min(px(0.)), px(0.))
+    scroll_top.clamp((input_height - scroll_height).min(px(0.)), max_scroll_y)
 }
 
 fn editor_gutter_bounds(
@@ -1122,14 +1123,21 @@ pub(super) fn reveal_row(
     row_top: Pixels,
     line_height: Pixels,
     viewport_height: Pixels,
+    top_inset: Pixels,
     edge_padding: Pixels,
+    max_scroll_y: Pixels,
 ) -> Pixels {
     let row_height = line_height.min(viewport_height);
     let bottom = edge_padding.max(row_height).min(viewport_height);
-    let top = edge_padding.min(viewport_height - bottom);
+    let top_clearance = if top_inset > px(0.) {
+        let extra = edge_padding.max(line_height * 2.);
+        (top_inset + extra).min((viewport_height - bottom).max(top_inset))
+    } else {
+        edge_padding.min(viewport_height - bottom)
+    };
     offset
-        .clamp(top - row_top, viewport_height - bottom - row_top)
-        .min(px(0.))
+        .clamp(top_clearance - row_top, viewport_height - bottom - row_top)
+        .min(max_scroll_y)
 }
 
 /// Pixel height of the empty area below the last line in the editor's
@@ -1540,7 +1548,9 @@ impl<M: InputModeKind> TextElement<M> {
             row_top + (line_height - caret_height) / 2.,
             caret_height,
             viewport_height,
+            state.top_scroll_inset,
             px(0.),
+            state.max_scroll_y(),
         );
         if y != offset.y {
             state.scroll_handle.set_offset(point(offset.x, y));
@@ -1629,6 +1639,8 @@ impl<M: InputModeKind> TextElement<M> {
         let (offset, affinity) = reveal.map_or((caret, state.cursor_line_end_affinity), |reveal| {
             (reveal.offset, reveal.line_end_affinity)
         });
+        let is_inset_only = projected.is_none() && reveal.is_none();
+        let dest_y = target.y;
         let revision = state.document_revision;
         let row_top = move |state: &InputBaseState<M>, height| {
             let row = state.display_map.offset_to_display_row(offset, affinity);
@@ -1644,7 +1656,7 @@ impl<M: InputModeKind> TextElement<M> {
                     viewport,
                     height,
                 );
-            clamp_vertical_scroll_offset(y, content, viewport)
+            clamp_vertical_scroll_offset(y, content, viewport, state.max_scroll_y())
         };
         let current = state.scroll_offset();
         let top = row_top(state, line_height);
@@ -1693,29 +1705,50 @@ impl<M: InputModeKind> TextElement<M> {
                         // The frame callback runs before prepaint can install the
                         // queued keyboard target. Sample this curve through the
                         // handoff so the new target can inherit its velocity.
-                        if state.document_revision != revision
-                            || (state.cursor() != caret
-                                && (projected.is_some() || !state.pending_scroll_navigation))
-                        {
+                        let revision_mismatch = state.document_revision != revision;
+                        let cursor_mismatch = state.cursor() != caret
+                            && (projected.is_some()
+                                || (!state.pending_scroll_navigation
+                                    && !(is_inset_only && dest_y <= state.top_scroll_inset)));
+                        if revision_mismatch || cursor_mismatch {
+                            state.top_scroll_inset_ceiling = px(0.);
+                            let current = state.scroll_handle.offset();
+                            if current.y > state.top_scroll_inset {
+                                state
+                                    .scroll_handle
+                                    .set_offset(point(current.x, state.top_scroll_inset));
+                            }
                             return None;
                         }
                         let current = state.scroll_offset();
                         let height = state.line_height().unwrap_or(line_height);
                         let viewport = state.input_bounds.size.height;
-                        let y = projected.map_or_else(
-                            || inset - row_top(state, height),
-                            |request| {
-                                Self::projected_scroll_offset(state, request, height, viewport).y
-                            },
-                        );
+                        let y = if is_inset_only {
+                            dest_y
+                        } else {
+                            projected.map_or_else(
+                                || inset - row_top(state, height),
+                                |request| {
+                                    Self::projected_scroll_offset(state, request, height, viewport)
+                                        .y
+                                },
+                            )
+                        };
                         let y = clamp_y(state, y, height, viewport);
                         let y = if next == target {
+                            state.top_scroll_inset_ceiling = px(0.);
                             y
                         } else if target.y == last.y {
                             current.y
                         } else {
                             current.y + (y - current.y) * ((next.y - last.y) / (target.y - last.y))
                         };
+                        if next != target && state.top_scroll_inset_ceiling > state.top_scroll_inset
+                        {
+                            state.top_scroll_inset_ceiling = state
+                                .top_scroll_inset_ceiling
+                                .min(y.max(state.top_scroll_inset));
+                        }
                         state.scroll_handle.set_offset(point(next.x, y));
                         state.navigation_y = next.y;
                         cx.notify();
@@ -1913,7 +1946,9 @@ impl<M: InputModeKind> TextElement<M> {
                             cursor_pos.y,
                             line_height,
                             bounds.size.height,
+                            state.top_scroll_inset,
                             top_bottom_margin,
+                            state.max_scroll_y(),
                         );
                         resize_reveal_owned = reveal_on_resize;
                     }
@@ -1926,10 +1961,10 @@ impl<M: InputModeKind> TextElement<M> {
                         }
                         if !auto_scrolling
                             && !navigating
-                            && scroll_offset.y + cursor_start.y < px(0.)
+                            && scroll_offset.y + cursor_start.y < state.top_scroll_inset
                         {
                             // selection start is out of top
-                            scroll_offset.y = -cursor_start.y;
+                            scroll_offset.y = state.top_scroll_inset - cursor_start.y;
                         }
                     } else if state.modal_head.is_none() && !edited {
                         // TODO: Consider to remove this part,
@@ -1940,10 +1975,10 @@ impl<M: InputModeKind> TextElement<M> {
                         }
                         if !auto_scrolling
                             && !navigating
-                            && scroll_offset.y + cursor_end.y <= px(0.)
+                            && scroll_offset.y + cursor_end.y <= state.top_scroll_inset
                         {
                             // selection end is out of top
-                            scroll_offset.y = -cursor_end.y;
+                            scroll_offset.y = state.top_scroll_inset - cursor_end.y;
                         }
                     }
                 }
@@ -2013,8 +2048,12 @@ impl<M: InputModeKind> TextElement<M> {
                 info.bounds.origin.x = info.bounds.origin.x.min(bounds.right() - CURSOR_WIDTH);
             }
         }
-        scroll_offset.y =
-            clamp_vertical_scroll_offset(scroll_offset.y, scroll_size.height, bounds.size.height);
+        scroll_offset.y = clamp_vertical_scroll_offset(
+            scroll_offset.y,
+            scroll_size.height,
+            bounds.size.height,
+            state.max_scroll_y(),
+        );
 
         bounds.origin = bounds.origin + scroll_offset;
 
@@ -2546,7 +2585,12 @@ impl<M: InputModeKind> TextElement<M> {
                 input_height,
                 line_height,
             );
-        scroll_top = clamp_vertical_scroll_offset(scroll_top, scroll_height, input_height);
+        scroll_top = clamp_vertical_scroll_offset(
+            scroll_top,
+            scroll_height,
+            input_height,
+            state.max_scroll_y(),
+        );
 
         let viewport_top =
             (-scroll_top - state.editor_paddings.top - px(state.overscroll.offset())).max(px(0.));
@@ -3192,7 +3236,8 @@ impl<M: InputModeKind> TextElement<M> {
             point(row_viewport.right(), row_viewport.bottom()),
         )
         .intersect(&content_mask);
-        let sticky_top = row_viewport.top().max(content_mask.top());
+        let sticky_top = (row_viewport.top() + self.state.read(cx).top_scroll_inset)
+            .max(content_mask.top());
         let viewport_bottom = viewport.bottom().min(content_mask.bottom());
         if width <= px(0.) || viewport_bottom <= sticky_top {
             return Vec::new();
@@ -6648,7 +6693,8 @@ impl<M: InputModeKind> Element for TextElement<M> {
             // Mirror update_scroll_offset's clamping with the fresh values,
             // so the stash matches what prepaint will publish.
             let state = self.state.read(cx);
-            let safe_y_range = (-scroll_size.height + input_bounds.size.height).min(px(0.))..px(0.);
+            let safe_y_range = (-scroll_size.height + input_bounds.size.height).min(px(0.))
+                ..state.max_scroll_y();
             scroll_offset.y = if state.is_single_line() {
                 px(0.)
             } else {
@@ -9841,20 +9887,28 @@ mod tests {
     #[test]
     fn test_vertical_scroll_offset_is_clamped_to_current_viewport() {
         assert_eq!(
-            clamp_vertical_scroll_offset(px(-260.), px(340.), px(160.)),
+            clamp_vertical_scroll_offset(px(-260.), px(340.), px(160.), px(0.)),
             px(-180.)
         );
         assert_eq!(
-            clamp_vertical_scroll_offset(px(-40.), px(340.), px(160.)),
+            clamp_vertical_scroll_offset(px(-40.), px(340.), px(160.), px(0.)),
             px(-40.)
         );
         assert_eq!(
-            clamp_vertical_scroll_offset(px(20.), px(340.), px(160.)),
+            clamp_vertical_scroll_offset(px(20.), px(340.), px(160.), px(0.)),
             px(0.)
         );
         assert_eq!(
-            clamp_vertical_scroll_offset(px(-40.), px(100.), px(160.)),
+            clamp_vertical_scroll_offset(px(-40.), px(100.), px(160.), px(0.)),
             px(0.)
+        );
+        assert_eq!(
+            clamp_vertical_scroll_offset(px(30.), px(340.), px(160.), px(48.)),
+            px(30.)
+        );
+        assert_eq!(
+            clamp_vertical_scroll_offset(px(64.), px(340.), px(160.), px(48.)),
+            px(48.)
         );
     }
 
@@ -10232,12 +10286,27 @@ mod tests {
                         line_height,
                     );
                     for previous in [px(-1500.), px(-1000.), px(0.)] {
-                        let offset =
-                            reveal_row(previous, row_top, line_height, viewport_height, padding);
+                        let offset = reveal_row(
+                            previous,
+                            row_top,
+                            line_height,
+                            viewport_height,
+                            px(0.),
+                            padding,
+                            px(0.),
+                        );
                         assert!(row_top + offset >= px(0.));
                         assert!(row_top + offset + line_height <= viewport_height);
                         assert_eq!(
-                            reveal_row(offset, row_top, line_height, viewport_height, padding),
+                            reveal_row(
+                                offset,
+                                row_top,
+                                line_height,
+                                viewport_height,
+                                px(0.),
+                                padding,
+                                px(0.),
+                            ),
                             offset,
                             "unchanged caret must not oscillate",
                         );
@@ -10249,11 +10318,81 @@ mod tests {
 
     #[test]
     fn undersized_row_reveal_aligns_the_start_without_oscillating() {
-        let offset = reveal_row(px(0.), px(80.), px(20.), px(10.), px(60.));
+        let offset = reveal_row(px(0.), px(80.), px(20.), px(10.), px(0.), px(60.), px(0.));
         assert_eq!(px(80.) + offset, px(0.));
         assert_eq!(
-            reveal_row(offset, px(80.), px(20.), px(10.), px(60.)),
+            reveal_row(offset, px(80.), px(20.), px(10.), px(0.), px(60.), px(0.)),
             offset
+        );
+    }
+
+    #[test]
+    fn reveal_row_clears_floating_top_inset_and_clamps_row_zero() {
+        let line_height = px(20.);
+        let top_inset = px(49.);
+        let edge_padding = px(10.);
+
+        // Row obscured by the floating bar scrolls down into top_inset + >= 2 lines clearance.
+        let obscured = reveal_row(
+            px(-20.),
+            px(40.),
+            line_height,
+            px(400.),
+            top_inset,
+            edge_padding,
+            top_inset,
+        );
+        assert_eq!(obscured, px(49.));
+        assert!(px(40.) + obscured >= top_inset + line_height * 2.);
+        assert_eq!(
+            reveal_row(
+                obscured,
+                px(40.),
+                line_height,
+                px(400.),
+                top_inset,
+                edge_padding,
+                top_inset,
+            ),
+            obscured,
+        );
+
+        // Row 0 clamps to max_scroll_y (top_inset) so it sits flush below the bar.
+        let row_zero = reveal_row(
+            px(0.),
+            px(0.),
+            line_height,
+            px(400.),
+            top_inset,
+            edge_padding,
+            top_inset,
+        );
+        assert_eq!(row_zero, top_inset);
+        assert_eq!(px(0.) + row_zero, top_inset);
+
+        // Revealing a row below the viewport never tucks its top beneath the bar.
+        let below = reveal_row(
+            px(0.),
+            px(500.),
+            line_height,
+            px(120.),
+            top_inset,
+            edge_padding,
+            top_inset,
+        );
+        assert!(px(500.) + below >= top_inset);
+        assert!(px(500.) + below + line_height <= px(120.));
+        assert_eq!(
+            reveal_row(
+                below,
+                px(500.),
+                line_height,
+                px(120.),
+                top_inset,
+                edge_padding,
+                top_inset,
+            ),
+            below,
         );
     }
 

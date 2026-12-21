@@ -60,6 +60,19 @@ pub fn parse_markdown(
     Ok(Arc::unwrap_or_clone(parsed.blocks))
 }
 
+/// Extract the plain rendered text of Markdown using the exact same parser
+/// [`TextViewState::rendered_text`](super::TextViewState::rendered_text) uses.
+#[doc(hidden)]
+pub fn rendered_markdown_text(source: &str, extensions: Arc<MarkdownExtensions>) -> String {
+    let mut cx = NodeContext {
+        markdown_extensions: extensions,
+        ..Default::default()
+    };
+    markdown::parse(source, &mut cx)
+        .map(|parsed| parsed.text().to_owned())
+        .unwrap_or_else(|_| source.replace("\r\n", "\n"))
+}
+
 /// What [`BlockNode::render`] needs besides the node: the text style, code
 /// highlighter and Markdown extensions.
 #[derive(Clone)]

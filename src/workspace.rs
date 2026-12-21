@@ -1410,6 +1410,15 @@ impl Workspace {
         )
     }
 
+    pub(in crate::workspace) fn doc_find_history(
+        &self,
+    ) -> Rc<dyn gpui_component::input::SearchHistory<gpui_component::input::FindHistoryEntry>> {
+        self.store.search_history(
+            self.repository.as_ref().map(|repo| repo.storage_key()),
+            "doc_find",
+        )
+    }
+
     pub(in crate::workspace) fn find(&self, window: &mut Window, cx: &mut Context<Self>) {
         if self.view == WorkspaceView::Git {
             if let Some(panel) = &self.git {

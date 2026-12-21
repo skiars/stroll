@@ -670,6 +670,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.search_session.matcher.cancel_async();
         self.search_session.close();
         self.take_search_focus_request();
+        self.set_top_scroll_inset(gpui::px(0.), cx);
         cx.notify();
     }
 

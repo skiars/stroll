@@ -700,7 +700,7 @@ impl Workspace {
                 })
                 .await;
             _ = this.update_in(cx, |this, window, cx| {
-                let find_history = this.file_find_history();
+                let find_history = this.doc_find_history();
                 let Some(preview) = this.editor_previews.markdown.get_mut(&key) else {
                     return;
                 };
@@ -1168,7 +1168,7 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn markdown_and_source_find_share_search_history() -> Result<()> {
+    fn markdown_and_source_find_use_independent_search_histories() -> Result<()> {
         let fixture = tempfile::tempdir()?;
         let mut cx = TestAppContext::build_with_text_system(
             TestDispatcher::new(0),
@@ -1215,11 +1215,8 @@ mod tests {
         };
         visual.simulate_keystrokes("alt-up");
         assert_eq!(copied(visual).as_deref(), Some("Beta"));
+        // Document history is independent of source history, so Up does not recall "Alpha".
         visual.simulate_keystrokes("up");
-        assert_eq!(copied(visual).as_deref(), Some("Alpha"));
-        visual.simulate_keystrokes("alt-down");
-        assert_eq!(copied(visual).as_deref(), Some("Alpha"));
-        visual.simulate_keystrokes("down");
         assert_eq!(copied(visual).as_deref(), Some("Beta"));
         visual.simulate_keystrokes("enter escape");
 
@@ -1230,7 +1227,7 @@ mod tests {
         visual.simulate_keystrokes("up");
         visual.update(|_, cx| {
             let editor = workspace.read(cx).active_file().unwrap().editor.read(cx);
-            assert_eq!(editor.search_session().query, "Beta");
+            assert_eq!(editor.search_session().query, "Alpha");
         });
         Ok(())
     }

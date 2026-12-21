@@ -330,6 +330,7 @@ pub struct TextViewState {
     /// The rendered text of `parsed_content`, built when first read.
     rendered_index: Arc<OnceLock<RenderedIndex>>,
     range_highlights: Option<Arc<RangeHighlightFrame>>,
+    search_compiler: Option<crate::input::SearchCompiler>,
     pub(super) pending_reveal: Option<PendingReveal>,
     pub(super) selection_revision: usize,
     synced_layout_revision: Option<usize>,
@@ -489,6 +490,7 @@ impl TextViewState {
             full_update_revision: initial_revision,
             rendered_index: Arc::default(),
             range_highlights: None,
+            search_compiler: None,
             pending_reveal: None,
             selection_revision: initial_revision,
             synced_layout_revision: None,
@@ -1140,6 +1142,32 @@ impl TextViewState {
         self.pending_reveal = Some(reveal);
         cx.notify();
         Ok(())
+    }
+
+    /// Opt in to advanced document Find (whole-word and regex) with the
+    /// application's query compiler.
+    pub fn set_search_compiler(&mut self, compiler: crate::input::SearchCompiler) {
+        self.search_compiler = Some(compiler);
+    }
+
+    /// Return the installed search compiler, if any.
+    pub fn search_compiler(&self) -> Option<crate::input::SearchCompiler> {
+        self.search_compiler
+    }
+
+    /// Reserve a negative-scroll region at the top of a scrollable view for a
+    /// floating overlay (such as a frosted search bar) plus extra breathing room
+    /// when revealing ranges near the top.
+    pub fn set_top_scroll_inset(
+        &mut self,
+        inset: Pixels,
+        reveal_margin: Pixels,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(list_state) = &self.list_state {
+            list_state.set_top_inset(inset, reveal_margin);
+            cx.notify();
+        }
     }
 
     /// Remove all range highlights.
