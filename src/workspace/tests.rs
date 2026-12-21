@@ -1671,6 +1671,85 @@ mod layout_tests {
     }
 
     #[::core::prelude::v1::test]
+    fn open_recent_menu_lists_files_before_repositories() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().canonicalize()?;
+        let repo = root.join("repo");
+        fs::create_dir(&repo)?;
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .arg(&repo)
+                .status()?
+                .success()
+        );
+        let note = root.join("note.md");
+        fs::write(&note, "recent note\n")?;
+
+        let store = Arc::new(Store::new(root.join("state"))?);
+        store.remember_repository(&Repository::open(&repo)?)?;
+        store.record_standalone_opened(&note)?;
+
+        let config = ConfigFile::load(Some(root.join("config.toml")));
+        let mut app = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            crate::test_support::text_system(true),
+        );
+        app.update(|cx| {
+            gpui_component::init(cx);
+            app_coordinator::AppCoordinator::init(store.clone(), config.clone(), cx);
+            app_menu::init(cx);
+        });
+        let mut workspace = None;
+        let (_, visual) = app.add_window_view(|window, cx| {
+            let view = cx
+                .new(|cx| Workspace::with_config(store, config, WorkspaceView::Editor, window, cx));
+            workspace = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workspace = workspace.unwrap();
+        visual.read(|cx| {
+            let menus = app_menu::build_app_menus_for_workspace(workspace.read(cx), cx);
+            let file_menu = menus
+                .iter()
+                .find(|m| m.name.as_ref() == rust_i18n::t!("menu.file").as_ref())
+                .expect("File menu");
+            let recent_submenu = file_menu
+                .items
+                .iter()
+                .find_map(|item| match item {
+                    gpui::MenuItem::Submenu(sub)
+                        if sub.name.as_ref() == rust_i18n::t!("menu.open_recent").as_ref() =>
+                    {
+                        Some(sub)
+                    }
+                    _ => None,
+                })
+                .expect("Open Recent submenu");
+            assert_eq!(recent_submenu.items.len(), 5);
+            assert!(matches!(
+                &recent_submenu.items[0],
+                gpui::MenuItem::Action { action, .. }
+                    if action.as_any().is::<app_menu::OpenRecentFile>()
+            ));
+            assert!(matches!(recent_submenu.items[1], gpui::MenuItem::Separator));
+            assert!(matches!(
+                &recent_submenu.items[2],
+                gpui::MenuItem::Action { action, .. }
+                    if action.as_any().is::<app_menu::OpenRecentRepository>()
+            ));
+            assert!(matches!(recent_submenu.items[3], gpui::MenuItem::Separator));
+            assert!(matches!(
+                &recent_submenu.items[4],
+                gpui::MenuItem::Action { action, .. }
+                    if action.as_any().is::<app_menu::ClearRecentItems>()
+            ));
+        });
+        Ok(())
+    }
+
+    #[::core::prelude::v1::test]
     fn shebang_dynamic_switching_and_overrides_in_extensionless_and_untitled_files() -> Result<()> {
         use crate::workspace::app_coordinator::AppCoordinator;
         let fixture = tempfile::tempdir()?;

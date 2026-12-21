@@ -577,22 +577,22 @@ fn build_recent_menu(cx: &App) -> Menu {
         .recent_standalone_files(RECENT_FILE_LIMIT)
         .unwrap_or_default();
 
+    for path in &recent_files {
+        items.push(
+            MenuItem::action(paths::display(path), OpenRecentFile(path.clone()))
+                .icon(menu_icon(IconName::FileText, "doc.text")),
+        );
+    }
+
+    if !recent_files.is_empty() && !recent_repos.is_empty() {
+        items.push(MenuItem::separator());
+    }
+
     for repo in &recent_repos {
         let label = paths::display(&repo.root);
         items.push(
             MenuItem::action(label, OpenRecentRepository(repo.root.clone()))
                 .icon(menu_icon(IconName::FolderGit2, "folder")),
-        );
-    }
-
-    if !recent_repos.is_empty() && !recent_files.is_empty() {
-        items.push(MenuItem::separator());
-    }
-
-    for path in &recent_files {
-        items.push(
-            MenuItem::action(paths::display(path), OpenRecentFile(path.clone()))
-                .icon(menu_icon(IconName::FileText, "doc.text")),
         );
     }
 
