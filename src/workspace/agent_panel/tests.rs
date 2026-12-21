@@ -74,6 +74,14 @@ fn wait(
     }
 }
 
+fn catalog_has_path(ws: &Workspace, target: &str, directory: bool) -> bool {
+    ws.locator_catalog_snapshot().is_some_and(|catalog| {
+        catalog.iter().any(|candidate| {
+            candidate.directory == directory && candidate.path == Path::new(target)
+        })
+    })
+}
+
 fn init_git_repo(root: &Path) -> Result<()> {
     ensure!(
         Command::new("git")
@@ -1655,16 +1663,9 @@ fn agent_panel_at_completion_enter_accepts_and_next_enter_sends() -> Result<()> 
         })
     })?;
 
-    // Wait until background repo file indexing populates `src/alpha.rs`
+    // Wait until background locator indexing populates `src/alpha.rs`
     wait(visual, "repo files indexed for @ completion", |visual| {
-        visual.update(|_, cx| {
-            workspace
-                .read(cx)
-                .agent_panel
-                .repo_files_cache
-                .iter()
-                .any(|p| p == "src/alpha.rs")
-        })
+        visual.update(|_, cx| catalog_has_path(workspace.read(cx), "src/alpha.rs", false))
     })?;
 
     let empty_before = visual
@@ -1712,7 +1713,7 @@ fn agent_panel_at_completion_enter_accepts_and_next_enter_sends() -> Result<()> 
         visual.debug_bounds("agent-at-completion-popup").is_none()
             && visual.update(|_, cx| {
                 let ws = workspace.read(cx);
-                ws.agent_panel.composer_input.read(cx).value().as_str() == "check src/lib.rs "
+                ws.agent_panel.composer_input.read(cx).value().as_str() == "check src/lib.rs:1 "
                     && ws.agent_panel.attachments.is_empty()
                     && ws.agent_panel.transcript.is_empty()
             })
@@ -1728,7 +1729,7 @@ fn agent_panel_at_completion_enter_accepts_and_next_enter_sends() -> Result<()> 
         visual.debug_bounds("agent-at-completion-popup").is_none()
             && visual.update(|_, cx| {
                 let ws = workspace.read(cx);
-                ws.agent_panel.composer_input.read(cx).value().as_str() == "check src/lib.rs @"
+                ws.agent_panel.composer_input.read(cx).value().as_str() == "check src/lib.rs:1 @"
                     && ws.agent_panel.transcript.is_empty()
             })
     })?;
@@ -1747,7 +1748,7 @@ fn agent_panel_at_completion_enter_accepts_and_next_enter_sends() -> Result<()> 
                 && visual.update(|_, cx| {
                     let ws = workspace.read(cx);
                     ws.agent_panel.composer_input.read(cx).value().as_str()
-                        == "check src/lib.rs src/alpha.rs "
+                        == "check src/lib.rs:1 src/alpha.rs "
                         && ws.agent_panel.attachments.is_empty()
                         && ws.agent_panel.transcript.is_empty()
                 })
@@ -5190,7 +5191,9 @@ fn agent_panel_acp_completions_actions_modes_permission_plan_edit_and_queue() ->
                     let ws = workspace.read(cx);
                     matches!(ws.agent_panel.run_state, AgentRunState::Idle)
                         && ws.agent_panel.snapshot.session_id.as_deref() == Some("acp-panel-1")
-                        && ws.agent_panel.repo_files_cache.len() > 8
+                        && ws
+                            .locator_catalog_snapshot()
+                            .is_some_and(|catalog| catalog.len() > 8)
                         && ws.agent_panel.available_commands.len() > 8
                         && ws.agent_panel.local_skills.len() > 8
                 })
@@ -8072,7 +8075,7 @@ fn agent_panel_preserves_draft_on_starting_and_rejected_prompt_plus_ui_polish() 
         workspace.update(cx, |this, cx| {
             this.session.agent_open = Some(true);
             this.agent_panel.test_sessions_env = Some(test_env);
-            this.refresh_agent_repo_files(window, cx);
+            this.ensure_locator_catalog_warm(window, cx);
             let h_bg = this.agent_panel.hub.insert(
                 project_key.clone(),
                 root.clone(),
@@ -8213,14 +8216,13 @@ fn agent_panel_preserves_draft_on_starting_and_rejected_prompt_plus_ui_polish() 
     })?;
 
     // 3. @file fuzzy matching: @apmod matches src/workspace/agent_panel/mod.rs.
-    wait(visual, "repo_files_cache indexed mod.rs", |visual| {
+    wait(visual, "locator catalog indexed mod.rs", |visual| {
         visual.update(|_, cx| {
-            workspace
-                .read(cx)
-                .agent_panel
-                .repo_files_cache
-                .iter()
-                .any(|p| p == "src/workspace/agent_panel/mod.rs")
+            catalog_has_path(
+                workspace.read(cx),
+                "src/workspace/agent_panel/mod.rs",
+                false,
+            )
         })
     })?;
     visual.update(|window, cx| {
@@ -9641,7 +9643,7 @@ fn attach_mock_acp_agent(
                 driver.clone(),
             );
             this.attach_agent_handle(handle, window, cx);
-            this.refresh_agent_repo_files(window, cx);
+            this.ensure_locator_catalog_warm(window, cx);
             this.focus_agent_composer(window, cx);
         });
     });
@@ -9677,11 +9679,8 @@ fn agent_panel_at_completion_cjk_email_dir_and_blur() -> Result<()> {
     wait(visual, "repo files and dirs indexed", |visual| {
         visual.update(|window, cx| {
             let ws = workspace.read(cx);
-            ws.agent_panel
-                .repo_files_cache
-                .iter()
-                .any(|p| p == "src/alpha.rs")
-                && ws.agent_panel.repo_dirs_cache.iter().any(|d| d == "src/")
+            catalog_has_path(ws, "src/alpha.rs", false)
+                && catalog_has_path(ws, "src", true)
                 && ws.agent_panel_focused(window, cx)
         })
     })?;
@@ -9725,9 +9724,9 @@ fn agent_panel_at_completion_cjk_email_dir_and_blur() -> Result<()> {
     let has_dir = visual.update(|_, cx| {
         workspace
             .read(cx)
-            .collect_agent_completion_paths("src", 10)
+            .collect_agent_completion_files("src", 10, cx)
             .iter()
-            .any(|(p, is_dir)| p == "src/" && *is_dir)
+            .any(|(p, is_dir, _)| p == "src/" && *is_dir)
     });
     assert!(has_dir, "src/ directory candidate should be indexed");
 
@@ -10566,14 +10565,7 @@ fn agent_panel_file_picker_search_history_and_bash_copy() -> Result<()> {
 
     wait(visual, "attach button and repo files ready", |visual| {
         visual.debug_bounds("agent-attach-file").is_some()
-            && visual.update(|_, cx| {
-                workspace
-                    .read(cx)
-                    .agent_panel
-                    .repo_files_cache
-                    .iter()
-                    .any(|p| p == "src/alpha.rs")
-            })
+            && visual.update(|_, cx| catalog_has_path(workspace.read(cx), "src/alpha.rs", false))
     })?;
 
     // 1. Searchable `+` file picker opens, filters, and attaches chosen file.
@@ -15812,11 +15804,7 @@ fn agent_panel_interaction_requested_does_not_steal_focus_from_completion_or_men
             let ws = workspace.read(cx);
             ws.agent_panel.active_handle.is_some()
                 && matches!(ws.agent_panel.run_state, AgentRunState::Idle)
-                && ws
-                    .agent_panel
-                    .repo_files_cache
-                    .iter()
-                    .any(|p| p == "src/lib.rs")
+                && catalog_has_path(ws, "src/lib.rs", false)
         })
     })?;
 
@@ -20347,6 +20335,1801 @@ fn agent_panel_usage_popover_hides_empty_breakdown_merges_and_reconciles_model_c
         assert_eq!(u.context_window, None);
         assert_eq!(u.context_percent, None);
     });
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_at_completion_active_file_line_and_selection_ordering() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(root.join("src/alpha.rs"), "pub fn alpha() {}\n")?;
+    fs::write(
+        root.join("src/lib.rs"),
+        "line one\nline two\nline three\nline four\nline five\n",
+    )?;
+    init_git_repo(&root)?;
+
+    let (app, workspace, handle) = setup_workspace(
+        &root,
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"acp\"\n[agent.profiles.acp]\nlabel = \"ACP\"\nprotocol = \"acp\"\ncommand = \"acp\"\n",
+        Some("src/lib.rs"),
+    )?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+    visual.update(|window, _| window.activate_window());
+    let (_driver, _, _) = attach_mock_acp_agent(visual, &workspace, &root);
+
+    wait(visual, "repo catalog ready", |visual| {
+        visual.update(|_, cx| catalog_has_path(workspace.read(cx), "src/alpha.rs", false))
+    })?;
+
+    // 1. No selection, cursor on line 3 -> #1 is `src/lib.rs:3`, #2 is `src/lib.rs`.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            let editor = this.active_file().unwrap().editor.clone();
+            editor.update(cx, |state, cx| {
+                let offset = "line one\nline two\n".len();
+                state.set_selected_range(offset..offset, cx);
+            });
+            this.focus_agent_composer(window, cx);
+        });
+    });
+    visual.simulate_input("@");
+    wait(visual, "@ completion popup open", |visual| {
+        visual.debug_bounds("agent-at-completion-popup").is_some()
+    })?;
+    visual.update(|_, cx| {
+        let items = workspace
+            .read(cx)
+            .collect_agent_completion_files("", 10, cx);
+        assert_eq!(items[0], ("src/lib.rs:3".into(), false, true));
+        assert_eq!(items[1], ("src/lib.rs".into(), false, false));
+        // Active file must not be duplicated in subsequent slots.
+        assert_eq!(
+            items.iter().filter(|(p, _, _)| p == "src/lib.rs").count(),
+            1
+        );
+    });
+    // Accepting #1 strips `@` and inserts `src/lib.rs:3 `.
+    visual.simulate_keystrokes("tab");
+    wait(visual, "accepted path:line", |visual| {
+        visual.debug_bounds("agent-at-completion-popup").is_none()
+            && visual.update(|_, cx| {
+                workspace
+                    .read(cx)
+                    .agent_panel
+                    .composer_input
+                    .read(cx)
+                    .value()
+                    .as_str()
+                    == "src/lib.rs:3 "
+            })
+    })?;
+
+    // Accepting #2 via Down + Tab strips `@` and inserts `src/lib.rs `.
+    visual.simulate_input("@");
+    wait(visual, "@ completion reopened", |visual| {
+        visual.debug_bounds("agent-at-completion-popup").is_some()
+    })?;
+    visual.simulate_keystrokes("down tab");
+    wait(visual, "accepted plain path", |visual| {
+        visual.debug_bounds("agent-at-completion-popup").is_none()
+            && visual.update(|_, cx| {
+                workspace
+                    .read(cx)
+                    .agent_panel
+                    .composer_input
+                    .read(cx)
+                    .value()
+                    .as_str()
+                    == "src/lib.rs:3 src/lib.rs "
+            })
+    })?;
+
+    // 2. Multi-line selection (lines 2..4) -> #1 is `src/lib.rs:2-4`, #2 is `src/lib.rs`.
+    visual.update(|_, cx| {
+        workspace.update(cx, |this, cx| {
+            let editor = this.active_file().unwrap().editor.clone();
+            editor.update(cx, |state, cx| {
+                let start = "line one\n".len();
+                let end = "line one\nline two\nline three\nline four".len();
+                state.set_selected_range(start..end, cx);
+            });
+        });
+    });
+    visual.update(|_, cx| {
+        let items = workspace
+            .read(cx)
+            .collect_agent_completion_files("", 10, cx);
+        assert_eq!(items[0], ("src/lib.rs:2-4".into(), false, true));
+        assert_eq!(items[1], ("src/lib.rs".into(), false, false));
+
+        // Matching query keeps pinned items on top.
+        let lib_items = workspace
+            .read(cx)
+            .collect_agent_completion_files("lib", 10, cx);
+        assert_eq!(lib_items[0], ("src/lib.rs:2-4".into(), false, true));
+        assert_eq!(lib_items[1], ("src/lib.rs".into(), false, false));
+
+        // Non-matching query does NOT force active file to #1.
+        let alpha_items = workspace
+            .read(cx)
+            .collect_agent_completion_files("alpha", 10, cx);
+        assert_eq!(alpha_items[0], ("src/alpha.rs".into(), false, false));
+    });
+
+    // 3. Single-line selection (line 2) -> #1 is `src/lib.rs:2` (not `2-2`), #2 is `src/lib.rs`.
+    visual.update(|_, cx| {
+        workspace.update(cx, |this, cx| {
+            let editor = this.active_file().unwrap().editor.clone();
+            editor.update(cx, |state, cx| {
+                let start = "line one\n".len();
+                let end = "line one\nline two".len();
+                state.set_selected_range(start..end, cx);
+            });
+        });
+    });
+    visual.update(|_, cx| {
+        let items = workspace
+            .read(cx)
+            .collect_agent_completion_files("", 10, cx);
+        assert_eq!(items[0], ("src/lib.rs:2".into(), false, true));
+        assert_eq!(items[1], ("src/lib.rs".into(), false, false));
+    });
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_file_pickers_share_locator_and_deprioritize_ignored_files() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(root.join("src"))?;
+    fs::create_dir_all(root.join("target/generated"))?;
+    fs::write(root.join(".gitignore"), "target/\n")?;
+    fs::write(root.join("src/lib.rs"), "pub fn lib() {}\n")?;
+    for i in 0..15 {
+        fs::write(
+            root.join(format!("target/generated/gen_{i:02}.rs")),
+            "pub fn gen() {}\n",
+        )?;
+    }
+    init_git_repo(&root)?;
+    fs::write(root.join("src/alpha.rs"), "pub fn alpha() {}\n")?;
+
+    let (app, workspace, handle) = setup_workspace(
+        &root,
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"acp\"\n[agent.profiles.acp]\nlabel = \"ACP\"\nprotocol = \"acp\"\ncommand = \"acp\"\n",
+        Some("src/lib.rs"),
+    )?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+    visual.update(|window, _| window.activate_window());
+    let (_driver, _, _) = attach_mock_acp_agent(visual, &workspace, &root);
+
+    wait(
+        visual,
+        "locator catalog ready with src/alpha.rs",
+        |visual| visual.update(|_, cx| catalog_has_path(workspace.read(cx), "src/alpha.rs", false)),
+    )?;
+
+    visual.update(|_, cx| {
+        let ws = workspace.read(cx);
+        let completion = ws.collect_agent_completion_files("", 10, cx);
+        let first_ignored = completion
+            .iter()
+            .position(|(p, _, _)| p.starts_with("target/"));
+        let alpha_pos = completion
+            .iter()
+            .position(|(p, is_dir, _)| p == "src/alpha.rs" && !is_dir)
+            .expect(
+                "tracked/visible source files must not be crowded out by ignored target/ files",
+            );
+        if let Some(first_ignored) = first_ignored {
+            assert!(
+                alpha_pos < first_ignored,
+                "tracked/visible source files must outrank ignored target/ files: {completion:?}"
+            );
+        }
+
+        let picker = ws.collect_agent_file_picker_items(cx);
+        assert_eq!(picker[0].0, "src/lib.rs");
+        assert!(picker[0].1, "active file should be marked open");
+        assert!(
+            picker.iter().any(|(p, _, _)| p == "src/alpha.rs"),
+            "file picker should include visible source file"
+        );
+    });
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_docs_view_pins_doc_and_ranks_open_files_first() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(root.join("src"))?;
+    fs::create_dir_all(root.join("docs"))?;
+    fs::write(root.join("README.md"), "# Readme\n")?;
+    fs::write(root.join("src/lib.rs"), "pub fn lib() {}\n")?;
+    fs::write(root.join("src/other.rs"), "pub fn other() {}\n")?;
+    fs::write(root.join("docs/guide.md"), "# Guide\n")?;
+    fs::write(root.join("docs/a_note_lib.md"), "# Note lib\n")?;
+    init_git_repo(&root)?;
+
+    let (app, workspace, handle) = setup_workspace(
+        &root,
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"acp\"\n[agent.profiles.acp]\nlabel = \"ACP\"\nprotocol = \"acp\"\ncommand = \"acp\"\n",
+        Some("src/lib.rs"),
+    )?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+    visual.update(|window, _| window.activate_window());
+    let (_driver, _, _) = attach_mock_acp_agent(visual, &workspace, &root);
+
+    wait(visual, "repo catalog ready", |visual| {
+        visual.update(|_, cx| catalog_has_path(workspace.read(cx), "docs/a_note_lib.md", false))
+    })?;
+
+    // Switch to Docs view with README.md loaded while src/lib.rs remains open in an editor tab.
+    visual.simulate_keystrokes("ctrl-1");
+    wait(visual, "docs view with README.md open", |visual| {
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            ws.view == WorkspaceView::Docs
+                && ws
+                    .doc
+                    .as_ref()
+                    .is_some_and(|doc| doc.read(cx).path == Path::new("README.md"))
+        })
+    })?;
+
+    visual.update(|_, cx| {
+        let ws = workspace.read(cx);
+        let items = ws.collect_agent_completion_files("", 10, cx);
+        assert_eq!(items[0], ("README.md".into(), false, false));
+        assert_eq!(items.iter().filter(|(p, _, _)| p == "README.md").count(), 1);
+        let lib_pos = items
+            .iter()
+            .position(|(p, _, _)| p == "src/lib.rs")
+            .expect("open editor tab must remain in docs view @ completion list");
+        let other_pos = items
+            .iter()
+            .position(|(p, _, _)| p == "src/other.rs")
+            .expect("non-open file must be present");
+        assert!(
+            lib_pos < other_pos,
+            "open editor tab should outrank non-open files in docs view: {items:?}"
+        );
+
+        // Searching ranks open items (editor tab `src/lib.rs`) ahead of non-open matches.
+        let search_items = ws.collect_agent_completion_files("lib", 10, cx);
+        assert_eq!(search_items[0], ("src/lib.rs".into(), false, false));
+
+        // File picker in Docs view also pins the current doc and keeps editor tabs open.
+        let picker = ws.collect_agent_file_picker_items(cx);
+        assert_eq!(picker[0].0, "README.md");
+        assert!(picker[0].1, "active doc should be marked open");
+        assert!(
+            picker.iter().any(|(p, open, _)| p == "src/lib.rs" && *open),
+            "editor tab should remain marked open in file picker"
+        );
+    });
+
+    // Switching back to Editor view pins the editor tab with its line number again.
+    visual.update(|_, cx| {
+        workspace.update(cx, |this, cx| {
+            this.view = WorkspaceView::Editor;
+            cx.notify();
+        });
+    });
+    visual.update(|_, cx| {
+        let ws = workspace.read(cx);
+        let items = ws.collect_agent_completion_files("", 10, cx);
+        assert_eq!(items[0], ("src/lib.rs:1".into(), false, true));
+        assert_eq!(items[1], ("src/lib.rs".into(), false, false));
+        let readme_pos = items
+            .iter()
+            .position(|(p, _, _)| p == "README.md")
+            .expect("open doc must remain in editor view @ completion list");
+        let other_pos = items
+            .iter()
+            .position(|(p, _, _)| p == "src/other.rs")
+            .expect("non-open file must be present");
+        assert!(
+            readme_pos < other_pos,
+            "open doc should outrank non-open files in editor view: {items:?}"
+        );
+    });
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_find_triggers_options_and_excludes_collapsible_content() -> Result<()> {
+    use crate::agent::protocol::{AssistantBlock, ToolCallStatus, TranscriptItem};
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(root.join("src/lib.rs"), "pub fn lib() {}\n")?;
+    init_git_repo(&root)?;
+
+    let (app, workspace, handle) = setup_workspace(
+        &root,
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"acp\"\n[agent.profiles.acp]\nlabel = \"ACP\"\nprotocol = \"acp\"\ncommand = \"acp\"\n",
+        Some("src/lib.rs"),
+    )?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+    visual.update(|window, _| window.activate_window());
+    let (driver, _, _) = attach_mock_acp_agent(visual, &workspace, &root);
+
+    driver.emit(AgentEvent::MessageStarted {
+        item: TranscriptItem::User {
+            id: "u1".into(),
+            text: "Find target alphaToken and cat catalog".into(),
+            timestamp_ms: None,
+        },
+    });
+    driver.emit(AgentEvent::MessageStarted {
+        item: TranscriptItem::Assistant {
+            id: "a1".into(),
+            blocks: vec![
+                AssistantBlock::Thinking {
+                    thinking: "hiddenThinkNeedle alphaToken".into(),
+                    redacted: false,
+                },
+                AssistantBlock::ToolCall {
+                    id: "tc1".into(),
+                    name: "read".into(),
+                    arguments: serde_json::json!({"path": "hiddenToolNeedle"}),
+                    arguments_raw: "hiddenToolNeedle".into(),
+                    status: ToolCallStatus::Completed,
+                    partial_output: None,
+                    output: Some("hiddenToolOutput alphaToken".into()),
+                    is_error: false,
+                    duration_ms: Some(1),
+                    repo_paths: vec![],
+                },
+                AssistantBlock::Text {
+                    text: "Visible **alphaToken** item-100 item-200".into(),
+                },
+            ],
+            model: None,
+            provider: None,
+            usage: None,
+            stop_reason: None,
+            error_message: Some("errorNeedle".into()),
+            streaming: false,
+            timestamp_ms: None,
+        },
+    });
+    driver.emit(AgentEvent::AgentSettled { aborted: false });
+
+    wait(visual, "agent messages rendered", |visual| {
+        visual.update(|_, cx| {
+            workspace
+                .read(cx)
+                .agent_panel
+                .transcript_view
+                .read(cx)
+                .rows
+                .len()
+                >= 2
+        })
+    })?;
+
+    // Open via Ctrl/Cmd+F from composer.
+    let find = if cfg!(target_os = "macos") {
+        "cmd-f"
+    } else {
+        "ctrl-f"
+    };
+    visual.simulate_keystrokes(find);
+    frame(visual);
+    assert!(
+        visual.debug_bounds("find-bar").is_some(),
+        "Ctrl/Cmd+F from composer should open Agent search bar"
+    );
+
+    // Query matches non-collapsible rows (user + assistant text + assistant error).
+    visual.simulate_input("alphaToken");
+    frame(visual);
+    visual.update(|_, cx| {
+        let tv = workspace.read(cx).agent_panel.transcript_view.read(cx);
+        assert_eq!(
+            tv.search_match_count(),
+            2,
+            "alphaToken must match only user and assistant text, not thinking/tool call"
+        );
+        assert!(tv.search_active_row().is_some());
+    });
+
+    // Collapsible thinking & tool call content must be excluded even when searched directly.
+    visual.update(|window, cx| {
+        let panel = workspace
+            .read(cx)
+            .agent_panel
+            .transcript_view
+            .read(cx)
+            .search_panel()
+            .unwrap();
+        panel.update(cx, |p, cx| {
+            p.open_with_query("hiddenThinkNeedle", window, cx)
+        });
+    });
+    frame(visual);
+    visual.update(|_, cx| {
+        assert_eq!(
+            workspace
+                .read(cx)
+                .agent_panel
+                .transcript_view
+                .read(cx)
+                .search_match_count(),
+            0
+        );
+    });
+    visual.update(|window, cx| {
+        let sp = workspace
+            .read(cx)
+            .agent_panel
+            .transcript_view
+            .read(cx)
+            .search_panel()
+            .unwrap();
+        sp.update(cx, |p, cx| {
+            p.open_with_query("hiddenToolOutput", window, cx)
+        });
+    });
+    frame(visual);
+    visual.update(|_, cx| {
+        assert_eq!(
+            workspace
+                .read(cx)
+                .agent_panel
+                .transcript_view
+                .read(cx)
+                .search_match_count(),
+            0
+        );
+    });
+
+    // Error text IS searchable.
+    visual.update(|window, cx| {
+        let sp = workspace
+            .read(cx)
+            .agent_panel
+            .transcript_view
+            .read(cx)
+            .search_panel()
+            .unwrap();
+        sp.update(cx, |p, cx| p.open_with_query("errorNeedle", window, cx));
+    });
+    frame(visual);
+    visual.update(|_, cx| {
+        assert_eq!(
+            workspace
+                .read(cx)
+                .agent_panel
+                .transcript_view
+                .read(cx)
+                .search_match_count(),
+            1
+        );
+    });
+
+    // Whole Word & Regex matching.
+    visual.update(|window, cx| {
+        let sp = workspace
+            .read(cx)
+            .agent_panel
+            .transcript_view
+            .read(cx)
+            .search_panel()
+            .unwrap();
+        sp.update(cx, |p, cx| p.open_with_query("cat", window, cx));
+    });
+    frame(visual);
+    visual.update(|_, cx| {
+        assert_eq!(
+            workspace
+                .read(cx)
+                .agent_panel
+                .transcript_view
+                .read(cx)
+                .search_match_count(),
+            2
+        );
+    });
+    let whole_word = visual
+        .debug_bounds("find-whole-word")
+        .or_else(|| {
+            visual.debug_bounds("find-options-trigger").map(|trigger| {
+                visual.simulate_click(trigger.center(), Modifiers::none());
+                frame(visual);
+                visual.debug_bounds("find-whole-word").unwrap()
+            })
+        })
+        .expect("whole-word option available");
+    visual.simulate_click(whole_word.center(), Modifiers::none());
+    frame(visual);
+    visual.update(|_, cx| {
+        assert_eq!(
+            workspace
+                .read(cx)
+                .agent_panel
+                .transcript_view
+                .read(cx)
+                .search_match_count(),
+            1
+        );
+    });
+    visual.simulate_click(whole_word.center(), Modifiers::none());
+    let regex = visual
+        .debug_bounds("find-regex")
+        .expect("regex option available");
+    visual.simulate_click(regex.center(), Modifiers::none());
+    visual.update(|window, cx| {
+        let sp = workspace
+            .read(cx)
+            .agent_panel
+            .transcript_view
+            .read(cx)
+            .search_panel()
+            .unwrap();
+        sp.update(cx, |p, cx| p.open_with_query(r"item-\d+", window, cx));
+    });
+    frame(visual);
+    visual.update(|_, cx| {
+        assert_eq!(
+            workspace
+                .read(cx)
+                .agent_panel
+                .transcript_view
+                .read(cx)
+                .search_match_count(),
+            2
+        );
+    });
+
+    // No standalone search icon button in header; search lives in the `...` session actions menu.
+    assert!(
+        visual.debug_bounds("agent-find-toggle").is_none(),
+        "agent header must not render a standalone agent-find-toggle button"
+    );
+    visual.simulate_keystrokes("escape");
+    frame(visual);
+    assert!(visual.debug_bounds("find-bar").is_none());
+
+    let actions = visual
+        .debug_bounds("agent-session-actions")
+        .expect("agent-session-actions ellipsis button rendered");
+    visual.simulate_click(actions.center(), Modifiers::none());
+    wait(visual, "session actions menu open for find", |visual| {
+        visual.debug_bounds("popup-menu-surface").is_some()
+    })?;
+    // Default capabilities with no session_id: [Rename, Find in conversation, Restart].
+    visual.simulate_keystrokes("down down enter");
+    wait(visual, "find bar opened from ellipsis menu", |visual| {
+        visual.debug_bounds("find-bar").is_some()
+            && visual.update(|window, cx| {
+                workspace
+                    .read(cx)
+                    .agent_panel
+                    .transcript_view
+                    .read(cx)
+                    .search_has_focus(window, cx)
+            })
+    })?;
+
+    // Non-composer Ctrl/Cmd+F: clicking header, body, or a card that stops propagation
+    // must move focus into AgentThread so Ctrl/Cmd+F opens Agent search (not Editor/Doc search).
+    let focus_editor = |visual: &mut VisualTestContext| {
+        visual.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.active_file()
+                    .unwrap()
+                    .editor
+                    .clone()
+                    .update(cx, |ed, cx| ed.focus(window, cx));
+            });
+        });
+        frame(visual);
+    };
+    let close_agent_find = |visual: &mut VisualTestContext| {
+        visual.update(|window, cx| {
+            let tv = workspace.read(cx).agent_panel.transcript_view.clone();
+            super::AgentTranscriptView::dismiss_find(&tv, window, cx);
+        });
+        frame(visual);
+        assert!(visual.debug_bounds("find-bar").is_none());
+    };
+
+    // 1. Clicking empty area of Agent header while focus is in Editor (clear of resize divider).
+    close_agent_find(visual);
+    focus_editor(visual);
+    let header_bounds = visual.debug_bounds("agent-header").expect("agent header");
+    visual.simulate_click(
+        point(header_bounds.left() + px(8.), header_bounds.top() + px(3.)),
+        Modifiers::none(),
+    );
+    frame(visual);
+    visual.simulate_keystrokes(find);
+    frame(visual);
+    visual.update(|window, cx| {
+        let ws = workspace.read(cx);
+        let panel_contains = ws.agent_panel.panel_focus.contains_focused(window, cx);
+        let transcript_focused = ws.agent_panel.transcript_focus.is_focused(window);
+        let editor_open = ws.active_file().unwrap().editor.read(cx).search_session().open;
+        let agent_open = ws.agent_panel.transcript_view.read(cx).search_is_open(cx);
+        let focused = window.focused(cx).is_some();
+        let editor_focused = ws
+            .active_file()
+            .unwrap()
+            .editor
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+        let ctx = window.context_stack();
+        assert!(
+            agent_open,
+            "agent_open={agent_open} editor_open={editor_open} panel_contains={panel_contains} transcript_focused={transcript_focused} editor_focused={editor_focused} focused={focused:?} ctx={ctx:?}"
+        );
+        assert!(!editor_open);
+    });
+
+    // 2. Clicking `#agent-body-region` / message row while focus is in Editor.
+    close_agent_find(visual);
+    focus_editor(visual);
+    let body_bounds = visual
+        .debug_bounds("agent-body-region")
+        .expect("agent body region");
+    visual.simulate_click(body_bounds.center(), Modifiers::none());
+    frame(visual);
+    visual.simulate_keystrokes(find);
+    frame(visual);
+    visual.update(|window, cx| {
+        let ws = workspace.read(cx);
+        let panel_contains = ws.agent_panel.panel_focus.contains_focused(window, cx);
+        let transcript_focused = ws.agent_panel.transcript_focus.is_focused(window);
+        let editor_open = ws.active_file().unwrap().editor.read(cx).search_session().open;
+        let agent_open = ws.agent_panel.transcript_view.read(cx).search_is_open(cx);
+        let focused = window.focused(cx).is_some();
+        let editor_focused = ws
+            .active_file()
+            .unwrap()
+            .editor
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+        let ctx = window.context_stack();
+        assert!(
+            agent_open,
+            "agent_open={agent_open} editor_open={editor_open} panel_contains={panel_contains} transcript_focused={transcript_focused} editor_focused={editor_focused} focused={focused:?} ctx={ctx:?}"
+        );
+        assert!(!editor_open);
+    });
+
+    // 3. Clicking a card/row that stops propagation on mouse down while focus is in Editor.
+    close_agent_find(visual);
+    focus_editor(visual);
+    let card_bounds = visual
+        .update(|_, cx| {
+            let tv = workspace.read(cx).agent_panel.transcript_view.read(cx);
+            (0..tv.rows.len()).find_map(|i| {
+                let row = &tv.rows[i];
+                if matches!(
+                    row,
+                    super::transcript_view::TranscriptRow::TurnStepsSummary { .. }
+                        | super::transcript_view::TranscriptRow::AssistantThinking { .. }
+                        | super::transcript_view::TranscriptRow::AssistantToolCall { .. }
+                ) {
+                    tv.list_state.bounds_for_item(i)
+                } else {
+                    None
+                }
+            })
+        })
+        .expect("collapsible card row visible");
+    visual.simulate_click(card_bounds.center(), Modifiers::none());
+    frame(visual);
+    visual.simulate_keystrokes(find);
+    frame(visual);
+    visual.update(|window, cx| {
+        let ws = workspace.read(cx);
+        let panel_contains = ws.agent_panel.panel_focus.contains_focused(window, cx);
+        let transcript_focused = ws.agent_panel.transcript_focus.is_focused(window);
+        let editor_open = ws.active_file().unwrap().editor.read(cx).search_session().open;
+        let agent_open = ws.agent_panel.transcript_view.read(cx).search_is_open(cx);
+        let focused = window.focused(cx).is_some();
+        let editor_focused = ws
+            .active_file()
+            .unwrap()
+            .editor
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+        let ctx = window.context_stack();
+        assert!(
+            agent_open,
+            "agent_open={agent_open} editor_open={editor_open} panel_contains={panel_contains} transcript_focused={transcript_focused} editor_focused={editor_focused} focused={focused:?} ctx={ctx:?}"
+        );
+        assert!(!editor_open);
+    });
+
+    // 4. In Docs view (Workspace has `Reader` context), Ctrl/Cmd+F in Agent opens Agent search.
+    close_agent_find(visual);
+    visual.update(|window, cx| {
+        workspace.update(cx, |ws, cx| {
+            ws.view = WorkspaceView::Docs;
+            cx.notify();
+            let _ = window;
+        });
+    });
+    frame(visual);
+    let body_bounds = visual
+        .debug_bounds("agent-body-region")
+        .expect("agent body region in Docs view");
+    visual.simulate_click(body_bounds.center(), Modifiers::none());
+    frame(visual);
+    visual.simulate_keystrokes(find);
+    frame(visual);
+    visual.update(|_, cx| {
+        let ws = workspace.read(cx);
+        assert!(
+            ws.agent_panel.transcript_view.read(cx).search_is_open(cx),
+            "Ctrl/Cmd+F in Agent panel must open Agent search even in Docs (Reader) view"
+        );
+    });
+    visual.update(|window, cx| {
+        workspace.update(cx, |ws, cx| {
+            ws.view = WorkspaceView::Editor;
+            cx.notify();
+            let _ = window;
+        });
+    });
+    frame(visual);
+
+    // Narrow panel width folds options into `…` popover.
+    let agent_panel = visual.debug_bounds("agent-panel").unwrap();
+    let viewport = visual.update(|window, _| window.viewport_size());
+    visual.simulate_resize(size(
+        (viewport.width - agent_panel.size.width + px(260.)).max(px(400.)),
+        viewport.height,
+    ));
+    frame(visual);
+    if let Some(trigger) = visual.debug_bounds("find-options-trigger") {
+        visual.simulate_click(trigger.center(), Modifiers::none());
+        frame(visual);
+        assert!(visual.debug_bounds("find-options-actions").is_some());
+    }
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_find_steps_offscreen_streams_persists_across_switches_and_vim() -> Result<()> {
+    use crate::agent::protocol::{
+        AssistantBlock, SubagentCapabilities, SubagentInfo, SubagentState, TranscriptItem,
+    };
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(root.join("src/lib.rs"), "pub fn lib() {}\n")?;
+    init_git_repo(&root)?;
+
+    let (app, workspace, handle) = setup_workspace(
+        &root,
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"acp\"\n[agent.profiles.acp]\nlabel = \"ACP\"\nprotocol = \"acp\"\ncommand = \"acp\"\n",
+        Some("src/lib.rs"),
+    )?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+    visual.update(|window, _| window.activate_window());
+    let (driver, _, _) = attach_mock_acp_agent(visual, &workspace, &root);
+
+    // Seed independent editor & doc find histories first.
+    visual.update(|_, cx| {
+        let ws = workspace.read(cx);
+        ws.file_find_history()
+            .record(gpui_component::input::FindHistoryEntry {
+                query: "EditorHistoryOnly".into(),
+                case_sensitive: false,
+                whole_word: false,
+                regex: false,
+            });
+        ws.doc_find_history()
+            .record(gpui_component::input::FindHistoryEntry {
+                query: "DocHistoryOnly".into(),
+                case_sensitive: false,
+                whole_word: false,
+                regex: false,
+            });
+    });
+
+    // Populate a tall transcript with matches at top and bottom.
+    for i in 0..30 {
+        let text = if i == 0 {
+            "First match needleStep here".to_owned()
+        } else if i == 29 {
+            "Last match needleStep here".to_owned()
+        } else {
+            format!("Filler row {i} with several words of context.")
+        };
+        driver.emit(AgentEvent::MessageStarted {
+            item: TranscriptItem::User {
+                id: format!("u-{i}"),
+                text,
+                timestamp_ms: None,
+            },
+        });
+    }
+    driver.emit(AgentEvent::SubagentUpdated(SubagentInfo {
+        session_id: "sub-search".into(),
+        parent_session_id: "root".into(),
+        title: Some("Helper".into()),
+        description: None,
+        cwd: None,
+        state: SubagentState::Idle {
+            stop_reason: None,
+            error_message: None,
+        },
+        capabilities: SubagentCapabilities {
+            can_cancel: false,
+            can_prompt: false,
+        },
+        model: None,
+        thinking_level: None,
+    }));
+    driver.emit(AgentEvent::SubagentEvent {
+        session_id: "sub-search".into(),
+        event: Box::new(AgentEvent::MessageStarted {
+            item: TranscriptItem::User {
+                id: "su-1".into(),
+                text: "Subagent needleStep occurrence".into(),
+                timestamp_ms: None,
+            },
+        }),
+    });
+    driver.emit(AgentEvent::AgentSettled { aborted: false });
+
+    wait(visual, "30 rows populated", |visual| {
+        visual.update(|_, cx| {
+            workspace
+                .read(cx)
+                .agent_panel
+                .transcript_view
+                .read(cx)
+                .rows
+                .len()
+                >= 30
+        })
+    })?;
+
+    let settle_frames = |visual: &mut VisualTestContext| {
+        for _ in 0..16 {
+            visual.executor().advance_clock(Duration::from_millis(25));
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                window.simulate_next_frame(cx);
+                window.draw(cx).clear(cx);
+            });
+        }
+    };
+    settle_frames(visual);
+
+    // Open Agent search via Ctrl/Cmd+F; Up must NOT recall Editor or Doc histories.
+    let find = if cfg!(target_os = "macos") {
+        "cmd-f"
+    } else {
+        "ctrl-f"
+    };
+    let copy = if cfg!(target_os = "macos") {
+        "cmd-c"
+    } else {
+        "ctrl-c"
+    };
+    visual.simulate_keystrokes(find);
+    frame(visual);
+    visual.simulate_keystrokes("up");
+    visual.simulate_keystrokes(find);
+    visual.simulate_keystrokes(copy);
+    visual.update(|_, cx| {
+        let clip = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_ne!(clip.as_deref(), Some("EditorHistoryOnly"));
+        assert_ne!(clip.as_deref(), Some("DocHistoryOnly"));
+    });
+
+    // Search needleStep -> 2 matches, step between row 0 and row 29 with top bar clearance.
+    visual.simulate_input("needleStep");
+    settle_frames(visual);
+    visual.update(|_, cx| {
+        assert_eq!(
+            workspace
+                .read(cx)
+                .agent_panel
+                .transcript_view
+                .read(cx)
+                .search_match_count(),
+            2
+        );
+    });
+    let bar_bounds = visual.debug_bounds("find-bar").expect("agent find bar");
+    visual.simulate_keystrokes("shift-enter");
+    settle_frames(visual);
+    let active_row_first = visual.update(|_, cx| {
+        let tv = workspace.read(cx).agent_panel.transcript_view.read(cx);
+        (tv.search_active_row(), tv.list_state.bounds_for_item(0))
+    });
+    if let (Some(0), Some(row_bounds)) = active_row_first {
+        assert!(
+            row_bounds.top() >= bar_bounds.bottom() - px(1.),
+            "row 0 match must clear floating bar: row={row_bounds:?}, bar={bar_bounds:?}"
+        );
+    }
+
+    // Streaming update refreshes match count without hijacking scroll position back to bottom.
+    let scroll_before_stream = visual.update(|_, cx| {
+        workspace
+            .read(cx)
+            .agent_panel
+            .transcript_view
+            .read(cx)
+            .list_state
+            .logical_scroll_top()
+    });
+    driver.emit(AgentEvent::MessageStarted {
+        item: TranscriptItem::Assistant {
+            id: "a-stream".into(),
+            blocks: vec![AssistantBlock::Text {
+                text: "Streamed needleStep arrival".into(),
+            }],
+            model: None,
+            provider: None,
+            usage: None,
+            stop_reason: None,
+            error_message: None,
+            streaming: true,
+            timestamp_ms: None,
+        },
+    });
+    visual.executor().advance_clock(Duration::from_millis(120));
+    settle_frames(visual);
+    visual.update(|_, cx| {
+        let tv = workspace.read(cx).agent_panel.transcript_view.read(cx);
+        assert_eq!(tv.search_match_count(), 3);
+        assert_eq!(
+            tv.list_state.logical_scroll_top().item_ix,
+            scroll_before_stream.item_ix,
+            "streaming refresh must not hijack scroll position"
+        );
+    });
+
+    // Enter subagent: search bar stays open and re-runs query on subagent rows (1 match).
+    visual.update(|window, cx| {
+        workspace.update(cx, |ws, cx| {
+            ws.focus_subagent("sub-search".into(), window, cx);
+        });
+    });
+    settle_frames(visual);
+    visual.update(|_, cx| {
+        let tv = workspace.read(cx).agent_panel.transcript_view.read(cx);
+        assert!(tv.search_is_open(cx));
+        assert_eq!(tv.search_match_count(), 1);
+    });
+
+    // Leave subagent: search bar stays open and re-runs query on parent rows (3 matches).
+    let back = visual
+        .debug_bounds("agent-subagent-back")
+        .expect("subagent back button");
+    visual.simulate_click(back.center(), Modifiers::none());
+    settle_frames(visual);
+    visual.update(|_, cx| {
+        let tv = workspace.read(cx).agent_panel.transcript_view.read(cx);
+        assert!(tv.search_is_open(cx));
+        assert_eq!(tv.search_match_count(), 3);
+    });
+
+    // Escape closes search; Vim `/` opens and `n` / `N` step matches.
+    visual.simulate_keystrokes("escape");
+    frame(visual);
+    visual.update(|window, cx| {
+        workspace.update(cx, |ws, cx| {
+            ws.toggle_vim_mode(window, cx);
+            ws.focus_agent_transcript(window, cx);
+        });
+    });
+    frame(visual);
+    visual.simulate_keystrokes("/");
+    frame(visual);
+    assert!(
+        visual.debug_bounds("find-bar").is_some(),
+        "Vim `/` should open Agent search bar"
+    );
+    visual.simulate_input("needleStep");
+    settle_frames(visual);
+    let before_n = visual.update(|_, cx| {
+        workspace
+            .read(cx)
+            .agent_panel
+            .transcript_view
+            .read(cx)
+            .search_active_row()
+    });
+    // Focus transcript with search open and verify Vim `n` / `N` step matches.
+    visual.update(|window, cx| {
+        workspace.update(cx, |ws, cx| ws.focus_agent_transcript(window, cx));
+    });
+    frame(visual);
+    visual.simulate_keystrokes("n");
+    settle_frames(visual);
+    let after_n = visual.update(|_, cx| {
+        workspace
+            .read(cx)
+            .agent_panel
+            .transcript_view
+            .read(cx)
+            .search_active_row()
+    });
+    visual.simulate_keystrokes("shift-n");
+    settle_frames(visual);
+    let after_prev = visual.update(|_, cx| {
+        workspace
+            .read(cx)
+            .agent_panel
+            .transcript_view
+            .read(cx)
+            .search_active_row()
+    });
+    assert!(before_n.is_some() && after_n.is_some() && after_prev.is_some());
+    assert_ne!(
+        after_n, before_n,
+        "Vim `n` should advance to another matching row"
+    );
+    assert_eq!(
+        after_prev, before_n,
+        "Vim `N` should step back to the previous matching row"
+    );
+
+    // Disable Vim mode and verify off-screen TextView focus recovery keeps Ctrl/Cmd+F working.
+    visual.update(|window, cx| {
+        workspace.update(cx, |ws, cx| {
+            ws.toggle_vim_mode(window, cx);
+            let tv = ws.agent_panel.transcript_view.clone();
+            super::AgentTranscriptView::dismiss_find(&tv, window, cx);
+        });
+    });
+    settle_frames(visual);
+    // Scroll to bottom, focus a bottom row's TextView, then scroll back to top so it unmounts.
+    visual.update(|_, cx| {
+        workspace
+            .read(cx)
+            .agent_panel
+            .transcript_view
+            .read(cx)
+            .list_state
+            .scroll_to(gpui::ListOffset {
+                item_ix: 29,
+                offset_in_item: px(0.),
+            });
+    });
+    settle_frames(visual);
+    let (bottom_focus, list_state) = visual.update(|_, cx| {
+        let tv = workspace.read(cx).agent_panel.transcript_view.read(cx);
+        let focus = tv
+            .text_view_cache
+            .iter()
+            .find(|(k, _)| k.contains("u-29") || k.contains("a-stream"))
+            .or_else(|| tv.text_view_cache.iter().next())
+            .map(|(_, entry)| entry.state.read(cx).focus_handle().clone());
+        (focus, tv.list_state.clone())
+    });
+    if let Some(focus) = bottom_focus {
+        visual.update(|window, cx| focus.focus(window, cx));
+        frame(visual);
+    }
+    list_state.scroll_to(gpui::ListOffset {
+        item_ix: 0,
+        offset_in_item: px(0.),
+    });
+    settle_frames(visual);
+    visual.simulate_keystrokes(find);
+    frame(visual);
+    visual.update(|_, cx| {
+        assert!(
+            workspace
+                .read(cx)
+                .agent_panel
+                .transcript_view
+                .read(cx)
+                .search_is_open(cx),
+            "Ctrl/Cmd+F must still open Agent search after a focused TextView scrolls off-screen"
+        );
+    });
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_composer_undo_redo_across_path_completion_and_insertion() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(root.join("src/alpha.rs"), "pub fn alpha() {}\n")?;
+    fs::write(root.join("src/lib.rs"), "pub fn lib() {}\n")?;
+    init_git_repo(&root)?;
+
+    let (app, workspace, handle) = setup_workspace(
+        &root,
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"acp\"\n[agent.profiles.acp]\nlabel = \"ACP\"\nprotocol = \"acp\"\ncommand = \"acp\"\n",
+        Some("src/lib.rs"),
+    )?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+    visual.update(|window, _| window.activate_window());
+    let (_driver, _, _) = attach_mock_acp_agent(visual, &workspace, &root);
+
+    wait(visual, "repo files indexed", |visual| {
+        visual.update(|window, cx| {
+            let ws = workspace.read(cx);
+            catalog_has_path(ws, "src/alpha.rs", false) && ws.agent_panel_focused(window, cx)
+        })
+    })?;
+
+    let (undo, redo) = if cfg!(target_os = "macos") {
+        ("cmd-z", "cmd-shift-z")
+    } else {
+        ("ctrl-z", "ctrl-shift-z")
+    };
+    let composer_text = |visual: &mut VisualTestContext| {
+        visual.update(|_, cx| {
+            workspace
+                .read(cx)
+                .agent_panel
+                .composer_input
+                .read(cx)
+                .value()
+                .to_string()
+        })
+    };
+
+    // Type prefix + `@alp` completion token, accept completion with Tab.
+    visual.simulate_input("check @alp");
+    wait(visual, "@ completion popup open", |visual| {
+        visual.debug_bounds("agent-at-completion-popup").is_some()
+    })?;
+    visual.simulate_keystrokes("tab");
+    wait(visual, "@ completion accepted", |visual| {
+        visual.debug_bounds("agent-at-completion-popup").is_none()
+            && composer_text(visual) == "check src/alpha.rs "
+    })?;
+
+    // Undo reverts the accepted completion atomically with cursor restored.
+    visual.simulate_keystrokes(undo);
+    frame(visual);
+    assert_eq!(composer_text(visual), "check @alp");
+    let cursor_after_undo = visual.update(|_, cx| {
+        workspace
+            .read(cx)
+            .agent_panel
+            .composer_input
+            .read(cx)
+            .cursor()
+    });
+    assert_eq!(cursor_after_undo, "check @alp".len());
+
+    // Second Undo reverts the typed text back to empty.
+    visual.simulate_keystrokes(undo);
+    frame(visual);
+    assert_eq!(composer_text(visual), "");
+
+    // Redo restores typing and then the accepted completion.
+    visual.simulate_keystrokes(redo);
+    frame(visual);
+    assert_eq!(composer_text(visual), "check @alp");
+    #[cfg(not(target_os = "macos"))]
+    {
+        visual.simulate_keystrokes("ctrl-y");
+        frame(visual);
+        assert_eq!(composer_text(visual), "check src/alpha.rs ");
+        visual.simulate_keystrokes(undo);
+        frame(visual);
+        assert_eq!(composer_text(visual), "check @alp");
+    }
+    visual.simulate_keystrokes(redo);
+    frame(visual);
+    assert_eq!(composer_text(visual), "check src/alpha.rs ");
+
+    // Typing more text and inserting a path preserves per-step Undo/Redo.
+    visual.simulate_input("extra");
+    frame(visual);
+    assert_eq!(composer_text(visual), "check src/alpha.rs extra");
+    visual.update(|window, cx| {
+        workspace.update(cx, |ws, cx| {
+            ws.insert_agent_path("src/lib.rs".into(), window, cx);
+        });
+    });
+    frame(visual);
+    assert_eq!(
+        composer_text(visual),
+        "check src/alpha.rs extra src/lib.rs "
+    );
+    visual.simulate_keystrokes(undo);
+    frame(visual);
+    assert_eq!(composer_text(visual), "check src/alpha.rs extra");
+    visual.simulate_keystrokes(redo);
+    frame(visual);
+    assert_eq!(
+        composer_text(visual),
+        "check src/alpha.rs extra src/lib.rs "
+    );
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_renders_latex_bracket_and_paren_math_and_copies_source() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(root.join("src"))?;
+    init_git_repo(&root)?;
+    fs::write(root.join("src/lib.rs"), "pub fn one() {}\n")?;
+
+    let log_path = fixture.path().join("mock_pi_log.jsonl");
+    let mock_pi = write_mock_pi_script(fixture.path(), &log_path, &root)?;
+    let config_toml = format!(
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"pi\"\n[agent.profiles.pi]\nprotocol = \"pi_rpc\"\ncommand = {:?}\nargs = [\"--mode\", \"rpc\"]\n",
+        mock_pi.to_string_lossy()
+    );
+
+    let (app, workspace, handle) = setup_workspace(&root, &config_toml, Some("src/lib.rs"))?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    visual.update(|window, cx| window.dispatch_action(Box::new(ToggleAgentPanel), cx));
+    wait(visual, "agent panel idle", |visual| {
+        visual.update(|_, cx| {
+            workspace.read(cx).agent_panel.active_handle.is_some()
+                && matches!(
+                    workspace.read(cx).agent_panel.run_state,
+                    AgentRunState::Idle
+                )
+        })
+    })?;
+
+    let formula = r"\frac{a + b}{c}";
+    let text = format!("Given \\(x_1 > 0\\):\n\\[\n{formula}\n\\]\nDone.");
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.apply_agent_event(
+                AgentEvent::RunStateChanged(AgentRunState::Streaming),
+                window,
+                cx,
+            );
+            this.apply_agent_event(
+                AgentEvent::MessageEnded {
+                    item: TranscriptItem::Assistant {
+                        id: "latex-msg".into(),
+                        blocks: vec![AssistantBlock::Text { text }],
+                        model: None,
+                        provider: None,
+                        usage: None,
+                        stop_reason: None,
+                        error_message: None,
+                        streaming: false,
+                        timestamp_ms: None,
+                    },
+                },
+                window,
+                cx,
+            );
+            this.apply_agent_event(AgentEvent::AgentSettled { aborted: false }, window, cx);
+        });
+    });
+
+    wait(visual, "latex math rendered", |visual| {
+        visual.debug_bounds("document-display-math-image").is_some()
+            && visual.debug_bounds("document-inline-math-image").is_some()
+            && visual.debug_bounds("doc-math-copy").is_some()
+    })?;
+
+    let copy_bounds = visual.debug_bounds("doc-math-copy").unwrap();
+    visual.simulate_mouse_move(copy_bounds.center(), None, Modifiers::none());
+    frame(visual);
+    visual.simulate_click(copy_bounds.center(), Modifiers::none());
+    let copied = visual.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap());
+    assert_eq!(copied, formula);
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_subagent_folding_line_clamp_and_auto_collapse() -> Result<()> {
+    use crate::agent::protocol::{
+        AgentSessionSnapshot, SubagentCapabilities, SubagentInfo, SubagentState,
+    };
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(root.join("src/lib.rs"), "pub fn answer() -> i32 { 42 }\n")?;
+    init_git_repo(&root)?;
+
+    let (app, workspace, handle) = setup_workspace(
+        &root,
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"acp\"\n[agent.profiles.acp]\nlabel = \"ACP\"\nprotocol = \"acp\"\ncommand = \"acp\"\n",
+        Some("src/lib.rs"),
+    )?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+    let (driver, _, _) = attach_mock_acp_agent(visual, &workspace, &root);
+
+    driver.emit(AgentEvent::Ready {
+        state: AgentSessionSnapshot {
+            session_id: Some("root-fold-1".into()),
+            ..AgentSessionSnapshot::default()
+        },
+        models: Vec::new(),
+        thinking_levels: Vec::new(),
+        messages: Vec::new(),
+    });
+    wait(visual, "root-fold-1 ready", |v| {
+        v.update(|_, cx| {
+            workspace
+                .read(cx)
+                .agent_panel
+                .snapshot
+                .session_id
+                .as_deref()
+                == Some("root-fold-1")
+        })
+    })?;
+
+    let multiline_msg = "Message Type: MESSAGE\nTask name: /root\nSender: /root/graph\nPayload:\nLine 1\nLine 2\nLine 3\nLine 4\nLine 5\nLine 6";
+    let multiline_tool_name = "Run\nmulti\nline\ntool\ntitle\nnow";
+    let multiline_sub_title = "Graph\nExplorer\nAgent";
+    let multiline_sub_activity = "Reading\nrepo\ngraph\nfiles";
+
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.apply_agent_event(
+                AgentEvent::RunStateChanged(AgentRunState::Streaming),
+                window,
+                cx,
+            );
+            this.apply_agent_event(
+                AgentEvent::MessageStarted {
+                    item: TranscriptItem::User {
+                        id: "u-fold".into(),
+                        text: "Inspect".into(),
+                        timestamp_ms: None,
+                    },
+                },
+                window,
+                cx,
+            );
+            this.apply_agent_event(
+                AgentEvent::SubagentUpdated(SubagentInfo {
+                    session_id: "sub-graph".into(),
+                    parent_session_id: "root-fold-1".into(),
+                    title: Some(multiline_sub_title.into()),
+                    description: Some("Read-only\nhelper".into()),
+                    cwd: None,
+                    state: SubagentState::Running,
+                    capabilities: SubagentCapabilities {
+                        can_cancel: true,
+                        can_prompt: false,
+                    },
+                    model: None,
+                    thinking_level: None,
+                }),
+                window,
+                cx,
+            );
+            this.apply_agent_event(
+                AgentEvent::SubagentEvent {
+                    session_id: "sub-graph".into(),
+                    event: Box::new(AgentEvent::ToolExecutionStarted {
+                        tool_call_id: "sub-tc1".into(),
+                        tool_name: multiline_sub_activity.into(),
+                        args: serde_json::json!({}),
+                        repo_paths: Vec::new(),
+                    }),
+                },
+                window,
+                cx,
+            );
+            this.apply_agent_event(
+                AgentEvent::MessageStarted {
+                    item: TranscriptItem::Assistant {
+                        id: "a-fold".into(),
+                        blocks: vec![
+                            AssistantBlock::Thinking {
+                                thinking: "Step one\nStep two\nStep three".into(),
+                                redacted: false,
+                            },
+                            AssistantBlock::ToolCall {
+                                id: "tc-multi".into(),
+                                name: multiline_tool_name.into(),
+                                arguments: serde_json::json!({}),
+                                arguments_raw: String::new(),
+                                status: ToolCallStatus::Completed,
+                                partial_output: None,
+                                output: Some("done".into()),
+                                is_error: false,
+                                duration_ms: Some(15),
+                                repo_paths: Vec::new(),
+                            },
+                            AssistantBlock::Subagent {
+                                session_id: "sub-graph".into(),
+                                title: multiline_sub_title.into(),
+                                description: Some("Read-only\nhelper".into()),
+                                state: SubagentState::Running,
+                                can_cancel: true,
+                                latest_activity: Some(multiline_sub_activity.into()),
+                            },
+                            AssistantBlock::SessionMessage {
+                                message_id: "sm-fold-1".into(),
+                                sender_session_id: Some("sub-graph".into()),
+                                recipient_session_id: Some("root-fold-1".into()),
+                                incoming: true,
+                                from_parent: false,
+                                peer_title: Some(multiline_sub_title.into()),
+                                text: multiline_msg.into(),
+                            },
+                            AssistantBlock::Text {
+                                text: "Final answer here.".into(),
+                            },
+                        ],
+                        model: None,
+                        provider: None,
+                        usage: None,
+                        stop_reason: None,
+                        error_message: None,
+                        streaming: false,
+                        timestamp_ms: None,
+                    },
+                },
+                window,
+                cx,
+            );
+            this.apply_agent_event(AgentEvent::AgentSettled { aborted: false }, window, cx);
+        });
+    });
+    frame(visual);
+
+    // 1. Subagents strip is expanded while sub-graph is active and its row is strictly 1 line tall.
+    let strip_row_bounds = visual
+        .debug_bounds("agent-subagent-strip-row:sub-graph")
+        .expect("subagent strip row should be visible while running");
+    assert!(
+        f32::from(strip_row_bounds.size.height) < 36.0,
+        "strip row with multiline title/activity must be 1 line tall, got {:?}",
+        strip_row_bounds.size.height
+    );
+
+    // 2. Steps collapse into TurnStepsSummary BEFORE final text, and summary height <= 2 lines.
+    let summary_bounds = visual
+        .debug_bounds("agent-turn-steps:u-fold")
+        .expect("turn steps summary should collapse thinking + tool + subagent + session_message");
+    assert!(
+        f32::from(summary_bounds.size.height) < 64.0,
+        "summary row must be <= 2 lines tall, got {:?}",
+        summary_bounds.size.height
+    );
+    let final_copy_bounds = visual
+        .debug_bounds("agent-asst-copy:1")
+        .expect("final assistant text copy button should render");
+    assert!(
+        summary_bounds.bottom() <= final_copy_bounds.top(),
+        "summary ({summary_bounds:?}) should sit above final text ({final_copy_bounds:?})"
+    );
+    assert!(
+        visual
+            .debug_bounds("agent-subagent-card:sub-graph")
+            .is_none(),
+        "subagent card should start folded inside TurnStepsSummary"
+    );
+    assert!(
+        visual
+            .debug_bounds("agent-session-message:sm-fold-1")
+            .is_none(),
+        "session message should start folded inside TurnStepsSummary"
+    );
+
+    // 3. Clicking TurnStepsSummary expands inline subagent card (1 line tall), multiline tool (<= 2 lines), and collapsed SessionMessage (<= 2 lines preview).
+    visual.simulate_click(summary_bounds.center(), Modifiers::none());
+    frame(visual);
+
+    let card_bounds = visual
+        .debug_bounds("agent-subagent-card:sub-graph")
+        .expect("inline subagent card should render after expanding summary");
+    assert!(
+        f32::from(card_bounds.size.height) < 36.0,
+        "inline subagent card with multiline title/activity must be 1 line tall, got {:?}",
+        card_bounds.size.height
+    );
+    let tool_bounds = visual
+        .debug_bounds("agent-tool-card:tc-multi")
+        .expect("multiline tool card should render after expanding summary");
+    assert!(
+        f32::from(tool_bounds.size.height) < 64.0,
+        "collapsed multiline tool header must be <= 2 lines tall, got {:?}",
+        tool_bounds.size.height
+    );
+    let smsg_collapsed_bounds = visual
+        .debug_bounds("agent-session-message:sm-fold-1")
+        .expect("session message card should render after expanding summary");
+    assert!(
+        f32::from(smsg_collapsed_bounds.size.height) < 88.0,
+        "collapsed multiline session message should be compact, got {:?}",
+        smsg_collapsed_bounds.size.height
+    );
+    assert!(
+        visual
+            .debug_bounds("agent-session-message-body:sm-fold-1")
+            .is_none(),
+        "session message body should start collapsed"
+    );
+
+    // 4. Clicking SessionMessage toggle expands and collapses its full body.
+    let smsg_toggle_bounds = visual
+        .debug_bounds("agent-session-message-toggle:sm-fold-1")
+        .expect("session message toggle header should render");
+    visual.simulate_click(smsg_toggle_bounds.center(), Modifiers::none());
+    frame(visual);
+    let smsg_body_bounds = visual
+        .debug_bounds("agent-session-message-body:sm-fold-1")
+        .expect("session message body should render when expanded");
+    assert!(
+        f32::from(smsg_body_bounds.size.height)
+            > f32::from(smsg_collapsed_bounds.size.height) * 0.5,
+        "expanded body should show multiline payload"
+    );
+    visual.update(|_, cx| {
+        assert!(
+            workspace
+                .read(cx)
+                .agent_panel
+                .transcript_view
+                .read(cx)
+                .is_session_message_expanded("sm-fold-1")
+        );
+    });
+
+    // 5. Auto-collapse expanded SessionMessage when new AssistantBlock::Text arrives.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            let mut blocks = match &this.agent_panel.transcript[1] {
+                TranscriptItem::Assistant { blocks, .. } => blocks.clone(),
+                _ => Vec::new(),
+            };
+            blocks.push(AssistantBlock::Text {
+                text: "New conclusion text.".into(),
+            });
+            this.apply_agent_event(
+                AgentEvent::MessageUpdated {
+                    id: "a-fold".into(),
+                    blocks,
+                    usage: None,
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    frame(visual);
+    visual.update(|_, cx| {
+        assert!(
+            !workspace
+                .read(cx)
+                .agent_panel
+                .transcript_view
+                .read(cx)
+                .is_session_message_expanded("sm-fold-1"),
+            "session message should auto-collapse when new assistant text arrives"
+        );
+    });
+
+    // 6. Auto-collapse subagents strip when all subagents transition to Idle; manual toggle expands again.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.apply_agent_event(
+                AgentEvent::SubagentUpdated(SubagentInfo {
+                    session_id: "sub-graph".into(),
+                    parent_session_id: "root-fold-1".into(),
+                    title: Some(multiline_sub_title.into()),
+                    description: Some("Read-only\nhelper".into()),
+                    cwd: None,
+                    state: SubagentState::Idle {
+                        stop_reason: Some("end_turn".into()),
+                        error_message: None,
+                    },
+                    capabilities: SubagentCapabilities {
+                        can_cancel: false,
+                        can_prompt: false,
+                    },
+                    model: None,
+                    thinking_level: None,
+                }),
+                window,
+                cx,
+            );
+        });
+    });
+    frame(visual);
+    visual.update(|_, cx| {
+        assert!(
+            workspace.read(cx).agent_panel.subagents_strip_collapsed,
+            "strip should auto-collapse when all subagents finish"
+        );
+    });
+    assert!(
+        visual
+            .debug_bounds("agent-subagent-strip-row:sub-graph")
+            .is_none(),
+        "strip row should be hidden when auto-collapsed"
+    );
+
+    let toggle_bounds = visual
+        .debug_bounds("agent-subagents-toggle")
+        .expect("subagents strip toggle should remain visible");
+    visual.simulate_click(toggle_bounds.center(), Modifiers::none());
+    frame(visual);
+    visual.update(|_, cx| {
+        assert!(!workspace.read(cx).agent_panel.subagents_strip_collapsed);
+    });
+    assert!(
+        visual
+            .debug_bounds("agent-subagent-strip-row:sub-graph")
+            .is_some(),
+        "manual click should expand strip again"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_subagents_strip_auto_collapses_on_idle_history_load() -> Result<()> {
+    use crate::agent::protocol::{
+        AgentSessionSnapshot, SubagentCapabilities, SubagentInfo, SubagentState,
+    };
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(root.join("src/lib.rs"), "pub fn answer() -> i32 { 42 }\n")?;
+    init_git_repo(&root)?;
+
+    let (app, workspace, handle) = setup_workspace(
+        &root,
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"acp\"\n[agent.profiles.acp]\nlabel = \"ACP\"\nprotocol = \"acp\"\ncommand = \"acp\"\n",
+        Some("src/lib.rs"),
+    )?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+    let (driver, _, _) = attach_mock_acp_agent(visual, &workspace, &root);
+
+    // Simulate a previous session having collapsed the strip before switching.
+    visual.update(|_, cx| {
+        workspace.update(cx, |this, _| {
+            this.agent_panel.subagents_strip_collapsed = true;
+        });
+    });
+
+    driver.emit(AgentEvent::Ready {
+        state: AgentSessionSnapshot {
+            session_id: Some("root-history-1".into()),
+            ..AgentSessionSnapshot::default()
+        },
+        models: Vec::new(),
+        thinking_levels: Vec::new(),
+        messages: Vec::new(),
+    });
+    wait(visual, "root-history-1 ready", |v| {
+        v.update(|_, cx| {
+            workspace
+                .read(cx)
+                .agent_panel
+                .snapshot
+                .session_id
+                .as_deref()
+                == Some("root-history-1")
+        })
+    })?;
+
+    // Ready resets the stale collapsed flag from the previous session.
+    visual.update(|_, cx| {
+        assert!(!workspace.read(cx).agent_panel.subagents_strip_collapsed);
+    });
+
+    // Loading a historical session with only an Idle subagent auto-collapses the strip.
+    let idle_sub = SubagentInfo {
+        session_id: "sub-hist-1".into(),
+        parent_session_id: "root-history-1".into(),
+        title: Some("Historical Explorer".into()),
+        description: None,
+        cwd: None,
+        state: SubagentState::Idle {
+            stop_reason: Some("end_turn".into()),
+            error_message: None,
+        },
+        capabilities: SubagentCapabilities {
+            can_cancel: false,
+            can_prompt: false,
+        },
+        model: None,
+        thinking_level: None,
+    };
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.apply_agent_event(
+                AgentEvent::SubagentHistoryLoaded {
+                    info: idle_sub.clone(),
+                    messages: Vec::new(),
+                    plan: Vec::new(),
+                    usage: None,
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    frame(visual);
+
+    visual.update(|_, cx| {
+        assert!(
+            workspace.read(cx).agent_panel.subagents_strip_collapsed,
+            "strip should auto-collapse when history loads with only idle subagents"
+        );
+    });
+    assert!(
+        visual
+            .debug_bounds("agent-subagent-strip-row:sub-hist-1")
+            .is_none(),
+        "strip row should be hidden when auto-collapsed"
+    );
+
+    // Manual toggle expands the strip.
+    let toggle_bounds = visual
+        .debug_bounds("agent-subagents-toggle")
+        .expect("subagents strip toggle should render");
+    visual.simulate_click(toggle_bounds.center(), Modifiers::none());
+    frame(visual);
+    visual.update(|_, cx| {
+        assert!(!workspace.read(cx).agent_panel.subagents_strip_collapsed);
+    });
+    assert!(
+        visual
+            .debug_bounds("agent-subagent-strip-row:sub-hist-1")
+            .is_some(),
+        "manual click should expand strip"
+    );
+
+    // Subsequent idle update must NOT override the user's manual expand.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.apply_agent_event(AgentEvent::SubagentUpdated(idle_sub), window, cx);
+        });
+    });
+    frame(visual);
+    visual.update(|_, cx| {
+        assert!(
+            !workspace.read(cx).agent_panel.subagents_strip_collapsed,
+            "subsequent idle update must not re-collapse manually expanded strip"
+        );
+    });
+    assert!(
+        visual
+            .debug_bounds("agent-subagent-strip-row:sub-hist-1")
+            .is_some(),
+        "strip row should remain visible after subsequent idle update"
+    );
 
     Ok(())
 }

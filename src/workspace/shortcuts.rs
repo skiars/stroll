@@ -9,14 +9,15 @@ use rust_i18n::t;
 
 use super::{
     CloseRepositoryPicker, CloseSettings, CloseTab, CloseWindow, CompleteRepositoryPath,
-    CompleteSuggestion, FindInDocument, FindNextMatch, FindPreviousMatch, FindReferences,
-    FocusAgentComposer, FormatDocument, GoToLine, HideApp, MinimizeWindow, NewAgentSession,
-    NewFile, NewWindow, NextRepositoryPath, NextTab, OpenLocalFile, OpenLocalFileStandalone,
-    OpenLocator, OpenRepository, PinLeanGoal, PreviousRepositoryPath, PreviousTab, QuitApp,
-    RestartLeanFile, SaveFile, SaveFileAs, SelectLanguage, SendLeanGoalToAgent,
-    SendSelectionToAgent, SwitchWorkspaceView, ToggleAgentPanel, ToggleInlayHints,
-    ToggleLanguageWrap, ToggleLeanInfoView, ToggleLineNumbers, ToggleRenderWhitespace,
-    ToggleSettings, ToggleTerminal, ToggleWrap, WorkspaceView, ZoomWindow, app_menu,
+    CompleteSuggestion, FindInAgent, FindInDocument, FindNextMatch, FindPreviousMatch,
+    FindReferences, FocusAgentComposer, FormatDocument, GoToLine, HideApp, MinimizeWindow,
+    NewAgentSession, NewFile, NewWindow, NextRepositoryPath, NextTab, OpenLocalFile,
+    OpenLocalFileStandalone, OpenLocator, OpenRepository, PinLeanGoal, PreviousRepositoryPath,
+    PreviousTab, QuitApp, RestartLeanFile, SaveFile, SaveFileAs, SelectLanguage,
+    SendLeanGoalToAgent, SendSelectionToAgent, SwitchWorkspaceView, ToggleAgentPanel,
+    ToggleInlayHints, ToggleLanguageWrap, ToggleLeanInfoView, ToggleLineNumbers,
+    ToggleRenderWhitespace, ToggleSettings, ToggleTerminal, ToggleWrap, WorkspaceView, ZoomWindow,
+    app_menu,
     caret_hints::ShowSignatureHelp,
     conflict_editor::{MarkConflictResolved, NextConflict, PreviousConflict},
     editor_diagnostics::{NextDiagnostic, PreviousDiagnostic},
@@ -309,7 +310,13 @@ fn rules() -> Vec<Rule> {
         "editor.find",
         "secondary-f",
         FindInDocument,
-        Some("Reader && !Locator")
+        Some("Reader && !Locator && !AgentThread")
+    );
+    bind!(
+        "agent.find",
+        "secondary-f",
+        FindInAgent,
+        Some("AgentThread && !AgentPicker && !AgentSessionManager")
     );
     bind!("file.save", "secondary-s", SaveFile, Some(OUTSIDE_TERMINAL));
     bind!(
@@ -414,8 +421,9 @@ fn rules() -> Vec<Rule> {
     );
     raw!("editor.next_diagnostic", "f8", "DiagnosticList");
     raw!("editor.previous_diagnostic", "shift-f8", "DiagnosticList");
-    let find =
-        Some("WorkspaceEditor > ((Input && mode == editor && !Locator) || (Reader && !Locator))");
+    let find = Some(
+        "(WorkspaceEditor > ((Input && mode == editor && !Locator) || (Reader && !Locator))) || (AgentThread && !AgentPicker && !AgentSessionManager)",
+    );
     if mac {
         bind!("editor.find_next", "cmd-g", FindNextMatch, find);
         bind!(

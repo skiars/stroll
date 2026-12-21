@@ -27,7 +27,7 @@ mod file_probe;
 mod file_save;
 mod file_tabs;
 mod file_tree;
-mod find;
+pub(crate) mod find;
 mod folder_icons;
 mod git_history;
 mod git_panel;
@@ -80,7 +80,7 @@ mod window_bounds;
 mod worktree_recovery_tests;
 
 pub use agent_panel::{
-    FocusAgentComposer, ManageAgentSessions, NewAgentSession, SendActiveFileToAgent,
+    FindInAgent, FocusAgentComposer, ManageAgentSessions, NewAgentSession, SendActiveFileToAgent,
     SendLeanGoalToAgent, SendSelectionToAgent, ToggleAgentPanel,
 };
 pub use app_menu::{
@@ -1416,6 +1416,15 @@ impl Workspace {
         self.store.search_history(
             self.repository.as_ref().map(|repo| repo.storage_key()),
             "doc_find",
+        )
+    }
+
+    pub(in crate::workspace) fn agent_find_history(
+        &self,
+    ) -> Rc<dyn gpui_component::input::SearchHistory<gpui_component::input::FindHistoryEntry>> {
+        self.store.search_history(
+            self.repository.as_ref().map(|repo| repo.storage_key()),
+            "agent_find",
         )
     }
 

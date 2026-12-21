@@ -1,4 +1,5 @@
 mod composer;
+mod search;
 mod session_manager;
 mod sessions;
 mod thread;
@@ -67,6 +68,7 @@ gpui::actions!(
         NewAgentSession,
         ManageAgentSessions,
         FocusAgentComposer,
+        FindInAgent,
         SendSelectionToAgent,
         SendActiveFileToAgent,
         SendLeanGoalToAgent
@@ -839,15 +841,17 @@ pub(in crate::workspace) struct AgentPanelState {
     pub(crate) pending_fork_read_only_backup: Option<ReadOnlyAgentSession>,
     pub(crate) pending_delete_session: Option<(PathBuf, Instant)>,
     pub(crate) completion: Option<ComposerCompletionState>,
+    pub(crate) suppress_next_completion_update: bool,
     pub(crate) completion_scroll: ScrollHandle,
+    pub(in crate::workspace::agent_panel) completion_file_cache:
+        std::cell::RefCell<Option<composer::CompletionFileCache>>,
+    pub(in crate::workspace::agent_panel) file_picker_cache:
+        std::cell::RefCell<Option<composer::FilePickerCache>>,
     pub(crate) interaction_selected: usize,
 
     pub(crate) tool_repo_paths: HashMap<String, Vec<String>>,
     pub(crate) header_view: Entity<thread::AgentHeaderView>,
     pub(crate) transcript_view: Entity<AgentTranscriptView>,
-    pub(crate) repo_files_cache: Vec<String>,
-    pub(crate) repo_dirs_cache: Vec<String>,
-    pub(crate) repo_files_project_key: Option<PathBuf>,
     pub(crate) pending_deeplink: Option<(Option<String>, Option<String>)>,
 
     pub(crate) width_drag: Option<f32>,
@@ -882,7 +886,6 @@ pub(in crate::workspace) struct AgentPanelState {
     session_index_task: Task<()>,
     session_search_task: Task<()>,
     worktree_roots_task: Task<()>,
-    repo_files_task: Task<()>,
     skills_task: Task<()>,
     pending_delete_timer: Task<()>,
     read_only_load_task: Task<()>,
@@ -980,7 +983,9 @@ impl AgentPanelState {
                         this.agent_panel.prompt_history_cursor = None;
                         this.agent_panel.prompt_history_draft.clear();
                     }
-                    this.update_composer_completion(cx);
+                    if !std::mem::take(&mut this.agent_panel.suppress_next_completion_update) {
+                        this.update_composer_completion(window, cx);
+                    }
                     cx.notify();
                 }
                 InputEvent::PressEnter { secondary, shift } => {
@@ -1111,14 +1116,14 @@ impl AgentPanelState {
             pending_fork_read_only_backup: None,
             pending_delete_session: None,
             completion: None,
+            suppress_next_completion_update: false,
             completion_scroll: ScrollHandle::new(),
+            completion_file_cache: std::cell::RefCell::new(None),
+            file_picker_cache: std::cell::RefCell::new(None),
             interaction_selected: 0,
             tool_repo_paths: HashMap::new(),
             header_view,
             transcript_view,
-            repo_files_cache: Vec::new(),
-            repo_dirs_cache: Vec::new(),
-            repo_files_project_key: None,
             pending_deeplink: None,
             width_drag: None,
             lean_split_drag: None,
@@ -1151,7 +1156,6 @@ impl AgentPanelState {
             session_index_task: Task::ready(()),
             session_search_task: Task::ready(()),
             worktree_roots_task: Task::ready(()),
-            repo_files_task: Task::ready(()),
             skills_task: Task::ready(()),
             pending_delete_timer: Task::ready(()),
             read_only_load_task: Task::ready(()),
@@ -1290,7 +1294,9 @@ impl AgentPanelState {
         self.pending_delete_timer = Task::ready(());
         self.read_only_load_task = Task::ready(());
         self.completion = None;
+        self.completion_file_cache.borrow_mut().take();
         self.file_picker_open = false;
+        self.file_picker_cache.borrow_mut().take();
         self.tool_repo_paths.clear();
         self.active_session_key = None;
         self.usage_popover_open = false;
@@ -1567,6 +1573,11 @@ impl Workspace {
                 .is_composing()
             || self
                 .agent_panel
+                .transcript_view
+                .read(cx)
+                .search_is_composing(cx)
+            || self
+                .agent_panel
                 .interaction_input
                 .as_ref()
                 .is_some_and(|input| input.read(cx).is_composing())
@@ -1627,6 +1638,11 @@ impl Workspace {
                 .is_focused(window)
             || self
                 .agent_panel
+                .transcript_view
+                .read(cx)
+                .search_has_focus(window, cx)
+            || self
+                .agent_panel
                 .interaction_input
                 .as_ref()
                 .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window))
@@ -1647,6 +1663,34 @@ impl Workspace {
             && !self.agent_panel.interaction_focus.is_focused(window)
             && !self.agent_panel_has_modal_overlay(cx)
             && self.agent_panel.panel_focus.contains_focused(window, cx)
+    }
+
+    pub(in crate::workspace) fn open_agent_find(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.agent_panel_open()
+            || self.agent_panel.session_picker_open
+            || self.agent_panel.session_manager_open
+            || self.agent_panel.file_picker_open
+        {
+            return;
+        }
+        let history = self.agent_find_history();
+        let view = self.agent_panel.transcript_view.clone();
+        view.update(cx, |tv, cx| tv.set_find_history(history, cx));
+        AgentTranscriptView::open_find(&view, window, cx);
+        cx.notify();
+    }
+
+    pub(in crate::workspace) fn step_agent_find_match(
+        &mut self,
+        previous: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let view = self.agent_panel.transcript_view.clone();
+        AgentTranscriptView::step_find_match(&view, previous, cx);
     }
 
     pub(in crate::workspace) fn focus_agent_transcript(
@@ -1905,28 +1949,21 @@ impl Workspace {
         self.open_agent_panel_and_focus(window, cx);
     }
 
-    pub(in crate::workspace) fn attach_active_selection_to_agent(
-        &mut self,
-        open_and_focus: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(file) = self.active_file() else {
-            return;
-        };
+    fn active_editor_selection_details(
+        &self,
+        cx: &App,
+    ) -> Option<(PathBuf, String, u32, u32, String, bool)> {
+        let file = self.active_file()?;
         let file_path = file.path.clone();
         let path = self.agent_display_path(&file_path);
         let editor = file.editor.read(cx);
         let vim_visual = self.config.current().keyboard.vim_mode && file.vim.mode().visual();
         let (start_line, end_line, selected_text) = if vim_visual {
-            let Some(selection) = file.vim.selection_for_agent(editor) else {
-                return;
-            };
-            selection
+            file.vim.selection_for_agent(editor)?
         } else {
             let range = editor.selected_range();
             if range.is_empty() {
-                return;
+                return None;
             }
             let text = editor.text();
             let selected_text = text.slice(range.start..range.end).to_string();
@@ -1943,6 +1980,54 @@ impl Workspace {
                 end_pos
             };
             (start_pos.line + 1, adjusted_end.line + 1, selected_text)
+        };
+        Some((
+            file_path,
+            path,
+            start_line,
+            end_line,
+            selected_text,
+            vim_visual,
+        ))
+    }
+
+    pub(super) fn active_file_mention_target(&self, cx: &App) -> Option<(String, Option<String>)> {
+        if self.view == WorkspaceView::Docs
+            && let Some(doc) = &self.doc
+        {
+            return Some((self.agent_display_path(&doc.read(cx).path), None));
+        }
+        if let Some(file) = self.active_file() {
+            let path = self.agent_display_path(&file.path);
+            let with_line = if let Some((_, _, start_line, end_line, _, _)) =
+                self.active_editor_selection_details(cx)
+            {
+                if start_line == end_line {
+                    format!("{path}:{start_line}")
+                } else {
+                    format!("{path}:{start_line}-{end_line}")
+                }
+            } else {
+                let line = file.editor.read(cx).cursor_position().line + 1;
+                format!("{path}:{line}")
+            };
+            return Some((path, Some(with_line)));
+        }
+        self.doc
+            .as_ref()
+            .map(|doc| (self.agent_display_path(&doc.read(cx).path), None))
+    }
+
+    pub(in crate::workspace) fn attach_active_selection_to_agent(
+        &mut self,
+        open_and_focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((file_path, path, start_line, end_line, selected_text, vim_visual)) =
+            self.active_editor_selection_details(cx)
+        else {
+            return;
         };
         let attachment = ContextAttachment::Selection {
             path,
@@ -2219,11 +2304,9 @@ impl Workspace {
         if need_trailing_space {
             insertion.push(' ');
         }
-        let next = format!("{}{insertion}{}", &value[..start], &value[end..]);
-        let caret = start + insertion.len();
+        self.agent_panel.suppress_next_completion_update = true;
         self.agent_panel.composer_input.update(cx, |input, cx| {
-            input.set_value(next, window, cx);
-            input.set_selected_range(caret..caret, cx);
+            input.edit_ranges(&[(start..end, insertion)], window, cx);
             input.focus(window, cx);
         });
         cx.notify();
@@ -2249,7 +2332,6 @@ impl Workspace {
             self.agent_panel.probe_task = Task::ready(());
             self.agent_panel.sessions_task = Task::ready(());
             self.agent_panel.worktree_roots_task = Task::ready(());
-            self.agent_panel.repo_files_task = Task::ready(());
             self.agent_panel.skills_task = Task::ready(());
             if let Some(handle) = self.agent_panel.active_handle.take() {
                 _ = handle.driver.send(AgentCommand::Shutdown);
@@ -2264,9 +2346,8 @@ impl Workspace {
             self.agent_panel.sessions_loading_more = false;
             self.agent_panel.sessions_last_fetched = None;
             self.agent_panel.picker_worktree_roots.clear();
-            self.agent_panel.repo_files_cache.clear();
-            self.agent_panel.repo_dirs_cache.clear();
-            self.agent_panel.repo_files_project_key = None;
+            self.agent_panel.completion_file_cache.borrow_mut().take();
+            self.agent_panel.file_picker_cache.borrow_mut().take();
             self.agent_panel.local_skills.clear();
             self.agent_panel.skills_project_key = None;
             self.agent_panel.probed_project_key = None;
@@ -2276,17 +2357,21 @@ impl Workspace {
             self.agent_panel.remote_agent_config = None;
             let default_langs =
                 crate::language::resources::LanguageResources::installed().code_languages();
+            let find_history = self.agent_find_history();
             self.agent_panel.transcript_view.update(cx, |view, cx| {
                 view.set_code_languages(default_langs, cx);
                 view.set_repository(None, cx);
+                view.set_find_history(find_history, cx);
             });
             return;
         };
 
         let code_languages = repo.language_resources().code_languages();
+        let find_history = self.agent_find_history();
         self.agent_panel.transcript_view.update(cx, |view, cx| {
             view.set_code_languages(code_languages, cx);
             view.set_repository(Some(repo.clone()), cx);
+            view.set_find_history(find_history, cx);
         });
 
         let project_key = ProjectAgentHub::project_key(&repo);
@@ -2303,7 +2388,6 @@ impl Workspace {
             self.agent_panel.probe_task = Task::ready(());
             self.agent_panel.sessions_task = Task::ready(());
             self.agent_panel.worktree_roots_task = Task::ready(());
-            self.agent_panel.repo_files_task = Task::ready(());
             self.agent_panel.skills_task = Task::ready(());
             self.stash_active_session(cx);
             if had_active {
@@ -2322,9 +2406,8 @@ impl Workspace {
             self.agent_panel.sessions_last_fetched = None;
             self.agent_panel.picker_worktree_roots.clear();
             self.agent_panel.sessions_error = None;
-            self.agent_panel.repo_files_cache.clear();
-            self.agent_panel.repo_dirs_cache.clear();
-            self.agent_panel.repo_files_project_key = None;
+            self.agent_panel.completion_file_cache.borrow_mut().take();
+            self.agent_panel.file_picker_cache.borrow_mut().take();
             self.agent_panel.local_skills.clear();
             self.agent_panel.skills_project_key = None;
             self.agent_panel.probed_project_key = None;
@@ -2527,54 +2610,11 @@ impl Workspace {
             self.refresh_agent_sessions(window, cx);
         }
 
-        if self.agent_panel.repo_files_project_key.as_deref() != Some(repo.root.as_path()) {
-            self.refresh_agent_repo_files(window, cx);
-        }
+        self.ensure_locator_catalog_warm(window, cx);
 
         if self.agent_panel.skills_project_key.as_deref() != Some(repo.root.as_path()) {
             self.refresh_agent_local_skills(window, cx);
         }
-    }
-
-    pub(in crate::workspace) fn refresh_agent_repo_files(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(repo) = self.repository.clone() else {
-            return;
-        };
-        let root_key = repo.root.clone();
-        self.agent_panel.repo_files_project_key = Some(root_key.clone());
-        self.agent_panel.repo_files_task = cx.spawn_in(window, async move |workspace, cx| {
-            let (paths, dirs) = cx
-                .background_spawn(async move {
-                    let mut list = Vec::new();
-                    let mut dirs = Vec::new();
-                    if let Ok(snapshot) = repo.complete_tree() {
-                        for entries in snapshot.children.values() {
-                            for entry in entries {
-                                if entry.directory {
-                                    if !entry.path.as_os_str().is_empty() {
-                                        dirs.push(format!("{}/", entry.path.to_string_lossy()));
-                                    }
-                                } else {
-                                    list.push(entry.path.to_string_lossy().into_owned());
-                                }
-                            }
-                        }
-                    }
-                    (list, dirs)
-                })
-                .await;
-            _ = workspace.update(cx, |this, cx| {
-                if this.repository.as_ref().is_some_and(|r| r.root == root_key) {
-                    this.agent_panel.repo_files_cache = paths;
-                    this.agent_panel.repo_dirs_cache = dirs;
-                    cx.notify();
-                }
-            });
-        });
     }
 
     fn restorable_agent_session_path(&mut self, is_remote: bool) -> Option<PathBuf> {
@@ -4855,13 +4895,17 @@ impl Workspace {
         let next_text = if current.trim().is_empty() {
             restored_text
         } else if restored_text.is_empty() {
-            current
+            current.clone()
         } else {
             format!("{restored_text}\n{current}")
         };
-        self.agent_panel.composer_input.update(cx, |state, cx| {
-            state.set_value(next_text, window, cx);
-        });
+        if next_text != current {
+            let current_len = current.len();
+            self.agent_panel.suppress_next_completion_update = true;
+            self.agent_panel.composer_input.update(cx, |state, cx| {
+                state.edit_ranges(&[(0..current_len, next_text)], window, cx);
+            });
+        }
         self.agent_panel.completion = None;
         self.focus_agent_composer(window, cx);
         cx.notify();
@@ -4958,11 +5002,14 @@ impl Workspace {
             }
         };
 
-        let caret = target.len();
-        self.agent_panel.composer_input.update(cx, |input, cx| {
-            input.set_value(target, window, cx);
-            input.set_selected_range(caret..caret, cx);
-        });
+        let current = self.agent_panel.composer_input.read(cx).value();
+        if current.as_ref() != target.as_str() {
+            let current_len = current.len();
+            self.agent_panel.suppress_next_completion_update = true;
+            self.agent_panel.composer_input.update(cx, |input, cx| {
+                input.edit_ranges(&[(0..current_len, target)], window, cx);
+            });
+        }
         cx.notify();
         true
     }
@@ -7708,6 +7755,7 @@ impl Workspace {
                 self.agent_panel.subagents.clear();
                 self.agent_panel.subagent_order.clear();
                 self.agent_panel.focused_subagent_id = None;
+                self.agent_panel.subagents_strip_collapsed = false;
                 self.agent_panel.main_draft_text.clear();
                 self.agent_panel.main_draft_attachments.clear();
                 if self.agent_panel.prompt_history.is_empty() {
@@ -8025,9 +8073,13 @@ impl Workspace {
                     } else {
                         format!("{restored}\n{current}")
                     };
-                    self.agent_panel.composer_input.update(cx, |state, cx| {
-                        state.set_value(next, window, cx);
-                    });
+                    if next != current {
+                        let current_len = current.len();
+                        self.agent_panel.suppress_next_completion_update = true;
+                        self.agent_panel.composer_input.update(cx, |state, cx| {
+                            state.edit_ranges(&[(0..current_len, next)], window, cx);
+                        });
+                    }
                 }
             }
             AgentEvent::SessionInfoChanged {
@@ -8263,10 +8315,13 @@ impl Workspace {
                                 queued,
                                 &mut self.agent_panel.attachments,
                                 &mut self.agent_panel.next_image_attachment_id,
-                                current,
-                            ) {
+                                current.clone(),
+                            ) && next_text != current
+                            {
+                                let current_len = current.len();
+                                self.agent_panel.suppress_next_completion_update = true;
                                 self.agent_panel.composer_input.update(cx, |state, cx| {
-                                    state.set_value(next_text, window, cx);
+                                    state.edit_ranges(&[(0..current_len, next_text)], window, cx);
                                 });
                             }
                         }
@@ -8613,6 +8668,8 @@ impl Workspace {
             AgentEvent::SubagentUpdated(info) => {
                 let sid = info.session_id.clone();
                 let parent_sid = info.parent_session_id.clone();
+                let had_subagents = !self.agent_panel.subagents.is_empty();
+                let had_active = self.agent_panel.subagents.values().any(|s| s.is_active());
                 let synced_parent = apply_subagent_updated_into(
                     &mut self.agent_panel.subagents,
                     &mut self.agent_panel.subagent_order,
@@ -8620,19 +8677,32 @@ impl Workspace {
                     self.agent_panel.snapshot.session_id.as_deref(),
                     info,
                 );
-                if let Some((synced_parent_sid, idx)) = synced_parent {
+                let has_subagents = !self.agent_panel.subagents.is_empty();
+                let has_active = self.agent_panel.subagents.values().any(|s| s.is_active());
+                update_subagents_strip_auto_collapse(
+                    &mut self.agent_panel.subagents_strip_collapsed,
+                    had_subagents,
+                    has_subagents,
+                    had_active,
+                    has_active,
+                );
+                if let Some((synced_parent_sid, indices)) = synced_parent {
                     if let Some(pid) = synced_parent_sid {
                         if self.agent_panel.focused_subagent_id.as_deref() == Some(pid.as_str())
                             && let Some(parent_sub) = self.agent_panel.subagents.get(&pid)
                         {
                             let parent_transcript = parent_sub.transcript.clone();
                             self.agent_panel.transcript_view.update(cx, |view, cx| {
-                                view.sync_item_at(&parent_transcript, idx, cx);
+                                for idx in indices {
+                                    view.sync_item_at(&parent_transcript, idx, cx);
+                                }
                             });
                         }
                     } else if self.agent_panel.focused_subagent_id.is_none() {
                         self.agent_panel.transcript_view.update(cx, |view, cx| {
-                            view.sync_item_at(&self.agent_panel.transcript, idx, cx);
+                            for idx in indices {
+                                view.sync_item_at(&self.agent_panel.transcript, idx, cx);
+                            }
                         });
                     }
                 }
@@ -8654,6 +8724,8 @@ impl Workspace {
                 usage,
             } => {
                 let sid = info.session_id.clone();
+                let had_subagents = !self.agent_panel.subagents.is_empty();
+                let had_active = self.agent_panel.subagents.values().any(|s| s.is_active());
                 let synced_parent = apply_subagent_history_into(
                     &mut self.agent_panel.subagents,
                     &mut self.agent_panel.subagent_order,
@@ -8664,19 +8736,32 @@ impl Workspace {
                     plan,
                     usage,
                 );
-                if let Some((synced_parent_sid, idx)) = synced_parent {
+                let has_subagents = !self.agent_panel.subagents.is_empty();
+                let has_active = self.agent_panel.subagents.values().any(|s| s.is_active());
+                update_subagents_strip_auto_collapse(
+                    &mut self.agent_panel.subagents_strip_collapsed,
+                    had_subagents,
+                    has_subagents,
+                    had_active,
+                    has_active,
+                );
+                if let Some((synced_parent_sid, indices)) = synced_parent {
                     if let Some(pid) = synced_parent_sid {
                         if self.agent_panel.focused_subagent_id.as_deref() == Some(pid.as_str())
                             && let Some(parent_sub) = self.agent_panel.subagents.get(&pid)
                         {
                             let parent_transcript = parent_sub.transcript.clone();
                             self.agent_panel.transcript_view.update(cx, |view, cx| {
-                                view.sync_item_at(&parent_transcript, idx, cx);
+                                for idx in indices {
+                                    view.sync_item_at(&parent_transcript, idx, cx);
+                                }
                             });
                         }
                     } else if self.agent_panel.focused_subagent_id.is_none() {
                         self.agent_panel.transcript_view.update(cx, |view, cx| {
-                            view.sync_item_at(&self.agent_panel.transcript, idx, cx);
+                            for idx in indices {
+                                view.sync_item_at(&self.agent_panel.transcript, idx, cx);
+                            }
                         });
                     }
                 }
@@ -8698,6 +8783,8 @@ impl Workspace {
                     self.agent_panel.focused_subagent_id.as_deref() == Some(session_id.as_str());
                 let mut composer_draft_restore: Option<(String, Vec<ContextAttachment>)> = None;
                 let mut draft_restore_message: Option<String> = None;
+                let had_subagents = !self.agent_panel.subagents.is_empty();
+                let had_active = self.agent_panel.subagents.values().any(|s| s.is_active());
                 let effect = apply_subagent_event_into(
                     &mut self.agent_panel.subagents,
                     &mut self.agent_panel.subagent_order,
@@ -8706,6 +8793,15 @@ impl Workspace {
                     &session_id,
                     *event,
                     is_focused,
+                );
+                let has_subagents = !self.agent_panel.subagents.is_empty();
+                let has_active = self.agent_panel.subagents.values().any(|s| s.is_active());
+                update_subagents_strip_auto_collapse(
+                    &mut self.agent_panel.subagents_strip_collapsed,
+                    had_subagents,
+                    has_subagents,
+                    had_active,
+                    has_active,
                 );
                 if is_focused && let Some((msg, err)) = effect.prompt_rejected {
                     self.set_agent_last_error(Some(err), cx);
@@ -8769,19 +8865,23 @@ impl Workspace {
                         self.sync_composer_placeholder(window, cx);
                     }
                 }
-                if let Some((synced_parent_sid, idx)) = effect.sync_parent_item {
+                if let Some((synced_parent_sid, indices)) = effect.sync_parent_items {
                     if let Some(pid) = synced_parent_sid {
                         if self.agent_panel.focused_subagent_id.as_deref() == Some(pid.as_str())
                             && let Some(parent_sub) = self.agent_panel.subagents.get(&pid)
                         {
                             let parent_transcript = parent_sub.transcript.clone();
                             self.agent_panel.transcript_view.update(cx, |view, cx| {
-                                view.sync_item_at(&parent_transcript, idx, cx);
+                                for idx in indices {
+                                    view.sync_item_at(&parent_transcript, idx, cx);
+                                }
                             });
                         }
                     } else if self.agent_panel.focused_subagent_id.is_none() {
                         self.agent_panel.transcript_view.update(cx, |view, cx| {
-                            view.sync_item_at(&self.agent_panel.transcript, idx, cx);
+                            for idx in indices {
+                                view.sync_item_at(&self.agent_panel.transcript, idx, cx);
+                            }
                         });
                     }
                 }
@@ -8909,6 +9009,7 @@ impl Workspace {
                 bg.subagents.clear();
                 bg.subagent_order.clear();
                 bg.focused_subagent_id = None;
+                bg.subagents_strip_collapsed = false;
                 bg.main_draft_text.clear();
                 bg.main_draft_attachments.clear();
                 bg.last_error = None;
@@ -9624,12 +9725,23 @@ impl Workspace {
                 }
             }
             AgentEvent::SubagentUpdated(info) => {
+                let had_subagents = !bg.subagents.is_empty();
+                let had_active = bg.subagents.values().any(|s| s.is_active());
                 apply_subagent_updated_into(
                     &mut bg.subagents,
                     &mut bg.subagent_order,
                     &mut bg.transcript,
                     bg.snapshot.session_id.as_deref(),
                     info,
+                );
+                let has_subagents = !bg.subagents.is_empty();
+                let has_active = bg.subagents.values().any(|s| s.is_active());
+                update_subagents_strip_auto_collapse(
+                    &mut bg.subagents_strip_collapsed,
+                    had_subagents,
+                    has_subagents,
+                    had_active,
+                    has_active,
                 );
                 bg.last_active_at = Instant::now();
                 notify_workspace = true;
@@ -9640,6 +9752,8 @@ impl Workspace {
                 plan,
                 usage,
             } => {
+                let had_subagents = !bg.subagents.is_empty();
+                let had_active = bg.subagents.values().any(|s| s.is_active());
                 apply_subagent_history_into(
                     &mut bg.subagents,
                     &mut bg.subagent_order,
@@ -9650,9 +9764,20 @@ impl Workspace {
                     plan,
                     usage,
                 );
+                let has_subagents = !bg.subagents.is_empty();
+                let has_active = bg.subagents.values().any(|s| s.is_active());
+                update_subagents_strip_auto_collapse(
+                    &mut bg.subagents_strip_collapsed,
+                    had_subagents,
+                    has_subagents,
+                    had_active,
+                    has_active,
+                );
                 notify_workspace = true;
             }
             AgentEvent::SubagentEvent { session_id, event } => {
+                let had_subagents = !bg.subagents.is_empty();
+                let had_active = bg.subagents.values().any(|s| s.is_active());
                 let effect = apply_subagent_event_into(
                     &mut bg.subagents,
                     &mut bg.subagent_order,
@@ -9661,6 +9786,15 @@ impl Workspace {
                     &session_id,
                     *event,
                     false,
+                );
+                let has_subagents = !bg.subagents.is_empty();
+                let has_active = bg.subagents.values().any(|s| s.is_active());
+                update_subagents_strip_auto_collapse(
+                    &mut bg.subagents_strip_collapsed,
+                    had_subagents,
+                    has_subagents,
+                    had_active,
+                    has_active,
                 );
                 if let Some((msg, err)) = effect.prompt_rejected
                     && let Some(sub) = bg.subagents.get_mut(&session_id)
@@ -10202,48 +10336,109 @@ impl Workspace {
 
 fn merge_tool_call_progress(existing: &[AssistantBlock], incoming: &mut [AssistantBlock]) {
     for next in incoming.iter_mut() {
-        let AssistantBlock::ToolCall {
-            id,
-            status,
-            partial_output,
-            output,
-            is_error,
-            duration_ms,
-            repo_paths,
-            ..
-        } = next
-        else {
-            continue;
-        };
-        if let Some(AssistantBlock::ToolCall {
-            status: prev_status,
-            partial_output: prev_partial,
-            output: prev_output,
-            is_error: prev_err,
-            duration_ms: prev_dur,
-            repo_paths: prev_paths,
-            ..
-        }) = existing
-            .iter()
-            .find(|b| matches!(b, AssistantBlock::ToolCall { id: prev_id, .. } if prev_id == id))
-            && *status == ToolCallStatus::StreamingArgs
-            && *prev_status != ToolCallStatus::StreamingArgs
-        {
-            *status = *prev_status;
-            if partial_output.is_none() {
-                *partial_output = prev_partial.clone();
+        match next {
+            AssistantBlock::ToolCall {
+                id,
+                status,
+                partial_output,
+                output,
+                is_error,
+                duration_ms,
+                repo_paths,
+                ..
+            } => {
+                if let Some(AssistantBlock::ToolCall {
+                    status: prev_status,
+                    partial_output: prev_partial,
+                    output: prev_output,
+                    is_error: prev_err,
+                    duration_ms: prev_dur,
+                    repo_paths: prev_paths,
+                    ..
+                }) = existing.iter().find(
+                    |b| matches!(b, AssistantBlock::ToolCall { id: prev_id, .. } if prev_id == id),
+                ) && *status == ToolCallStatus::StreamingArgs
+                    && *prev_status != ToolCallStatus::StreamingArgs
+                {
+                    *status = *prev_status;
+                    if partial_output.is_none() {
+                        *partial_output = prev_partial.clone();
+                    }
+                    if output.is_none() {
+                        *output = prev_output.clone();
+                    }
+                    *is_error = *prev_err;
+                    if duration_ms.is_none() {
+                        *duration_ms = *prev_dur;
+                    }
+                    if repo_paths.is_empty() {
+                        *repo_paths = prev_paths.clone();
+                    }
+                }
             }
-            if output.is_none() {
-                *output = prev_output.clone();
+            AssistantBlock::Subagent {
+                session_id,
+                latest_activity,
+                ..
+            } => {
+                if latest_activity.is_none()
+                    && let Some(AssistantBlock::Subagent {
+                        latest_activity: prev_activity,
+                        ..
+                    }) = existing.iter().find(|b| {
+                        matches!(
+                            b,
+                            AssistantBlock::Subagent {
+                                session_id: prev_sid,
+                                ..
+                            } if prev_sid == session_id
+                        )
+                    })
+                {
+                    *latest_activity = prev_activity.clone();
+                }
             }
-            *is_error = *prev_err;
-            if duration_ms.is_none() {
-                *duration_ms = *prev_dur;
+            AssistantBlock::SessionMessage {
+                message_id,
+                peer_title,
+                ..
+            } => {
+                if peer_title.as_deref().is_none_or(|t| t.trim().is_empty())
+                    && let Some(AssistantBlock::SessionMessage {
+                        peer_title: prev_title,
+                        ..
+                    }) = existing.iter().find(|b| {
+                        matches!(
+                            b,
+                            AssistantBlock::SessionMessage {
+                                message_id: prev_mid,
+                                ..
+                            } if prev_mid == message_id
+                        )
+                    })
+                    && prev_title.as_deref().is_some_and(|t| !t.trim().is_empty())
+                {
+                    *peer_title = prev_title.clone();
+                }
             }
-            if repo_paths.is_empty() {
-                *repo_paths = prev_paths.clone();
-            }
+            _ => {}
         }
+    }
+}
+
+fn update_subagents_strip_auto_collapse(
+    collapsed: &mut bool,
+    had_subagents: bool,
+    has_subagents: bool,
+    had_active: bool,
+    has_active: bool,
+) {
+    if !had_subagents && has_subagents {
+        *collapsed = !has_active;
+    } else if had_active && !has_active {
+        *collapsed = true;
+    } else if !had_active && has_active {
+        *collapsed = false;
     }
 }
 
@@ -10302,7 +10497,7 @@ struct SubagentEventEffect {
     sync_focused_tool: Option<(usize, String)>,
     settled_focused: Option<bool>,
     streaming_changed: Option<bool>,
-    sync_parent_item: Option<(Option<String>, usize)>,
+    sync_parent_items: Option<(Option<String>, Vec<usize>)>,
     prompt_rejected: Option<(String, String)>,
     sync_paths: Vec<PathBuf>,
     needs_rescan: bool,
@@ -10312,32 +10507,57 @@ struct SubagentEventEffect {
 fn sync_inline_card_in_transcript(
     transcript: &mut [TranscriptItem],
     sub: &SubagentViewState,
-) -> Option<usize> {
+) -> Vec<usize> {
     let next_title = sub.display_title();
     let next_desc = sub.info.description.clone();
     let next_state = sub.info.state.clone();
     let next_cancel = sub.info.capabilities.can_cancel;
     let next_activity = sub.latest_activity.clone();
+    let target_sid = sub.info.session_id.as_str();
+    let mut updated_card = false;
+    let mut touched = Vec::new();
     for (idx, item) in transcript.iter_mut().enumerate().rev() {
+        let mut touched_item = false;
         match item {
             TranscriptItem::Assistant { blocks, .. } => {
                 for block in blocks.iter_mut().rev() {
-                    if let AssistantBlock::Subagent {
-                        session_id,
-                        title,
-                        description,
-                        state,
-                        can_cancel,
-                        latest_activity,
-                    } = block
-                        && session_id == &sub.info.session_id
-                    {
-                        *title = next_title;
-                        *description = next_desc;
-                        *state = next_state;
-                        *can_cancel = next_cancel;
-                        *latest_activity = next_activity;
-                        return Some(idx);
+                    match block {
+                        AssistantBlock::Subagent {
+                            session_id,
+                            title,
+                            description,
+                            state,
+                            can_cancel,
+                            latest_activity,
+                        } if !updated_card && session_id == target_sid => {
+                            *title = next_title.clone();
+                            *description = next_desc.clone();
+                            *state = next_state.clone();
+                            *can_cancel = next_cancel;
+                            *latest_activity = next_activity.clone();
+                            updated_card = true;
+                            touched_item = true;
+                        }
+                        AssistantBlock::SessionMessage {
+                            sender_session_id,
+                            recipient_session_id,
+                            incoming,
+                            peer_title,
+                            ..
+                        } => {
+                            let peer_sid = if *incoming {
+                                sender_session_id.as_deref()
+                            } else {
+                                recipient_session_id.as_deref()
+                            };
+                            if peer_sid == Some(target_sid)
+                                && peer_title.as_deref() != Some(next_title.as_str())
+                            {
+                                *peer_title = Some(next_title.clone());
+                                touched_item = true;
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -10349,18 +10569,42 @@ fn sync_inline_card_in_transcript(
                 can_cancel,
                 latest_activity,
                 ..
-            } if session_id == &sub.info.session_id => {
-                *title = next_title;
-                *description = next_desc;
-                *state = next_state;
+            } if !updated_card && session_id == target_sid => {
+                *title = next_title.clone();
+                *description = next_desc.clone();
+                *state = next_state.clone();
                 *can_cancel = next_cancel;
-                *latest_activity = next_activity;
-                return Some(idx);
+                *latest_activity = next_activity.clone();
+                updated_card = true;
+                touched_item = true;
+            }
+            TranscriptItem::SessionMessage {
+                sender_session_id,
+                recipient_session_id,
+                incoming,
+                peer_title,
+                ..
+            } => {
+                let peer_sid = if *incoming {
+                    sender_session_id.as_deref()
+                } else {
+                    recipient_session_id.as_deref()
+                };
+                if peer_sid == Some(target_sid)
+                    && peer_title.as_deref() != Some(next_title.as_str())
+                {
+                    *peer_title = Some(next_title.clone());
+                    touched_item = true;
+                }
             }
             _ => {}
         }
+        if touched_item {
+            touched.push(idx);
+        }
     }
-    None
+    touched.reverse();
+    touched
 }
 
 fn sync_parent_inline_card(
@@ -10368,17 +10612,20 @@ fn sync_parent_inline_card(
     root_transcript: &mut [TranscriptItem],
     root_session_id: Option<&str>,
     child_sid: &str,
-) -> Option<(Option<String>, usize)> {
+) -> Option<(Option<String>, Vec<usize>)> {
     let sub = subagents.get(child_sid)?.clone();
     let parent_sid = sub.info.parent_session_id.clone();
     if !parent_sid.is_empty()
         && root_session_id != Some(parent_sid.as_str())
         && let Some(parent_sub) = subagents.get_mut(&parent_sid)
-        && let Some(idx) = sync_inline_card_in_transcript(&mut parent_sub.transcript, &sub)
     {
-        return Some((Some(parent_sid), idx));
+        let touched = sync_inline_card_in_transcript(&mut parent_sub.transcript, &sub);
+        if !touched.is_empty() {
+            return Some((Some(parent_sid), touched));
+        }
     }
-    sync_inline_card_in_transcript(root_transcript, &sub).map(|idx| (None, idx))
+    let touched = sync_inline_card_in_transcript(root_transcript, &sub);
+    (!touched.is_empty()).then_some((None, touched))
 }
 
 fn apply_subagent_updated_into(
@@ -10387,7 +10634,7 @@ fn apply_subagent_updated_into(
     root_transcript: &mut [TranscriptItem],
     root_session_id: Option<&str>,
     info: SubagentInfo,
-) -> Option<(Option<String>, usize)> {
+) -> Option<(Option<String>, Vec<usize>)> {
     let sid = info.session_id.clone();
     if !subagents.contains_key(&sid) {
         subagent_order.push(sid.clone());
@@ -10428,7 +10675,7 @@ fn apply_subagent_history_into(
     messages: Vec<TranscriptItem>,
     plan: Vec<AgentPlanEntry>,
     usage: Option<AgentUsage>,
-) -> Option<(Option<String>, usize)> {
+) -> Option<(Option<String>, Vec<usize>)> {
     let sid = info.session_id.clone();
     if !subagents.contains_key(&sid) {
         subagent_order.push(sid.clone());
@@ -10693,7 +10940,7 @@ fn apply_subagent_event_into(
     }
 
     if activity_changed {
-        effect.sync_parent_item =
+        effect.sync_parent_items =
             sync_parent_inline_card(subagents, root_transcript, root_session_id, session_id);
     }
     effect

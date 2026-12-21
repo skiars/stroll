@@ -38,7 +38,11 @@ use crate::{
     },
 };
 
-use super::{attach_agent_path_hover, show_agent_link_context_menu};
+use super::{
+    attach_agent_path_hover,
+    search::{AgentSearchState, PlainField, RowSearchHighlights, render_highlighted_text},
+    show_agent_link_context_menu,
+};
 
 pub(super) const TRANSCRIPT_OVERDRAW: Pixels = px(240.);
 pub(super) const MAX_TEXT_VIEW_CACHE: usize = 512;
@@ -92,6 +96,7 @@ pub(super) enum TranscriptRow {
         step_count: usize,
         thinking_count: usize,
         tool_count: usize,
+        subagent_count: usize,
         edit_count: usize,
         edited_files: Arc<[SharedString]>,
         error_count: usize,
@@ -178,10 +183,13 @@ pub(super) enum TranscriptRow {
     SessionMessage {
         item_idx: usize,
         id: SharedString,
+        key: SharedString,
         message_id: SharedString,
         sender_session_id: Option<SharedString>,
         recipient_session_id: Option<SharedString>,
         incoming: bool,
+        from_parent: bool,
+        peer_title: Option<SharedString>,
         text: SharedString,
     },
     WaitingIndicator,
@@ -196,7 +204,7 @@ pub(in crate::workspace) struct ToolExpandedContent {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-enum CachedRawText {
+pub(super) enum CachedRawText {
     Single(SharedString),
     Pair(SharedString, SharedString),
 }
@@ -227,12 +235,12 @@ impl RawTextRef<'_> {
     }
 }
 
-struct CachedTextView {
-    state: Entity<TextViewState>,
+pub(super) struct CachedTextView {
+    pub(super) state: Entity<TextViewState>,
     extensions: MarkdownExtensions,
     has_rich_extensions: bool,
-    text: SharedString,
-    raw_text: CachedRawText,
+    pub(super) text: SharedString,
+    pub(super) raw_text: CachedRawText,
     last_used: u64,
 }
 
@@ -382,6 +390,7 @@ struct CachedRowSnapshot {
     link_preview_host: Entity<LinkPreviewHost>,
     expanded_thinking: bool,
     expanded_tool: bool,
+    expanded_session_message: bool,
     expanded_tool_content: Option<ToolExpandedContent>,
     active_streaming: bool,
     can_fork: bool,
@@ -395,6 +404,7 @@ struct CachedRowSnapshot {
         Option<(SharedString, Entity<TextViewState>)>,
     )>,
     bash_output_view: Option<Entity<TextViewState>>,
+    row_highlights: Option<Arc<RowSearchHighlights>>,
 }
 
 impl CachedRowSnapshot {
@@ -435,6 +445,7 @@ impl CachedRowSnapshot {
             && option_arc_ptr_eq(&self.repository, &other.repository)
             && self.expanded_thinking == other.expanded_thinking
             && self.expanded_tool == other.expanded_tool
+            && self.expanded_session_message == other.expanded_session_message
             && self.expanded_tool_content == other.expanded_tool_content
             && self.active_streaming == other.active_streaming
             && self.can_fork == other.can_fork
@@ -463,6 +474,7 @@ impl CachedRowSnapshot {
             }
             && self.bash_output_view.as_ref().map(Entity::entity_id)
                 == other.bash_output_view.as_ref().map(Entity::entity_id)
+            && option_arc_ptr_eq(&self.row_highlights, &other.row_highlights)
     }
 }
 
@@ -496,9 +508,9 @@ impl Render for TranscriptRowView {
 /// triggering `Workspace::render()`, and typing in the composer/editor skips
 /// re-rendering this view via `.cached(...)`.
 pub(in crate::workspace) struct AgentTranscriptView {
-    workspace: WeakEntity<Workspace>,
-    list_state: ListState,
-    rows: Vec<TranscriptRow>,
+    pub(super) workspace: WeakEntity<Workspace>,
+    pub(super) list_state: ListState,
+    pub(super) rows: Vec<TranscriptRow>,
     synced_item_count: usize,
     turns: Vec<TurnEntry>,
     has_waiting_indicator: bool,
@@ -510,13 +522,15 @@ pub(in crate::workspace) struct AgentTranscriptView {
     expanded_groups: HashSet<SharedString>,
     expanded_thinking: HashSet<SharedString>,
     expanded_tools: HashSet<SharedString>,
+    expanded_session_messages: HashSet<SharedString>,
     promoted_groups: HashSet<SharedString>,
     seen_text_keys: HashSet<SharedString>,
     expanded_tool_cache: HashMap<SharedString, ToolExpandedContent>,
     running_activity_states: HashMap<SharedString, ThrottledActivityState>,
     running_activity_timer: Task<()>,
-    text_view_cache: HashMap<SharedString, CachedTextView>,
+    pub(super) text_view_cache: HashMap<SharedString, CachedTextView>,
     row_pool: HashMap<SharedString, PooledRowView>,
+    pub(super) search: AgentSearchState,
     lru_clock: u64,
     style_epoch: u64,
     handlers_epoch: u64,
@@ -526,7 +540,7 @@ pub(in crate::workspace) struct AgentTranscriptView {
     displayed_images: Entity<DisplayedImages>,
     image_thumbnails: Entity<ImageThumbnails>,
     link_preview_host: Entity<LinkPreviewHost>,
-    font_size: Pixels,
+    pub(super) font_size: Pixels,
     cached_md_style: Option<(StyleCacheKey, DocumentMarkdownStyle)>,
     cached_handlers: Option<CachedTextViewHandlers>,
     last_viewport_width: Rc<Cell<Option<Pixels>>>,
@@ -576,6 +590,7 @@ impl AgentTranscriptView {
             expanded_groups: HashSet::new(),
             expanded_thinking: HashSet::new(),
             expanded_tools: HashSet::new(),
+            expanded_session_messages: HashSet::new(),
             promoted_groups: HashSet::new(),
             seen_text_keys: HashSet::new(),
             expanded_tool_cache: HashMap::new(),
@@ -583,6 +598,7 @@ impl AgentTranscriptView {
             running_activity_timer: Task::ready(()),
             text_view_cache: HashMap::new(),
             row_pool: HashMap::new(),
+            search: AgentSearchState::default(),
             lru_clock: 0,
             style_epoch: 0,
             handlers_epoch: 0,
@@ -789,6 +805,7 @@ impl AgentTranscriptView {
         self.expanded_groups.clear();
         self.expanded_thinking.clear();
         self.expanded_tools.clear();
+        self.expanded_session_messages.clear();
         self.promoted_groups.clear();
         self.seen_text_keys.clear();
         self.expanded_tool_cache.clear();
@@ -796,6 +813,7 @@ impl AgentTranscriptView {
         self.running_activity_timer = Task::ready(());
         self.text_view_cache.clear();
         self.row_pool.clear();
+        self.search.clear_for_reset();
         self.link_preview_host.update(cx, |host, cx| host.clear(cx));
         self.has_waiting_indicator = false;
         self.editing_from_item = None;
@@ -854,6 +872,7 @@ impl AgentTranscriptView {
         self.list_state.splice_with_height_hints(0..0, hints);
         self.list_state.set_follow_mode(FollowMode::Tail);
         self.list_state.scroll_to_end();
+        self.refresh_find_immediately(cx);
         cx.notify();
     }
 
@@ -873,6 +892,7 @@ impl AgentTranscriptView {
         } else {
             cx.notify();
         }
+        self.schedule_find_refresh(cx);
     }
 
     pub(in crate::workspace) fn sync_item_at(
@@ -891,7 +911,11 @@ impl AgentTranscriptView {
         if item_idx == self.synced_item_count {
             if matches!(
                 item,
-                TranscriptItem::User { .. } | TranscriptItem::SessionMessage { incoming: true, .. }
+                TranscriptItem::User { .. }
+                    | TranscriptItem::SessionMessage {
+                        from_parent: true,
+                        ..
+                    }
             ) || self.turns.is_empty()
             {
                 let (turn_key, selector_id) = turn_identity(item_idx, item);
@@ -940,6 +964,7 @@ impl AgentTranscriptView {
         if self.sync_waiting_indicator_for_items(items) {
             cx.notify();
         }
+        self.schedule_find_refresh(cx);
     }
 
     pub(in crate::workspace) fn sync_tool_call(
@@ -1050,6 +1075,7 @@ impl AgentTranscriptView {
 
             let thinking_keys: Vec<SharedString> = self.expanded_thinking.drain().collect();
             let tool_keys: Vec<SharedString> = self.expanded_tools.drain().collect();
+            let smsg_keys: Vec<SharedString> = self.expanded_session_messages.drain().collect();
             self.expanded_tool_cache.clear();
             self.expanded_groups.clear();
             self.promoted_groups.clear();
@@ -1065,6 +1091,13 @@ impl AgentTranscriptView {
                 let pool_key = SharedString::from(format!("tool:{call_id}"));
                 self.invalidate_pooled_row(&pool_key, cx);
                 if let Some(row_idx) = self.find_tool_row_index(&call_id) {
+                    self.list_state.remeasure_items(row_idx..row_idx + 1);
+                }
+            }
+            for key in smsg_keys {
+                let pool_key = SharedString::from(format!("smsg:{key}"));
+                self.invalidate_pooled_row(&pool_key, cx);
+                if let Some(row_idx) = self.find_session_message_row_index(&key) {
                     self.list_state.remeasure_items(row_idx..row_idx + 1);
                 }
             }
@@ -1109,7 +1142,41 @@ impl AgentTranscriptView {
                                 }
                             }
                         }
-                        AssistantBlock::Text { .. } | AssistantBlock::Subagent { .. } => {}
+                        AssistantBlock::SessionMessage {
+                            message_id,
+                            from_parent: false,
+                            ..
+                        } => {
+                            let key =
+                                session_message_key(id, item_idx, Some(block_idx), message_id);
+                            if self.expanded_session_messages.remove(&key) {
+                                let pool_key = SharedString::from(format!("smsg:{key}"));
+                                self.invalidate_pooled_row(&pool_key, cx);
+                                if let Some(row_idx) = self.find_session_message_row_index(&key) {
+                                    self.list_state.remeasure_items(row_idx..row_idx + 1);
+                                }
+                            }
+                        }
+                        AssistantBlock::Text { .. }
+                        | AssistantBlock::Subagent { .. }
+                        | AssistantBlock::SessionMessage {
+                            from_parent: true, ..
+                        } => {}
+                    }
+                }
+            } else if let Some(TranscriptItem::SessionMessage {
+                id,
+                message_id,
+                from_parent: false,
+                ..
+            }) = items.get(item_idx)
+            {
+                let key = session_message_key(id, item_idx, None, message_id);
+                if self.expanded_session_messages.remove(&key) {
+                    let pool_key = SharedString::from(format!("smsg:{key}"));
+                    self.invalidate_pooled_row(&pool_key, cx);
+                    if let Some(row_idx) = self.find_session_message_row_index(&key) {
+                        self.list_state.remeasure_items(row_idx..row_idx + 1);
                     }
                 }
             }
@@ -1131,8 +1198,11 @@ impl AgentTranscriptView {
                 && steps.len() >= 2
             {
                 let group_key = steps[0].group_key(&turn.turn_key);
-                if steps[0].is_expanded(&self.expanded_thinking, &self.expanded_tools)
-                    && self.promoted_groups.insert(group_key.clone())
+                if steps[0].is_expanded(
+                    &self.expanded_thinking,
+                    &self.expanded_tools,
+                    &self.expanded_session_messages,
+                ) && self.promoted_groups.insert(group_key.clone())
                 {
                     self.expanded_groups.insert(group_key);
                 }
@@ -1423,6 +1493,7 @@ impl AgentTranscriptView {
     pub(in crate::workspace) fn scroll_to_bottom(&mut self, cx: &mut Context<Self>) {
         self.list_state.set_follow_mode(FollowMode::Tail);
         self.list_state.scroll_to_end();
+        self.refresh_find_immediately(cx);
         cx.notify();
     }
 
@@ -1454,6 +1525,11 @@ impl AgentTranscriptView {
     #[cfg(test)]
     pub(crate) fn is_thinking_expanded(&self, key: &str) -> bool {
         self.expanded_thinking.contains(key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_session_message_expanded(&self, key: &str) -> bool {
+        self.expanded_session_messages.contains(key)
     }
 
     #[cfg(test)]
@@ -1562,6 +1638,9 @@ impl AgentTranscriptView {
             TranscriptRow::AssistantToolCall { call_id, .. } => {
                 self.expanded_tools.contains(call_id)
             }
+            TranscriptRow::SessionMessage {
+                key, from_parent, ..
+            } => !*from_parent && self.expanded_session_messages.contains(key),
             _ => false,
         };
         estimate_row_height(row, expanded, self.font_size)
@@ -1581,6 +1660,15 @@ impl AgentTranscriptView {
             matches!(
                 row,
                 TranscriptRow::AssistantThinking { key: k, .. } if k.as_ref() == key
+            )
+        })
+    }
+
+    fn find_session_message_row_index(&self, key: &str) -> Option<usize> {
+        self.rows.iter().rposition(|row| {
+            matches!(
+                row,
+                TranscriptRow::SessionMessage { key: k, .. } if k.as_ref() == key
             )
         })
     }
@@ -1804,7 +1892,7 @@ impl AgentTranscriptView {
         }
     }
 
-    fn invalidate_pooled_row(&mut self, key: &SharedString, cx: &mut Context<Self>) {
+    pub(super) fn invalidate_pooled_row(&mut self, key: &SharedString, cx: &mut Context<Self>) {
         if let Some(entry) = self.row_pool.get_mut(key) {
             entry.notified_generation = self.notify_generation;
             entry.entity.update(cx, |_, cx| cx.notify());
@@ -2099,6 +2187,18 @@ impl AgentTranscriptView {
         cx.notify();
     }
 
+    fn toggle_session_message(&mut self, key: SharedString, cx: &mut Context<Self>) {
+        if !self.expanded_session_messages.remove(&key) {
+            self.expanded_session_messages.insert(key.clone());
+        }
+        let pool_key = SharedString::from(format!("smsg:{key}"));
+        self.invalidate_pooled_row(&pool_key, cx);
+        if let Some(row_idx) = self.find_session_message_row_index(&key) {
+            self.list_state.remeasure_items(row_idx..row_idx + 1);
+        }
+        cx.notify();
+    }
+
     fn toggle_tool_call(&mut self, call_id: SharedString, cx: &mut Context<Self>) {
         if self.expanded_tools.remove(&call_id) {
             self.expanded_tool_cache.remove(&call_id);
@@ -2241,6 +2341,32 @@ impl AgentTranscriptView {
         })
     }
 
+    fn apply_search_state_to_text_view(
+        &mut self,
+        cache_key: &SharedString,
+        state: &Entity<TextViewState>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ranges) = self.search.text_view_highlights.get(cache_key) {
+            let accent = cx.theme().accent;
+            super::search::apply_text_view_highlights(state, ranges, accent, cx);
+            self.search.highlighted_text_views.insert(cache_key.clone());
+        } else if self.search.highlighted_text_views.remove(cache_key) {
+            state.update(cx, |tv, cx| tv.clear_range_highlights(cx));
+        }
+        if self
+            .search
+            .pending_reveal
+            .as_ref()
+            .is_some_and(|(pending_key, _)| pending_key == cache_key)
+            && let Some((_, local_range)) = self.search.pending_reveal.take()
+        {
+            state.update(cx, |tv, cx| {
+                _ = tv.scroll_to_range(local_range, None, true, cx);
+            });
+        }
+    }
+
     fn prepare_row_snapshot(
         &mut self,
         index: usize,
@@ -2261,7 +2387,10 @@ impl AgentTranscriptView {
         let mut is_edit_target = false;
         let mut expanded_thinking = false;
         let mut expanded_tool = false;
+        let mut expanded_session_message = false;
         let mut expanded_tool_content = None;
+        let row_highlights =
+            row_pool_key(&row).and_then(|key| self.search.row_highlights.get(&key).cloned());
         let mut assistant_text_view = None;
         let mut user_body_view = None;
         let mut thinking_view = None;
@@ -2275,12 +2404,14 @@ impl AgentTranscriptView {
                 is_edit_target = self.editing_from_item == Some(*item_idx);
                 if !body.trim().is_empty() {
                     let cache_key = SharedString::from(format!("agent-user-body:{id}:{item_idx}"));
-                    user_body_view = Some(self.get_or_create_static_text_view(
+                    let state = self.get_or_create_static_text_view(
                         &cache_key,
                         RawTextRef::Single(body),
                         || escape_literal_markdown(body.as_ref()),
                         cx,
-                    ));
+                    );
+                    self.apply_search_state_to_text_view(&cache_key, &state, cx);
+                    user_body_view = Some(state);
                 }
             }
             TranscriptRow::AssistantTextChunk {
@@ -2289,8 +2420,9 @@ impl AgentTranscriptView {
                 streaming,
                 ..
             } => {
-                assistant_text_view =
-                    Some(self.get_or_create_text_view(cache_key, text, *streaming, cx));
+                let (state, ext) = self.get_or_create_text_view(cache_key, text, *streaming, cx);
+                self.apply_search_state_to_text_view(cache_key, &state, cx);
+                assistant_text_view = Some((state, ext));
             }
             TranscriptRow::AssistantThinking {
                 key,
@@ -2308,6 +2440,12 @@ impl AgentTranscriptView {
                         cx,
                     ));
                 }
+            }
+            TranscriptRow::SessionMessage {
+                key, from_parent, ..
+            } => {
+                expanded_session_message =
+                    !*from_parent && self.expanded_session_messages.contains(key);
             }
             TranscriptRow::AssistantToolCall { call_id, .. } => {
                 expanded_tool = self.expanded_tools.contains(call_id);
@@ -2369,12 +2507,14 @@ impl AgentTranscriptView {
             } => {
                 if !output.trim().is_empty() {
                     let key = SharedString::from(format!("agent-bash-output:{id}:{item_idx}"));
-                    bash_output_view = Some(self.get_or_create_static_text_view(
+                    let state = self.get_or_create_static_text_view(
                         &key,
                         RawTextRef::Single(output),
                         || fenced_markdown("", output.as_ref()),
                         cx,
-                    ));
+                    );
+                    self.apply_search_state_to_text_view(&key, &state, cx);
+                    bash_output_view = Some(state);
                 }
             }
             _ => {}
@@ -2402,6 +2542,7 @@ impl AgentTranscriptView {
             link_preview_host: self.link_preview_host.clone(),
             expanded_thinking,
             expanded_tool,
+            expanded_session_message,
             expanded_tool_content,
             active_streaming: self.active_streaming,
             can_fork: self.can_fork,
@@ -2411,6 +2552,7 @@ impl AgentTranscriptView {
             thinking_view,
             tool_views,
             bash_output_view,
+            row_highlights,
         }
     }
 }
@@ -2451,7 +2593,7 @@ fn compute_row_bottom_pad(index: usize, row_count: usize, row: &TranscriptRow) -
     }
 }
 
-fn row_pool_key(row: &TranscriptRow) -> Option<SharedString> {
+pub(super) fn row_pool_key(row: &TranscriptRow) -> Option<SharedString> {
     Some(match row {
         TranscriptRow::User { item_idx, id, .. } => {
             SharedString::from(format!("user:{item_idx}:{id}"))
@@ -2489,9 +2631,7 @@ fn row_pool_key(row: &TranscriptRow) -> Option<SharedString> {
             session_id,
             ..
         } => SharedString::from(format!("subagent:{session_id}:{item_idx}")),
-        TranscriptRow::SessionMessage { item_idx, id, .. } => {
-            SharedString::from(format!("smsg:{id}:{item_idx}"))
-        }
+        TranscriptRow::SessionMessage { key, .. } => SharedString::from(format!("smsg:{key}")),
         TranscriptRow::WaitingIndicator => return None,
     })
 }
@@ -2518,6 +2658,7 @@ impl CachedRowSnapshot {
                 step_count,
                 thinking_count,
                 tool_count,
+                subagent_count,
                 edit_count,
                 edited_files,
                 error_count,
@@ -2532,6 +2673,7 @@ impl CachedRowSnapshot {
                 *step_count,
                 *thinking_count,
                 *tool_count,
+                *subagent_count,
                 *edit_count,
                 edited_files,
                 *error_count,
@@ -2597,7 +2739,7 @@ impl CachedRowSnapshot {
                 .bg(colors.danger.opacity(0.09))
                 .text_size(meta_size)
                 .text_color(colors.danger)
-                .child(message.clone())
+                .child(self.highlight_field(message.clone(), PlainField::Primary))
                 .into_any_element(),
             TranscriptRow::Compaction {
                 item_idx,
@@ -2622,7 +2764,7 @@ impl CachedRowSnapshot {
                     div()
                         .text_size(meta_size)
                         .text_color(colors.ink)
-                        .child(summary.clone()),
+                        .child(self.highlight_field(summary.clone(), PlainField::Primary)),
                 )
                 .into_any_element(),
             TranscriptRow::BranchSummary {
@@ -2647,7 +2789,7 @@ impl CachedRowSnapshot {
                     div()
                         .text_size(meta_size)
                         .text_color(colors.ink)
-                        .child(summary.clone()),
+                        .child(self.highlight_field(summary.clone(), PlainField::Primary)),
                 )
                 .into_any_element(),
             TranscriptRow::BashExecution {
@@ -2675,13 +2817,13 @@ impl CachedRowSnapshot {
                         .text_size(micro_size)
                         .font_medium()
                         .text_color(colors.muted)
-                        .child(custom_type.clone()),
+                        .child(self.highlight_field(custom_type.clone(), PlainField::Secondary)),
                 )
                 .child(
                     div()
                         .text_size(meta_size)
                         .text_color(colors.ink)
-                        .child(content.clone()),
+                        .child(self.highlight_field(content.clone(), PlainField::Primary)),
                 )
                 .into_any_element(),
             TranscriptRow::SystemNotice {
@@ -2694,7 +2836,7 @@ impl CachedRowSnapshot {
                 .py_1()
                 .text_size(meta_size)
                 .text_color(colors.muted)
-                .child(message.clone())
+                .child(self.highlight_field(message.clone(), PlainField::Primary))
                 .into_any_element(),
             TranscriptRow::SubagentCard {
                 item_idx,
@@ -2716,18 +2858,24 @@ impl CachedRowSnapshot {
             ),
             TranscriptRow::SessionMessage {
                 item_idx,
+                key,
                 message_id,
                 sender_session_id,
                 recipient_session_id,
                 incoming,
+                from_parent,
+                peer_title,
                 text,
                 ..
             } => self.render_session_message_row(
                 *item_idx,
+                key,
                 message_id,
                 sender_session_id.as_ref(),
                 recipient_session_id.as_ref(),
                 *incoming,
+                *from_parent,
+                peer_title.as_ref(),
                 text,
             ),
             TranscriptRow::WaitingIndicator => div().into_any_element(),
@@ -2746,6 +2894,14 @@ impl CachedRowSnapshot {
             .when(self.dim_for_edit, |row| row.opacity(0.45))
             .child(inner)
             .into_any_element()
+    }
+
+    fn highlight_field(&self, text: SharedString, field: PlainField) -> AnyElement {
+        let ranges = self
+            .row_highlights
+            .as_deref()
+            .map_or(&[][..], |hl| hl.get(field));
+        render_highlighted_text(text, ranges, self.colors)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2810,13 +2966,22 @@ impl CachedRowSnapshot {
             SubagentState::Unknown => icon(IconName::Bot, colors.muted, 13.).into_any_element(),
         };
 
+        let display_title = SharedString::from(collapse_single_line(title.as_ref()));
         let subtitle = match state {
             SubagentState::Idle {
                 error_message: Some(err),
                 ..
-            } => Some(SharedString::from(err.clone())),
-            _ => latest_activity.cloned(),
-        };
+            } => Some((collapse_single_line(err), PlainField::Tertiary)),
+            _ => latest_activity
+                .map(|s| (collapse_single_line(s.as_ref()), PlainField::Tertiary))
+                .filter(|(s, _)| !s.is_empty()),
+        }
+        .or_else(|| {
+            description
+                .map(|d| (collapse_single_line(d.as_ref()), PlainField::Secondary))
+                .filter(|(s, _)| !s.is_empty())
+        });
+        let has_detail = subtitle.is_some();
 
         let selector_id = format!("agent-subagent-card:{session_id}");
         let cancel_selector = format!("agent-subagent-card-cancel:{session_id}");
@@ -2825,15 +2990,17 @@ impl CachedRowSnapshot {
         let focus_ws = self.workspace.clone();
         let cancel_ws = self.workspace.clone();
 
-        v_flex()
+        h_flex()
             .id(SharedString::from(selector_id.clone()))
             .debug_selector(move || selector_id.clone())
             .w_full()
             .min_w_0()
-            .px_2p5()
-            .py_2()
-            .gap_1()
-            .rounded(px(8.))
+            .min_h(px(26.))
+            .px_2()
+            .py_1()
+            .gap_1p5()
+            .items_center()
+            .rounded(px(7.))
             .border_1()
             .border_color(if active {
                 colors.accent.opacity(0.35)
@@ -2848,108 +3015,175 @@ impl CachedRowSnapshot {
                     ws.focus_subagent(click_session.clone(), window, cx);
                 });
             })
+            .child(lead_indicator)
             .child(
-                h_flex()
-                    .w_full()
+                div()
                     .min_w_0()
-                    .gap_2()
-                    .items_center()
-                    .child(lead_indicator)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(meta_size)
-                            .font_medium()
-                            .text_color(colors.ink)
-                            .child(title.clone()),
-                    )
-                    .when_some(
-                        description.filter(|d| !d.trim().is_empty()).cloned(),
-                        |row, desc| {
-                            row.child(
-                                div()
-                                    .max_w(px(160.))
-                                    .truncate()
-                                    .px_1p5()
-                                    .py(px(1.))
-                                    .rounded(px(4.))
-                                    .bg(colors.soft)
-                                    .text_size(micro_size)
-                                    .text_color(colors.muted)
-                                    .child(desc),
-                            )
-                        },
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(micro_size)
-                            .text_color(status_color)
-                            .child(status_label),
-                    )
-                    .when(can_cancel && active, |row| {
-                        row.child(
-                            compact_icon_button(
-                                SharedString::from(cancel_selector.clone()),
-                                IconName::Square,
-                                t!("agent.subagent_cancel"),
-                            )
-                            .debug_selector(move || cancel_selector.clone())
-                            .size(px(18.))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(move |_, _, cx| {
-                                cx.stop_propagation();
-                                _ = cancel_ws.update(cx, |ws, cx| {
-                                    ws.cancel_subagent(cancel_session.clone(), cx);
-                                });
-                            }),
-                        )
-                    })
-                    .child(icon(IconName::ChevronRight, colors.muted, 12.)),
+                    .when(!has_detail, |el| el.flex_1())
+                    .when(has_detail, |el| el.max_w(px(170.)))
+                    .truncate()
+                    .text_size(meta_size)
+                    .font_medium()
+                    .text_color(colors.ink)
+                    .child(if display_title.as_ref() == title.as_ref() {
+                        self.highlight_field(display_title, PlainField::Primary)
+                    } else {
+                        display_title.into_any_element()
+                    }),
             )
-            .when_some(subtitle.filter(|s| !s.trim().is_empty()), |card, line| {
-                card.child(
+            .when_some(subtitle, |row, (line, field)| {
+                let is_raw = match field {
+                    PlainField::Secondary => {
+                        description.is_some_and(|d| d.as_ref() == line.as_str())
+                    }
+                    PlainField::Tertiary => {
+                        latest_activity.is_some_and(|a| a.as_ref() == line.as_str())
+                    }
+                    _ => false,
+                };
+                let shared_line = SharedString::from(line);
+                row.child(
                     div()
-                        .w_full()
+                        .flex_1()
                         .min_w_0()
                         .truncate()
                         .text_size(micro_size)
                         .text_color(colors.muted)
-                        .child(line),
+                        .child(if is_raw {
+                            self.highlight_field(shared_line, field)
+                        } else {
+                            shared_line.into_any_element()
+                        }),
                 )
             })
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(micro_size)
+                    .text_color(status_color)
+                    .child(status_label),
+            )
+            .when(can_cancel && active, |row| {
+                row.child(
+                    compact_icon_button(
+                        SharedString::from(cancel_selector.clone()),
+                        IconName::Square,
+                        t!("agent.subagent_cancel"),
+                    )
+                    .debug_selector(move || cancel_selector.clone())
+                    .size(px(18.))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        _ = cancel_ws.update(cx, |ws, cx| {
+                            ws.cancel_subagent(cancel_session.clone(), cx);
+                        });
+                    }),
+                )
+            })
+            .child(icon(IconName::ChevronRight, colors.muted, 11.))
             .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_session_message_row(
         &self,
         item_idx: usize,
+        key: &SharedString,
         message_id: &SharedString,
         sender_session_id: Option<&SharedString>,
         recipient_session_id: Option<&SharedString>,
         incoming: bool,
+        from_parent: bool,
+        peer_title: Option<&SharedString>,
         text: &SharedString,
     ) -> AnyElement {
         let colors = self.colors;
         let meta_size = self.meta_size;
         let micro_size = self.micro_size;
-        let label = if incoming {
-            if sender_session_id.is_some() {
-                t!("agent.session_message_from_parent")
-            } else {
-                t!("agent.session_message_from_subagent")
-            }
+        let label = if from_parent {
+            t!("agent.session_message_from_parent")
+        } else if incoming {
+            t!("agent.session_message_from_subagent")
         } else {
             t!("agent.session_message_outgoing")
         };
-        let target_hint = if incoming {
+        let fallback_peer = if incoming {
             sender_session_id
         } else {
             recipient_session_id
         };
+        let peer_badge = peer_title
+            .map(|s| collapse_single_line(s.as_ref()))
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                fallback_peer
+                    .map(|s| collapse_single_line(s.as_ref()))
+                    .filter(|s| !s.is_empty())
+            });
         let selector_id = format!("agent-session-message:{message_id}");
+
+        if from_parent {
+            return v_flex()
+                .id(SharedString::from(format!(
+                    "agent-session-message:{message_id}:{item_idx}"
+                )))
+                .debug_selector(move || selector_id.clone())
+                .w_full()
+                .min_w_0()
+                .px_2p5()
+                .py_2()
+                .gap_1()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(colors.border.opacity(0.8))
+                .bg(colors.soft.opacity(0.45))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap_1p5()
+                        .items_center()
+                        .child(icon(IconName::Bot, colors.accent, 12.))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(micro_size)
+                                .font_medium()
+                                .text_color(colors.accent)
+                                .child(label),
+                        )
+                        .when_some(peer_badge, |row, hint| {
+                            row.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(micro_size)
+                                    .text_color(colors.muted)
+                                    .child(hint),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_size(meta_size)
+                        .text_color(colors.ink)
+                        .child(self.highlight_field(text.clone(), PlainField::Primary)),
+                )
+                .into_any_element();
+        }
+
+        let expanded = self.expanded_session_message;
+        let toggle_key = key.clone();
+        let transcript = self.transcript.clone();
+        let copy_text = text.clone();
+        let toggle_selector = format!("agent-session-message-toggle:{message_id}");
+        let body_selector = format!("agent-session-message-body:{message_id}");
+        let preview_text = normalize_preview_lines(text.as_ref(), 2);
+        let has_text = !text.trim().is_empty();
 
         v_flex()
             .id(SharedString::from(format!(
@@ -2958,49 +3192,114 @@ impl CachedRowSnapshot {
             .debug_selector(move || selector_id.clone())
             .w_full()
             .min_w_0()
-            .px_2p5()
-            .py_2()
-            .gap_1()
             .rounded(px(8.))
+            .overflow_hidden()
             .border_1()
-            .border_color(colors.border.opacity(0.8))
-            .bg(colors.soft.opacity(0.45))
+            .border_color(colors.border.opacity(0.65))
+            .bg(colors.soft.opacity(0.38))
             .child(
                 h_flex()
+                    .id(SharedString::from(format!(
+                        "agent-session-message-hdr:{message_id}:{item_idx}"
+                    )))
+                    .debug_selector(move || toggle_selector.clone())
                     .w_full()
                     .min_w_0()
+                    .min_h(px(26.))
+                    .px_2()
+                    .py_1()
                     .gap_1p5()
                     .items_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(colors.hover.opacity(0.45)))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _, cx| {
+                        _ = transcript.update(cx, |this, cx| {
+                            this.toggle_session_message(toggle_key.clone(), cx);
+                        });
+                    })
+                    .child(icon(
+                        if expanded {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        },
+                        colors.muted,
+                        11.,
+                    ))
                     .child(icon(IconName::Bot, colors.accent, 12.))
                     .child(
                         div()
+                            .flex_shrink_0()
                             .text_size(micro_size)
                             .font_medium()
                             .text_color(colors.accent)
                             .child(label),
                     )
-                    .when_some(
-                        target_hint.filter(|s| !s.is_empty()).cloned(),
-                        |row, hint| {
-                            row.child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(micro_size)
-                                    .text_color(colors.muted)
-                                    .child(hint),
+                    .when_some(peer_badge, |row, hint| {
+                        row.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(micro_size)
+                                .text_color(colors.muted)
+                                .child(hint),
+                        )
+                    })
+                    .when(expanded && has_text, |hdr| {
+                        hdr.child(
+                            compact_icon_button(
+                                SharedString::from(format!(
+                                    "agent-session-message-copy:{message_id}:{item_idx}"
+                                )),
+                                IconName::Copy,
+                                t!("messages.copy"),
                             )
-                        },
-                    ),
+                            .size(px(18.))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    copy_text.to_string(),
+                                ));
+                                toast::info(window, cx, t!("messages.copied"));
+                            }),
+                        )
+                    }),
             )
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .text_size(meta_size)
-                    .text_color(colors.ink)
-                    .child(text.clone()),
-            )
+            .when(!expanded && !preview_text.is_empty(), |card| {
+                card.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .px_2()
+                        .pb_1()
+                        .overflow_hidden()
+                        .line_clamp(2)
+                        .text_ellipsis()
+                        .text_size(micro_size)
+                        .text_color(colors.muted)
+                        .child(preview_text),
+                )
+            })
+            .when(expanded && has_text, |card| {
+                card.child(
+                    div()
+                        .debug_selector(move || body_selector.clone())
+                        .w_full()
+                        .min_w_0()
+                        .px_2p5()
+                        .pb_2()
+                        .text_size(meta_size)
+                        .text_color(colors.ink)
+                        .child(truncate_inline_display(
+                            text.as_ref(),
+                            MAX_INLINE_THINKING_BYTES,
+                            MAX_INLINE_THINKING_LINES,
+                        )),
+                )
+            })
             .into_any_element()
     }
 
@@ -3122,7 +3421,10 @@ impl CachedRowSnapshot {
                                             .text_size(meta_size)
                                             .font_medium()
                                             .text_color(colors.ink)
-                                            .child(chip.label.clone()),
+                                            .child(self.highlight_field(
+                                                SharedString::from(chip.label.clone()),
+                                                PlainField::UserChip(cidx),
+                                            )),
                                     );
                                 attach_agent_path_hover(
                                     chip_el,
@@ -3239,6 +3541,7 @@ impl CachedRowSnapshot {
         step_count: usize,
         thinking_count: usize,
         tool_count: usize,
+        subagent_count: usize,
         edit_count: usize,
         edited_files: &[SharedString],
         error_count: usize,
@@ -3259,6 +3562,9 @@ impl CachedRowSnapshot {
             if tool_count > 0 {
                 details.push(t!("agent.turn_steps_tools", count = tool_count).into_owned());
             }
+            if subagent_count > 0 {
+                details.push(t!("agent.turn_steps_subagents", count = subagent_count).into_owned());
+            }
             if details.is_empty() {
                 base.clone()
             } else {
@@ -3272,11 +3578,14 @@ impl CachedRowSnapshot {
         } else {
             None
         };
-        let summary_text = if running && let Some(activity) = running_activity {
-            activity.to_string()
-        } else {
-            settled_text
-        };
+        let summary_text = normalize_preview_lines(
+            if running && let Some(activity) = running_activity {
+                activity.as_ref()
+            } else {
+                settled_text.as_str()
+            },
+            2,
+        );
 
         let toggle_turn_key = turn_key.clone();
         let toggle_group_key = group_key.clone();
@@ -3339,7 +3648,9 @@ impl CachedRowSnapshot {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .truncate()
+                    .overflow_hidden()
+                    .line_clamp(2)
+                    .text_ellipsis()
                     .text_size(meta_size)
                     .text_color(colors.muted)
                     .child(summary_text),
@@ -3566,10 +3877,12 @@ impl CachedRowSnapshot {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .truncate()
+                            .overflow_hidden()
+                            .line_clamp(2)
+                            .text_ellipsis()
                             .text_size(meta_size)
                             .text_color(colors.muted)
-                            .child(header_text),
+                            .child(normalize_preview_lines(&header_text, 2)),
                     )
                     .when(expanded && !copy_text.is_empty(), |hdr| {
                         hdr.child(
@@ -3681,11 +3994,13 @@ impl CachedRowSnapshot {
                     .when(primary_path.is_some() || summary.is_some(), |el| {
                         el.flex_shrink(1.)
                     })
-                    .truncate()
+                    .overflow_hidden()
+                    .line_clamp(2)
+                    .text_ellipsis()
                     .text_size(meta_size)
                     .font_semibold()
                     .text_color(colors.ink)
-                    .child(display_name.clone()),
+                    .child(normalize_preview_lines(display_name.as_ref(), 2)),
             )
             .when_some(primary_path.cloned(), |row, path| {
                 let click_path = path.to_string();
@@ -3737,11 +4052,13 @@ impl CachedRowSnapshot {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .truncate()
+                        .overflow_hidden()
+                        .line_clamp(2)
+                        .text_ellipsis()
                         .font_family(code_font.clone())
                         .text_size(micro_size)
                         .text_color(colors.muted)
-                        .child(summary),
+                        .child(normalize_preview_lines(summary.as_ref(), 2)),
                 )
             });
 
@@ -3983,16 +4300,26 @@ impl CachedRowSnapshot {
                             .gap_1p5()
                             .items_center()
                             .child(icon(IconName::Terminal, colors.muted, 12.))
-                            .child(
+                            .child({
+                                let clamped_cmd = normalize_preview_lines(command.as_ref(), 2);
                                 div()
                                     .flex_1()
                                     .min_w_0()
                                     .font_family(code_font)
                                     .text_size(meta_size)
                                     .text_color(colors.ink)
-                                    .truncate()
-                                    .child(command.clone()),
-                            ),
+                                    .overflow_hidden()
+                                    .line_clamp(2)
+                                    .text_ellipsis()
+                                    .child(if clamped_cmd == command.as_ref() {
+                                        self.highlight_field(
+                                            command.clone(),
+                                            PlainField::BashCommand,
+                                        )
+                                    } else {
+                                        clamped_cmd.into_any_element()
+                                    })
+                            }),
                     )
                     .when(cancelled, |row| {
                         row.child(
@@ -4042,7 +4369,7 @@ impl CachedRowSnapshot {
     }
 }
 
-fn escape_literal_markdown(text: &str) -> String {
+pub(super) fn escape_literal_markdown(text: &str) -> String {
     let normalized = text.replace("\r\n", "\n");
     let mut out = String::with_capacity(normalized.len() + 32);
     let mut lines = normalized.split('\n').peekable();
@@ -4101,23 +4428,57 @@ impl Render for AgentTranscriptView {
         let last_width = self.last_viewport_width.clone();
         let width_list_state = self.list_state.clone();
         let weak_view = cx.weak_entity();
+        let focus_ws = self.workspace.clone();
+        let focus_view = cx.weak_entity();
         let width_observer = canvas(
             move |bounds, window, cx| {
                 let width = bounds.size.width;
-                if width <= px(0.) {
-                    return;
-                }
-                if let Some(prev) = last_width.get() {
-                    if (prev - width).abs() > px(0.5) {
+                if width > px(0.) {
+                    if let Some(prev) = last_width.get() {
+                        if (prev - width).abs() > px(0.5) {
+                            last_width.set(Some(width));
+                            width_list_state.remeasure();
+                            let view = weak_view.clone();
+                            window.defer(cx, move |_, cx| {
+                                _ = view.update(cx, |_, cx| cx.notify());
+                            });
+                        }
+                    } else {
                         last_width.set(Some(width));
-                        width_list_state.remeasure();
-                        let view = weak_view.clone();
-                        window.defer(cx, move |_, cx| {
-                            _ = view.update(cx, |_, cx| cx.notify());
-                        });
                     }
-                } else {
-                    last_width.set(Some(width));
+                }
+                let focused_tv = focus_view
+                    .read_with(cx, |tv, cx| {
+                        tv.text_view_cache
+                            .values()
+                            .any(|entry| entry.state.read(cx).focus_handle().is_focused(window))
+                    })
+                    .unwrap_or(false);
+                if focused_tv {
+                    let ws = focus_ws.clone();
+                    let view = focus_view.clone();
+                    window.defer(cx, move |window, cx| {
+                        let needs_focus = ws
+                            .read_with(cx, |ws, cx| {
+                                !ws.agent_panel.panel_focus.contains_focused(window, cx)
+                            })
+                            .unwrap_or(false);
+                        if needs_focus {
+                            let still_focused_tv = view
+                                .read_with(cx, |tv, cx| {
+                                    tv.text_view_cache.values().any(|entry| {
+                                        entry.state.read(cx).focus_handle().is_focused(window)
+                                    })
+                                })
+                                .unwrap_or(false);
+                            if still_focused_tv {
+                                _ = ws.update(cx, |ws, cx| {
+                                    ws.agent_panel.transcript_focus.focus(window, cx);
+                                    cx.notify();
+                                });
+                            }
+                        }
+                    });
                 }
             },
             |_, (), _, _| {},
@@ -4333,7 +4694,11 @@ fn partition_turns(items: &[TranscriptItem]) -> Vec<(SharedString, SharedString,
     for (idx, item) in items.iter().enumerate().skip(1) {
         if matches!(
             item,
-            TranscriptItem::User { .. } | TranscriptItem::SessionMessage { incoming: true, .. }
+            TranscriptItem::User { .. }
+                | TranscriptItem::SessionMessage {
+                    from_parent: true,
+                    ..
+                }
         ) {
             let (turn_key, selector_id) = turn_identity(start, &items[start]);
             turns.push((turn_key, selector_id, start..idx));
@@ -4532,8 +4897,44 @@ pub(super) fn format_running_edit_badge(
     }
 }
 
+pub(super) fn collapse_single_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub(super) fn normalize_preview_lines(text: &str, max_lines: usize) -> String {
+    if max_lines == 0 {
+        return String::new();
+    }
+    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    let kept: Vec<&str> = lines.by_ref().take(max_lines).collect();
+    if kept.is_empty() {
+        return String::new();
+    }
+    let has_more = lines.next().is_some();
+    let mut out = kept.join("\n");
+    if has_more {
+        out.push('…');
+    }
+    out
+}
+
+fn session_message_key(
+    item_id: &str,
+    item_idx: usize,
+    block_idx: Option<usize>,
+    message_id: &str,
+) -> SharedString {
+    if !message_id.is_empty() {
+        SharedString::from(message_id.to_owned())
+    } else if let Some(b) = block_idx {
+        SharedString::from(format!("{item_id}:{item_idx}:{b}"))
+    } else {
+        SharedString::from(format!("{item_id}:{item_idx}"))
+    }
+}
+
 fn format_running_tool_activity(name: &str, arguments: &Value, repo_paths: &[String]) -> String {
-    let disp = display_tool_name(name);
+    let disp = collapse_single_line(&display_tool_name(name));
     if let Some(path) = tool_primary_path(arguments, repo_paths) {
         let fname = file_name(std::path::Path::new(path));
         if !fname.is_empty() {
@@ -4544,7 +4945,10 @@ fn format_running_tool_activity(name: &str, arguments: &Value, repo_paths: &[Str
         }
     }
     if let Some(summary) = tool_call_summary(name, arguments, repo_paths) {
-        return format!("{disp} {summary}");
+        let clean = collapse_single_line(&summary);
+        if !clean.is_empty() {
+            return format!("{disp} {clean}");
+        }
     }
     disp
 }
@@ -4579,6 +4983,30 @@ enum TurnStep<'a> {
         exit_code: Option<i32>,
         cancelled: bool,
     },
+    Subagent {
+        item_idx: usize,
+        item_id: &'a str,
+        block_idx: Option<usize>,
+        session_id: &'a str,
+        title: &'a str,
+        description: Option<&'a str>,
+        state: &'a SubagentState,
+        can_cancel: bool,
+        latest_activity: Option<&'a str>,
+    },
+    SessionMessage {
+        item_idx: usize,
+        item_id: &'a str,
+        block_idx: Option<usize>,
+        key: SharedString,
+        message_id: &'a str,
+        sender_session_id: Option<&'a str>,
+        recipient_session_id: Option<&'a str>,
+        incoming: bool,
+        from_parent: bool,
+        peer_title: Option<&'a str>,
+        text: &'a str,
+    },
 }
 
 impl TurnStep<'_> {
@@ -4586,7 +5014,9 @@ impl TurnStep<'_> {
         match self {
             Self::Thinking { item_idx, .. }
             | Self::ToolCall { item_idx, .. }
-            | Self::BashExecution { item_idx, .. } => *item_idx,
+            | Self::BashExecution { item_idx, .. }
+            | Self::Subagent { item_idx, .. }
+            | Self::SessionMessage { item_idx, .. } => *item_idx,
         }
     }
 
@@ -4617,6 +5047,33 @@ impl TurnStep<'_> {
                     SharedString::from(format!("{turn_key}:g:bash:{id}:{item_idx}"))
                 }
             }
+            Self::Subagent {
+                item_idx,
+                item_id,
+                block_idx,
+                session_id,
+                ..
+            } => {
+                if item_id.is_empty() {
+                    SharedString::from(format!("{turn_key}:g:sub:{item_idx}:{session_id}"))
+                } else {
+                    SharedString::from(format!(
+                        "{turn_key}:g:sub:{item_id}:{}:{session_id}",
+                        block_idx.unwrap_or(0)
+                    ))
+                }
+            }
+            Self::SessionMessage {
+                item_idx,
+                block_idx,
+                message_id,
+                ..
+            } => match block_idx {
+                Some(b) => {
+                    SharedString::from(format!("{turn_key}:g:smsg:{message_id}:{item_idx}:{b}"))
+                }
+                None => SharedString::from(format!("{turn_key}:g:smsg:{message_id}:{item_idx}")),
+            },
         }
     }
 
@@ -4624,11 +5081,15 @@ impl TurnStep<'_> {
         &self,
         expanded_thinking: &HashSet<SharedString>,
         expanded_tools: &HashSet<SharedString>,
+        expanded_session_messages: &HashSet<SharedString>,
     ) -> bool {
         match self {
             Self::Thinking { key, redacted, .. } => !*redacted && expanded_thinking.contains(key),
             Self::ToolCall { id, .. } => expanded_tools.contains(*id),
-            Self::BashExecution { .. } => false,
+            Self::SessionMessage {
+                key, from_parent, ..
+            } => !*from_parent && expanded_session_messages.contains(key),
+            Self::BashExecution { .. } | Self::Subagent { .. } => false,
         }
     }
 
@@ -4707,6 +5168,54 @@ impl TurnStep<'_> {
                     cancelled: *cancelled,
                 });
             }
+            Self::Subagent {
+                item_idx,
+                item_id,
+                session_id,
+                title,
+                description,
+                state,
+                can_cancel,
+                latest_activity,
+                ..
+            } => {
+                out.push(TranscriptRow::SubagentCard {
+                    item_idx: *item_idx,
+                    id: SharedString::from(*item_id),
+                    session_id: SharedString::from(*session_id),
+                    title: SharedString::from(*title),
+                    description: description.map(SharedString::from),
+                    state: (*state).clone(),
+                    can_cancel: *can_cancel,
+                    latest_activity: latest_activity.map(SharedString::from),
+                });
+            }
+            Self::SessionMessage {
+                item_idx,
+                item_id,
+                key,
+                message_id,
+                sender_session_id,
+                recipient_session_id,
+                incoming,
+                from_parent,
+                peer_title,
+                text,
+                ..
+            } => {
+                out.push(TranscriptRow::SessionMessage {
+                    item_idx: *item_idx,
+                    id: SharedString::from(*item_id),
+                    key: key.clone(),
+                    message_id: SharedString::from(*message_id),
+                    sender_session_id: sender_session_id.map(SharedString::from),
+                    recipient_session_id: recipient_session_id.map(SharedString::from),
+                    incoming: *incoming,
+                    from_parent: *from_parent,
+                    peer_title: peer_title.map(SharedString::from),
+                    text: SharedString::from(*text),
+                });
+            }
         }
     }
 }
@@ -4725,16 +5234,6 @@ enum TurnSegment<'a> {
         item_idx: usize,
         item_id: &'a str,
         message: &'a str,
-    },
-    SubagentCard {
-        item_idx: usize,
-        item_id: &'a str,
-        session_id: &'a str,
-        title: &'a str,
-        description: Option<&'a str>,
-        state: &'a SubagentState,
-        can_cancel: bool,
-        latest_activity: Option<&'a str>,
     },
 }
 
@@ -4835,16 +5334,39 @@ fn segment_turn_items<'a>(
                             can_cancel,
                             latest_activity,
                         } => {
-                            flush_steps(&mut pending_steps, false, &mut segments);
-                            segments.push(TurnSegment::SubagentCard {
+                            pending_steps.push(TurnStep::Subagent {
                                 item_idx: idx,
                                 item_id: id,
+                                block_idx: Some(block_idx),
                                 session_id,
                                 title,
                                 description: description.as_deref(),
                                 state,
                                 can_cancel: *can_cancel,
                                 latest_activity: latest_activity.as_deref(),
+                            });
+                        }
+                        AssistantBlock::SessionMessage {
+                            message_id,
+                            sender_session_id,
+                            recipient_session_id,
+                            incoming,
+                            from_parent,
+                            peer_title,
+                            text,
+                        } => {
+                            pending_steps.push(TurnStep::SessionMessage {
+                                item_idx: idx,
+                                item_id: id,
+                                block_idx: Some(block_idx),
+                                key: session_message_key(id, idx, Some(block_idx), message_id),
+                                message_id,
+                                sender_session_id: sender_session_id.as_deref(),
+                                recipient_session_id: recipient_session_id.as_deref(),
+                                incoming: *incoming,
+                                from_parent: *from_parent,
+                                peer_title: peer_title.as_deref(),
+                                text,
                             });
                         }
                     }
@@ -4875,13 +5397,61 @@ fn segment_turn_items<'a>(
                     cancelled: *cancelled,
                 });
             }
+            TranscriptItem::SubagentCard {
+                id,
+                session_id,
+                title,
+                description,
+                state,
+                can_cancel,
+                latest_activity,
+                ..
+            } => {
+                pending_steps.push(TurnStep::Subagent {
+                    item_idx: idx,
+                    item_id: id,
+                    block_idx: None,
+                    session_id,
+                    title,
+                    description: description.as_deref(),
+                    state,
+                    can_cancel: *can_cancel,
+                    latest_activity: latest_activity.as_deref(),
+                });
+            }
+            TranscriptItem::SessionMessage {
+                id,
+                message_id,
+                sender_session_id,
+                recipient_session_id,
+                incoming,
+                from_parent: false,
+                peer_title,
+                text,
+                ..
+            } => {
+                pending_steps.push(TurnStep::SessionMessage {
+                    item_idx: idx,
+                    item_id: id,
+                    block_idx: None,
+                    key: session_message_key(id, idx, None, message_id),
+                    message_id,
+                    sender_session_id: sender_session_id.as_deref(),
+                    recipient_session_id: recipient_session_id.as_deref(),
+                    incoming: *incoming,
+                    from_parent: false,
+                    peer_title: peer_title.as_deref(),
+                    text,
+                });
+            }
             TranscriptItem::User { .. }
             | TranscriptItem::CompactionSummary { .. }
             | TranscriptItem::BranchSummary { .. }
             | TranscriptItem::Custom { .. }
             | TranscriptItem::SystemNotice { .. }
-            | TranscriptItem::SubagentCard { .. }
-            | TranscriptItem::SessionMessage { .. } => {
+            | TranscriptItem::SessionMessage {
+                from_parent: true, ..
+            } => {
                 flush_steps(&mut pending_steps, false, &mut segments);
                 segments.push(TurnSegment::Item(idx));
             }
@@ -4939,6 +5509,7 @@ fn build_turn_rows(
                 let step_count = steps.len();
                 let mut thinking_count = 0usize;
                 let mut tool_count = 0usize;
+                let mut subagent_count = 0usize;
                 let mut edit_count = 0usize;
                 let mut edited_files = Vec::new();
                 let mut error_count = 0usize;
@@ -4979,6 +5550,21 @@ fn build_turn_rows(
                                 error_count += 1;
                             }
                         }
+                        TurnStep::Subagent { state, .. } => {
+                            subagent_count += 1;
+                            if matches!(
+                                state,
+                                SubagentState::Idle {
+                                    error_message: Some(_),
+                                    ..
+                                }
+                            ) {
+                                error_count += 1;
+                            }
+                        }
+                        TurnStep::SessionMessage { .. } => {
+                            subagent_count += 1;
+                        }
                     }
                 }
 
@@ -5012,7 +5598,18 @@ fn build_turn_rows(
                         })
                     });
 
+                let active_subagent = steps.iter().rev().find_map(|step| match step {
+                    TurnStep::Subagent {
+                        title,
+                        state,
+                        latest_activity,
+                        ..
+                    } if state.is_active() => Some((*title, *latest_activity)),
+                    _ => None,
+                });
+
                 let running = active_running_tool.is_some()
+                    || active_subagent.is_some()
                     || steps.iter().any(|step| {
                         matches!(
                             step,
@@ -5028,6 +5625,18 @@ fn build_turn_rows(
                         Some(SharedString::from(format_running_tool_activity(
                             name, arguments, repo_paths,
                         )))
+                    } else if let Some((title, latest_activity)) = active_subagent {
+                        let clean_title = collapse_single_line(title);
+                        let clean_act = latest_activity
+                            .map(collapse_single_line)
+                            .filter(|s| !s.is_empty());
+                        let text = match (clean_title.is_empty(), clean_act) {
+                            (false, Some(act)) => format!("{clean_title}: {act}"),
+                            (false, None) => clean_title,
+                            (true, Some(act)) => act,
+                            (true, None) => t!("agent.subagent_status_running").into_owned(),
+                        };
+                        Some(SharedString::from(text))
                     } else if running && matches!(steps.last(), Some(TurnStep::Thinking { .. })) {
                         Some(SharedString::from(
                             t!("agent.thinking_streaming").into_owned(),
@@ -5045,6 +5654,7 @@ fn build_turn_rows(
                     step_count,
                     thinking_count,
                     tool_count,
+                    subagent_count,
                     edit_count,
                     edited_files: Arc::from(edited_files),
                     error_count,
@@ -5105,27 +5715,6 @@ fn build_turn_rows(
                     item_idx,
                     id: SharedString::from(item_id),
                     message: SharedString::from(message),
-                });
-            }
-            TurnSegment::SubagentCard {
-                item_idx,
-                item_id,
-                session_id,
-                title,
-                description,
-                state,
-                can_cancel,
-                latest_activity,
-            } => {
-                rows.push(TranscriptRow::SubagentCard {
-                    item_idx,
-                    id: SharedString::from(item_id),
-                    session_id: SharedString::from(session_id),
-                    title: SharedString::from(title),
-                    description: description.map(SharedString::from),
-                    state: state.clone(),
-                    can_cancel,
-                    latest_activity: latest_activity.map(SharedString::from),
                 });
             }
         }
@@ -5322,6 +5911,28 @@ fn build_assistant_blocks_range(
                     latest_activity: latest_activity.as_deref().map(SharedString::from),
                 });
             }
+            AssistantBlock::SessionMessage {
+                message_id,
+                sender_session_id,
+                recipient_session_id,
+                incoming,
+                from_parent,
+                peer_title,
+                text,
+            } => {
+                out.push(TranscriptRow::SessionMessage {
+                    item_idx,
+                    id: SharedString::from(id),
+                    key: session_message_key(id, item_idx, Some(block_idx), message_id),
+                    message_id: SharedString::from(message_id.as_str()),
+                    sender_session_id: sender_session_id.as_deref().map(SharedString::from),
+                    recipient_session_id: recipient_session_id.as_deref().map(SharedString::from),
+                    incoming: *incoming,
+                    from_parent: *from_parent,
+                    peer_title: peer_title.as_deref().map(SharedString::from),
+                    text: SharedString::from(text.as_str()),
+                });
+            }
         }
     }
 
@@ -5483,16 +6094,21 @@ pub(super) fn build_rows_for_item(
             sender_session_id,
             recipient_session_id,
             incoming,
+            from_parent,
+            peer_title,
             text,
             ..
         } => {
             out.push(TranscriptRow::SessionMessage {
                 item_idx,
                 id: SharedString::from(id.as_str()),
+                key: session_message_key(id, item_idx, None, message_id),
                 message_id: SharedString::from(message_id.as_str()),
                 sender_session_id: sender_session_id.as_deref().map(SharedString::from),
                 recipient_session_id: recipient_session_id.as_deref().map(SharedString::from),
                 incoming: *incoming,
+                from_parent: *from_parent,
+                peer_title: peer_title.as_deref().map(SharedString::from),
                 text: SharedString::from(text.as_str()),
             });
         }
@@ -5579,35 +6195,35 @@ pub(super) fn estimate_row_height(
             let lines = estimate_wrapped_lines(message, 48).clamp(1, 4) as f32;
             px(16. + lines * 15. * scale)
         }
-        TranscriptRow::SubagentCard {
-            latest_activity, ..
+        TranscriptRow::SubagentCard { .. } => scaled(34.),
+        TranscriptRow::SessionMessage {
+            text, from_parent, ..
         } => {
-            if latest_activity
-                .as_ref()
-                .is_some_and(|s| !s.trim().is_empty())
-            {
-                scaled(56.)
+            if *from_parent || expanded {
+                let lines = estimate_wrapped_lines(text, 44).clamp(1, 12) as f32;
+                px(38. + lines * 16. * scale)
             } else {
-                scaled(40.)
+                scaled(54.)
             }
-        }
-        TranscriptRow::SessionMessage { text, .. } => {
-            let lines = estimate_wrapped_lines(text, 44).clamp(1, 8) as f32;
-            px(34. + lines * 16. * scale)
         }
         TranscriptRow::WaitingIndicator => scaled(32.),
     }
 }
 
 fn last_item_has_visible_assistant(items: &[TranscriptItem]) -> bool {
-    let Some(TranscriptItem::Assistant { blocks, .. }) = items.last() else {
-        return false;
-    };
-    blocks.iter().any(|block| match block {
-        AssistantBlock::Text { text } => !text.trim().is_empty(),
-        AssistantBlock::Thinking { thinking, redacted } => *redacted || !thinking.trim().is_empty(),
-        AssistantBlock::ToolCall { .. } | AssistantBlock::Subagent { .. } => true,
-    })
+    match items.last() {
+        Some(TranscriptItem::Assistant { blocks, .. }) => blocks.iter().any(|block| match block {
+            AssistantBlock::Text { text } => !text.trim().is_empty(),
+            AssistantBlock::Thinking { thinking, redacted } => {
+                *redacted || !thinking.trim().is_empty()
+            }
+            AssistantBlock::ToolCall { .. }
+            | AssistantBlock::Subagent { .. }
+            | AssistantBlock::SessionMessage { .. } => true,
+        }),
+        Some(TranscriptItem::SubagentCard { .. } | TranscriptItem::SessionMessage { .. }) => true,
+        _ => false,
+    }
 }
 
 fn should_show_waiting_indicator(active_streaming: bool, items: &[TranscriptItem]) -> bool {
@@ -6507,5 +7123,258 @@ mod unit_tests {
         assert!(super::derived_code_size(px(32.)) > super::derived_code_size(px(13.)));
         assert!(super::derived_meta_size(px(13.)) > super::derived_meta_size(px(10.)));
         assert!(super::derived_micro_size(px(13.)) > super::derived_micro_size(px(10.)));
+    }
+
+    #[test]
+    fn collapse_single_line_and_normalize_preview_lines_handle_newlines_and_utf8() {
+        assert_eq!(
+            super::collapse_single_line("  Graph\r\n\tExplorer  \n  子智能体  "),
+            "Graph Explorer 子智能体"
+        );
+        assert_eq!(super::collapse_single_line("\n\r\t  "), "");
+
+        let multiline = "\n  Message Type: MESSAGE\r\n\n  Sender: /root/graph  \n  Payload: 完成检查  \n  Extra line\n";
+        assert_eq!(
+            super::normalize_preview_lines(multiline, 2),
+            "Message Type: MESSAGE\nSender: /root/graph…"
+        );
+        assert_eq!(
+            super::normalize_preview_lines("单行标题\n\n第二行", 2),
+            "单行标题\n第二行"
+        );
+        assert_eq!(super::normalize_preview_lines("   \n\t\r\n  ", 2), "");
+        assert_eq!(super::normalize_preview_lines("a\nb\nc", 0), "");
+    }
+
+    #[test]
+    fn build_turn_rows_folds_subagents_and_subagent_session_messages_without_splitting_turns() {
+        use crate::agent::protocol::{
+            AssistantBlock, SubagentState, ToolCallStatus, TranscriptItem,
+        };
+        use gpui::SharedString;
+        use serde_json::json;
+        use std::collections::{HashMap, HashSet};
+
+        let items = vec![
+            TranscriptItem::User {
+                id: "u1".into(),
+                text: "Analyze repo".into(),
+                timestamp_ms: None,
+            },
+            TranscriptItem::Assistant {
+                id: "a1".into(),
+                blocks: vec![
+                    AssistantBlock::Thinking {
+                        thinking: "Delegating graph analysis".into(),
+                        redacted: false,
+                    },
+                    AssistantBlock::ToolCall {
+                        id: "tc1".into(),
+                        name: "spawn_agent".into(),
+                        arguments: json!({}),
+                        arguments_raw: String::new(),
+                        status: ToolCallStatus::Completed,
+                        partial_output: None,
+                        output: Some("spawned".into()),
+                        is_error: false,
+                        duration_ms: Some(12),
+                        repo_paths: Vec::new(),
+                    },
+                    AssistantBlock::Subagent {
+                        session_id: "sub-graph".into(),
+                        title: "Graph\nExplorer".into(),
+                        description: Some("Code graph".into()),
+                        state: SubagentState::Running,
+                        can_cancel: true,
+                        latest_activity: Some("Scan\nfiles".into()),
+                    },
+                    AssistantBlock::SessionMessage {
+                        message_id: "sm-1".into(),
+                        sender_session_id: Some("sub-graph".into()),
+                        recipient_session_id: Some("root-1".into()),
+                        incoming: true,
+                        from_parent: false,
+                        peer_title: Some("Graph Explorer".into()),
+                        text: "Line 1\nLine 2\nLine 3".into(),
+                    },
+                    AssistantBlock::Text {
+                        text: "Final summary.".into(),
+                    },
+                ],
+                model: None,
+                provider: None,
+                usage: None,
+                stop_reason: None,
+                error_message: None,
+                streaming: false,
+                timestamp_ms: None,
+            },
+            // Late non-from_parent SessionMessage must NOT split the turn!
+            TranscriptItem::SessionMessage {
+                id: "sm-item".into(),
+                message_id: "sm-2".into(),
+                sender_session_id: Some("sub-graph".into()),
+                recipient_session_id: Some("root-1".into()),
+                incoming: true,
+                from_parent: false,
+                peer_title: Some("Graph Explorer".into()),
+                text: "Follow-up from subagent".into(),
+                timestamp_ms: None,
+            },
+            // Parent prompt inside subagent view DOES start a new turn.
+            TranscriptItem::SessionMessage {
+                id: "sm-parent".into(),
+                message_id: "sm-p1".into(),
+                sender_session_id: Some("root-1".into()),
+                recipient_session_id: Some("sub-graph".into()),
+                incoming: true,
+                from_parent: true,
+                peer_title: Some("Root".into()),
+                text: "Focus on graph".into(),
+                timestamp_ms: None,
+            },
+        ];
+
+        let turns = super::partition_turns(&items);
+        assert_eq!(
+            turns.len(),
+            2,
+            "only from_parent SessionMessage splits turn"
+        );
+        assert_eq!(turns[0].2, 0..3);
+        assert_eq!(turns[1].2, 3..4);
+
+        let rows = super::build_turn_rows(
+            &items,
+            0..3,
+            &SharedString::from("u1:0"),
+            &SharedString::from("u1"),
+            false,
+            false,
+            &HashSet::new(),
+            &HashMap::new(),
+        );
+        assert_eq!(rows.len(), 4);
+        match &rows[1] {
+            super::TranscriptRow::TurnStepsSummary {
+                step_count,
+                thinking_count,
+                tool_count,
+                subagent_count,
+                running,
+                running_activity,
+                ..
+            } => {
+                assert_eq!(*step_count, 4);
+                assert_eq!(*thinking_count, 1);
+                assert_eq!(*tool_count, 1);
+                assert_eq!(*subagent_count, 2);
+                assert!(*running, "active subagent marks group running");
+                assert_eq!(
+                    running_activity.as_deref(),
+                    Some("Graph Explorer: Scan files")
+                );
+            }
+            other => panic!("expected TurnStepsSummary before final text, got {other:?}"),
+        }
+        assert!(matches!(
+            &rows[2],
+            super::TranscriptRow::AssistantTextChunk { text, .. } if text.as_ref() == "Final summary."
+        ));
+        assert!(matches!(
+            &rows[3],
+            super::TranscriptRow::SessionMessage {
+                from_parent: false,
+                ..
+            }
+        ));
+
+        // Subagent with error increments error_count on TurnStepsSummary.
+        let err_items = vec![
+            TranscriptItem::User {
+                id: "u-err".into(),
+                text: "Run".into(),
+                timestamp_ms: None,
+            },
+            TranscriptItem::Assistant {
+                id: "a-err".into(),
+                blocks: vec![
+                    AssistantBlock::Thinking {
+                        thinking: "Checking".into(),
+                        redacted: false,
+                    },
+                    AssistantBlock::Subagent {
+                        session_id: "sub-fail".into(),
+                        title: "Worker".into(),
+                        description: None,
+                        state: SubagentState::Idle {
+                            stop_reason: Some("error".into()),
+                            error_message: Some("boom".into()),
+                        },
+                        can_cancel: false,
+                        latest_activity: None,
+                    },
+                ],
+                model: None,
+                provider: None,
+                usage: None,
+                stop_reason: None,
+                error_message: None,
+                streaming: false,
+                timestamp_ms: None,
+            },
+        ];
+        let err_rows = super::build_turn_rows(
+            &err_items,
+            0..err_items.len(),
+            &SharedString::from("u-err:0"),
+            &SharedString::from("u-err"),
+            true,
+            false,
+            &HashSet::new(),
+            &HashMap::new(),
+        );
+        match &err_rows[1] {
+            super::TranscriptRow::TurnStepsSummary {
+                subagent_count,
+                error_count,
+                running,
+                ..
+            } => {
+                assert_eq!(*subagent_count, 1);
+                assert_eq!(*error_count, 1);
+                assert!(!*running);
+            }
+            other => panic!("expected TurnStepsSummary, got {other:?}"),
+        }
+
+        // Expanded group reveals SubagentCard and SessionMessage rows in order.
+        let mut expanded_groups = HashSet::new();
+        if let super::TranscriptRow::TurnStepsSummary { group_key, .. } = &rows[1] {
+            expanded_groups.insert(group_key.clone());
+        }
+        let expanded_rows = super::build_turn_rows(
+            &items,
+            0..3,
+            &SharedString::from("u1:0"),
+            &SharedString::from("u1"),
+            false,
+            false,
+            &expanded_groups,
+            &HashMap::new(),
+        );
+        assert!(matches!(
+            &expanded_rows[4],
+            super::TranscriptRow::SubagentCard { session_id, .. } if session_id.as_ref() == "sub-graph"
+        ));
+        assert!(matches!(
+            &expanded_rows[5],
+            super::TranscriptRow::SessionMessage {
+                message_id,
+                from_parent: false,
+                peer_title,
+                ..
+            } if message_id.as_ref() == "sm-1" && peer_title.as_deref() == Some("Graph Explorer")
+        ));
     }
 }

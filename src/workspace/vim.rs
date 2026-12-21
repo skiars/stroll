@@ -992,6 +992,12 @@ impl Workspace {
                     .transcript_view
                     .update(cx, |view, cx| view.scroll_to_bottom(cx));
             }
+            Some('/' | '?') => {
+                self.open_agent_find(window, cx);
+            }
+            Some('n' | 'N') => {
+                self.step_agent_find_match(key == Some('N'), cx);
+            }
             Some('i' | 'a') if self.agent_panel.read_only_session.is_none() => {
                 self.focus_agent_composer(window, cx);
             }
