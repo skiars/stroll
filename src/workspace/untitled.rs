@@ -558,6 +558,7 @@ struct RemoteSaveAsDialog {
     session: Option<SshSession>,
     input: Entity<InputState>,
     completion: PathCompletion,
+    suppress_next_completion_refresh: bool,
     ignore_next_confirm: bool,
     _events: Subscription,
 }
@@ -579,6 +580,9 @@ impl RemoteSaveAsDialog {
         let events = cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
             InputEvent::Change => {
                 this.ignore_next_confirm = false;
+                if std::mem::take(&mut this.suppress_next_completion_refresh) {
+                    return;
+                }
                 if this.input.read(cx).value().trim().is_empty() {
                     this.completion.clear();
                     cx.notify();
@@ -602,6 +606,7 @@ impl RemoteSaveAsDialog {
             session,
             input,
             completion: PathCompletion::new(),
+            suppress_next_completion_refresh: false,
             ignore_next_confirm: false,
             _events: events,
         }
@@ -650,9 +655,16 @@ impl RemoteSaveAsDialog {
     }
 
     fn accept_completion(&mut self, entry: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.input.read(cx).value().to_string();
         let completed = self.format_completion(entry, cx);
+        let changed = completed != current;
+        if changed {
+            self.suppress_next_completion_refresh = true;
+        }
         self.input.update(cx, |input, cx| {
-            input.set_value(completed, window, cx);
+            if changed {
+                input.edit_ranges(&[(0..current.len(), completed)], window, cx);
+            }
             input.focus(window, cx);
         });
         self.completion.clear();

@@ -842,3 +842,78 @@ fn repository_menu_reveals_projects_focused_by_keyboard() -> anyhow::Result<()> 
     });
     Ok(())
 }
+
+#[::core::prelude::v1::test]
+fn repository_path_completion_preserves_undo_redo() -> anyhow::Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().canonicalize()?;
+    let target = root.join("alpha-project");
+    fs::create_dir(&target)?;
+    fs::write(root.join("config.toml"), "")?;
+    let store = Arc::new(Store::new(root.join("state"))?);
+    let config = ConfigFile::load(Some(root.join("config.toml")));
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        crate::test_support::text_system(true),
+    );
+    app.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (workspace, visual) = app.add_window_view(|window, cx| {
+        Workspace::with_config(store, config, WorkspaceView::Editor, window, cx)
+    });
+    visual.update(|window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.repository_ui.home = Some(root.join("empty-home"));
+            workspace.choose_repository(&OpenRepository, window, cx);
+        });
+    });
+    frame(visual);
+
+    let typed = format!("{}/alp", root.display());
+    visual.update(|window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.repository_ui.input().update(cx, |input, cx| {
+                input.focus(window, cx);
+            });
+        });
+    });
+    visual.simulate_input(&typed);
+    frame(visual);
+
+    let expected_completed = format!("{}/", target.display());
+    visual.update(|window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.choose_path_completion(target.clone(), window, cx);
+        });
+    });
+    frame(visual);
+    let value = |visual: &mut VisualTestContext| {
+        visual.update(|_, cx| {
+            workspace
+                .read(cx)
+                .repository_ui
+                .input()
+                .read(cx)
+                .value()
+                .to_string()
+        })
+    };
+    assert_eq!(value(visual), expected_completed);
+
+    let (undo, redo) = if cfg!(target_os = "macos") {
+        ("cmd-z", "cmd-shift-z")
+    } else {
+        ("ctrl-z", "ctrl-shift-z")
+    };
+    visual.simulate_keystrokes(undo);
+    frame(visual);
+    assert_eq!(value(visual), typed);
+
+    visual.simulate_keystrokes(redo);
+    frame(visual);
+    assert_eq!(value(visual), expected_completed);
+    Ok(())
+}

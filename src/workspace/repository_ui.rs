@@ -112,6 +112,7 @@ pub(super) struct RepositoryUi {
     pub(super) error: Option<String>,
     pub(super) menu_error: Option<String>,
     path_completion: PathCompletion,
+    suppress_next_completion_refresh: bool,
     tab: PickerTab,
     home: Option<PathBuf>,
     recents: Vec<RecentRepository>,
@@ -249,7 +250,10 @@ impl RepositoryUi {
                     match event {
                         InputEvent::Change => {
                             this.repository_ui.error = None;
-                            if !this.accept_ssh_address(window, cx) {
+                            if !std::mem::take(
+                                &mut this.repository_ui.suppress_next_completion_refresh,
+                            ) && !this.accept_ssh_address(window, cx)
+                            {
                                 this.refresh_path_completions(window, cx);
                             }
                         }
@@ -332,6 +336,7 @@ impl RepositoryUi {
             error,
             menu_error: None,
             path_completion: PathCompletion::new(),
+            suppress_next_completion_refresh: false,
             tab: PickerTab::Recent,
             home: env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
                 .map(PathBuf::from),
@@ -1063,9 +1068,14 @@ impl Workspace {
             ui.home.as_deref(),
             None,
         );
-        ui.input().update(cx, |input, cx| {
-            input.set_value(completed, window, cx);
-        });
+        if completed != value.as_ref() {
+            let value_len = value.len();
+            let input = ui.input().clone();
+            self.repository_ui.suppress_next_completion_refresh = true;
+            input.update(cx, |input, cx| {
+                input.edit_ranges(&[(0..value_len, completed)], window, cx);
+            });
+        }
         self.repository_ui.close_path_completions();
         cx.notify();
     }

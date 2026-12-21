@@ -505,10 +505,18 @@ impl ManagementDialog {
             self.home.as_deref(),
             None,
         );
-        self.fields[2].update(cx, |input, cx| {
-            input.set_value(completed, window, cx);
-            input.focus(window, cx);
-        });
+        if completed != current.as_ref() {
+            let current_len = current.len();
+            self.suppress_next_path_completion_refresh = true;
+            self.fields[2].update(cx, |input, cx| {
+                input.edit_ranges(&[(0..current_len, completed)], window, cx);
+                input.focus(window, cx);
+            });
+        } else {
+            self.fields[2].update(cx, |input, cx| {
+                input.focus(window, cx);
+            });
+        }
         if let Some(Form::Tree(tree)) = &mut self.form {
             tree.path_edited = true;
         }
@@ -592,10 +600,12 @@ impl ManagementDialog {
                             tree.path_edited = true;
                             tree.suggestions_auto_opened = false;
                         }
-                        if self.fields[2].read(cx).focus_handle(cx).is_focused(window) {
-                            self.refresh_tree_path_completions(window, cx);
-                        } else {
-                            self.path_completion.clear();
+                        if !std::mem::take(&mut self.suppress_next_path_completion_refresh) {
+                            if self.fields[2].read(cx).focus_handle(cx).is_focused(window) {
+                                self.refresh_tree_path_completions(window, cx);
+                            } else {
+                                self.path_completion.clear();
+                            }
                         }
                     }
                     _ => return,
