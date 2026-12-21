@@ -33,9 +33,10 @@ use crate::{
     },
 };
 
+pub(crate) use super::split_path_and_line_spec;
 use super::{
-    Destination, destination, heading_index, headings, html_anchors, is_markdown, line_fragment,
-    link_destination_for_repo,
+    Destination, has_windows_drive, heading_index, headings, html_anchors, is_markdown,
+    line_fragment, link_destination, link_destination_for_repo,
     online_images::{DisplayedImages, DocumentImages},
     parse_markdown, prepared_markdown_extensions, single_line_fragment, visit,
 };
@@ -563,38 +564,6 @@ fn address_tooltip(target: SharedString, window: &mut Window, cx: &mut App) -> A
     .build(window, cx)
 }
 
-pub(crate) fn split_path_and_line_spec(raw: &str) -> (&str, Option<u32>) {
-    let has_drive = matches!(
-        raw.as_bytes(),
-        [b'a'..=b'z' | b'A'..=b'Z', b':', b'/' | b'\\', ..]
-    );
-    let path_start = if has_drive { 2 } else { 0 };
-    if let Some((path, suffix)) = raw.rsplit_once(':')
-        && path.len() > path_start
-    {
-        if let Some((start_str, end_str)) = suffix.split_once('-')
-            && let (Ok(start), Ok(end)) = (start_str.parse::<u32>(), end_str.parse::<u32>())
-            && start > 0
-            && start <= end
-        {
-            return (path, Some(start));
-        }
-        if let Ok(num) = suffix.parse::<u32>()
-            && num > 0
-        {
-            if let Some((inner_path, line_str)) = path.rsplit_once(':')
-                && inner_path.len() > path_start
-                && let Ok(line) = line_str.parse::<u32>()
-                && line > 0
-            {
-                return (inner_path, Some(line));
-            }
-            return (path, Some(num));
-        }
-    }
-    (raw, None)
-}
-
 fn normalize_agent_rel_path(path: &Path) -> Option<PathBuf> {
     let mut normalized = PathBuf::new();
     for component in path.components() {
@@ -621,10 +590,7 @@ pub(crate) fn resolve_agent_destination(
             .ok()
             .map(Destination::External);
     }
-    let has_drive = matches!(
-        trimmed.as_bytes(),
-        [b'a'..=b'z' | b'A'..=b'Z', b':', b'/' | b'\\', ..]
-    );
+    let has_drive = has_windows_drive(trimmed);
     if !has_drive
         && let Ok(url) = url::Url::parse(trimmed)
         && (matches!(url.scheme(), "http" | "https" | "mailto" | "file")
@@ -940,7 +906,7 @@ impl Render for TextBody {
                 .when_some(self.images.clone(), |view, images| {
                     view.image_source_with_block(move |url, block| {
                         if matches!(
-                            destination(&images.document, url),
+                            link_destination(&images.document, url),
                             Some(Destination::Local { .. })
                         ) && let Some(source) = images.source(url, block)
                         {

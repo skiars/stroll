@@ -576,6 +576,101 @@ fn resolves_file_url_links_for_local_and_outside_files() {
 }
 
 #[test]
+fn resolves_absolute_tilde_and_line_links() {
+    use std::fs;
+
+    let dir = tempfile::tempdir().unwrap();
+    let outside = dir.path().join("outside note.md");
+    fs::write(&outside, "# Outside\nline 2\nline 3\n").unwrap();
+    let current_abs = dir.path().join("current.md");
+    fs::write(&current_abs, "# Current\n").unwrap();
+
+    // Standalone absolute document accepts bare absolute paths, fragments, and :line specs.
+    assert_eq!(
+        destination(&current_abs, outside.to_str().unwrap()),
+        Some(Destination::Local {
+            path: outside.clone(),
+            fragment: None,
+        })
+    );
+    let outside_line = format!("{}:3", outside.display());
+    assert_eq!(
+        destination(&current_abs, &outside_line),
+        Some(Destination::Local {
+            path: outside.clone(),
+            fragment: Some("L3".into()),
+        })
+    );
+    let outside_range = format!("{}:2-3", outside.display());
+    assert_eq!(
+        destination(&current_abs, &outside_range),
+        Some(Destination::Local {
+            path: outside.clone(),
+            fragment: Some("L2".into()),
+        })
+    );
+    let outside_col = format!("{}:2:4", outside.display());
+    assert_eq!(
+        destination(&current_abs, &outside_col),
+        Some(Destination::Local {
+            path: outside.clone(),
+            fragment: Some("L2".into()),
+        })
+    );
+    // Rejects .git inside absolute paths.
+    let git_path = dir.path().join(".git/config");
+    assert!(destination(&current_abs, git_path.to_str().unwrap()).is_none());
+    assert!(link_destination(&current_abs, git_path.to_str().unwrap()).is_none());
+
+    // Relative document in link_destination falls back to existing local absolute path.
+    assert_eq!(
+        link_destination(Path::new("docs/intro.md"), outside.to_str().unwrap()),
+        Some(Destination::Local {
+            path: outside.clone(),
+            fragment: None,
+        })
+    );
+    assert_eq!(
+        link_destination(Path::new("docs/intro.md"), &outside_line),
+        Some(Destination::Local {
+            path: outside.clone(),
+            fragment: Some("L3".into()),
+        })
+    );
+    // Non-existent /README.md stays repo-root-relative.
+    assert_eq!(
+        link_destination(Path::new("docs/intro.md"), "/README.md"),
+        Some(Destination::Local {
+            path: "README.md".into(),
+            fragment: None,
+        })
+    );
+
+    // Tilde expansion.
+    if let Some(home) = dirs::home_dir() {
+        assert_eq!(
+            destination(&current_abs, "~/docs/guide.md#intro"),
+            Some(Destination::Local {
+                path: home.join("docs/guide.md"),
+                fragment: Some("intro".into()),
+            })
+        );
+        assert!(destination(&current_abs, "~/.git/config").is_none());
+    }
+
+    // file:// URL with :line suffix.
+    let outside_url = url::Url::from_file_path(&outside).unwrap();
+    let outside_url_line = format!("{}:2", outside_url.as_str());
+    assert_eq!(
+        file_url_destination(&outside_url_line),
+        Some(Destination::Local {
+            path: outside,
+            fragment: Some("L2".into()),
+        })
+    );
+}
+
+#[test]
 fn loads_markdown_regardless_of_repository_membership_or_visibility() -> anyhow::Result<()> {
     use std::{fs, process::Command};
 

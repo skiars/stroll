@@ -817,13 +817,202 @@ pub enum Destination {
     External(Url),
 }
 
-pub fn destination(current: &Path, target: &str) -> Option<Destination> {
+pub(crate) fn has_windows_drive(raw: &str) -> bool {
+    matches!(
+        raw.as_bytes(),
+        [b'a'..=b'z' | b'A'..=b'Z', b':', b'/' | b'\\', ..]
+    )
+}
+
+pub(crate) fn split_path_and_line_spec(raw: &str) -> (&str, Option<u32>) {
+    let path_start = if has_windows_drive(raw) { 2 } else { 0 };
+    if let Some((path, suffix)) = raw.rsplit_once(':')
+        && path.len() > path_start
+    {
+        if let Some((start_str, end_str)) = suffix.split_once('-')
+            && let (Ok(start), Ok(end)) = (start_str.parse::<u32>(), end_str.parse::<u32>())
+            && start > 0
+            && start <= end
+        {
+            return (path, Some(start));
+        }
+        if let Ok(num) = suffix.parse::<u32>()
+            && num > 0
+        {
+            if let Some((inner_path, line_str)) = path.rsplit_once(':')
+                && inner_path.len() > path_start
+                && let Ok(line) = line_str.parse::<u32>()
+                && line > 0
+            {
+                return (inner_path, Some(line));
+            }
+            return (path, Some(num));
+        }
+    }
+    (raw, None)
+}
+
+fn valid_local_path_components(path: &Path) -> Option<PathBuf> {
+    if path.to_str()?.chars().any(char::is_control) {
+        return None;
+    }
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(component.as_os_str()),
+            Component::Normal(name) if name != ".git" => normalized.push(name),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if normalized.file_name().is_some() {
+                    normalized.pop();
+                }
+            }
+            _ => return None,
+        }
+    }
+    (!normalized.as_os_str().is_empty()).then_some(normalized)
+}
+
+fn expand_tilde_path(decoded: &str) -> Option<PathBuf> {
+    let rest = if decoded == "~" {
+        ""
+    } else if let Some(rest) = decoded.strip_prefix("~/") {
+        rest
+    } else if let Some(rest) = decoded.strip_prefix("~\\") {
+        rest
+    } else {
+        return None;
+    };
+    let mut path = dirs::home_dir()?;
+    if rest.is_empty() {
+        return Some(path);
+    }
+    for component in Path::new(rest).components() {
+        match component {
+            Component::Normal(name) if name != ".git" => path.push(name),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if path.file_name().is_some() {
+                    path.pop();
+                }
+            }
+            _ => return None,
+        }
+    }
+    (!path.as_os_str().is_empty()).then_some(path)
+}
+
+fn normalize_relative_path(base: PathBuf, relative: &str) -> Option<PathBuf> {
+    let mut path = base;
+    for component in Path::new(relative).components() {
+        match component {
+            Component::Normal(name) if name != ".git" => path.push(name),
+            Component::CurDir => {}
+            Component::ParentDir if path.pop() => {}
+            _ => return None,
+        }
+    }
+    Some(path)
+}
+
+fn is_url_like(raw: &str) -> bool {
+    if has_windows_drive(raw) {
+        return false;
+    }
+    let Ok(url) = Url::parse(raw) else {
+        return false;
+    };
+    matches!(url.scheme(), "http" | "https" | "mailto" | "file")
+        || raw.contains("://")
+        || (!url.scheme().contains('.') && split_path_and_line_spec(raw).1.is_none())
+}
+
+fn resolve_local_candidate(
+    current: &Path,
+    repository: Option<&Repository>,
+    decoded: &str,
+    allow_local_abs_fallback: bool,
+) -> Option<PathBuf> {
+    let allow_local = repository.is_none_or(|repo| repo.ssh.is_none());
+    if decoded.chars().any(char::is_control) {
+        return None;
+    }
+    if decoded == "~" || decoded.starts_with("~/") || decoded.starts_with("~\\") {
+        return allow_local
+            .then(|| expand_tilde_path(decoded))
+            .flatten()
+            .and_then(|path| valid_local_path_components(&path));
+    }
+    if has_windows_drive(decoded) {
+        return allow_local
+            .then(|| valid_local_path_components(Path::new(decoded)))
+            .flatten();
+    }
+    if decoded.contains('\\') {
+        return None;
+    }
+    if decoded.is_empty() {
+        return Some(current.to_owned());
+    }
+    if let Some(rooted) = decoded.strip_prefix('/') {
+        if current.is_absolute() {
+            return allow_local
+                .then(|| valid_local_path_components(Path::new(decoded)))
+                .flatten();
+        }
+        let repo_relative = normalize_relative_path(PathBuf::new(), rooted);
+        if let Some(repo) = repository {
+            if let Some(rel) = &repo_relative
+                && (repo.exists(rel) || repo.children.contains_key(rel))
+            {
+                return Some(rel.clone());
+            }
+            if repo.ssh.is_none()
+                && let Some(abs) = valid_local_path_components(Path::new(decoded))
+                && abs.exists()
+            {
+                return Some(abs);
+            }
+            return repo_relative;
+        }
+        if allow_local_abs_fallback
+            && let Some(abs) = valid_local_path_components(Path::new(decoded))
+            && abs.exists()
+        {
+            return Some(abs);
+        }
+        return repo_relative;
+    }
+    let parent = current.parent()?;
+    if current.is_absolute() {
+        valid_local_path_components(&parent.join(decoded))
+    } else {
+        normalize_relative_path(parent.to_owned(), decoded)
+    }
+}
+
+fn candidate_exists(repository: Option<&Repository>, path: &Path) -> bool {
+    if path.is_absolute() {
+        repository.is_none_or(|repo| repo.ssh.is_none()) && path.exists()
+    } else {
+        repository.is_some_and(|repo| repo.exists(path) || repo.children.contains_key(path))
+    }
+}
+
+fn destination_inner(
+    current: &Path,
+    repository: Option<&Repository>,
+    target: &str,
+    allow_local_abs_fallback: bool,
+) -> Option<Destination> {
     if target.starts_with("//") {
         return Url::parse(&format!("https:{target}"))
             .ok()
             .map(Destination::External);
     }
-    if let Ok(url) = Url::parse(target) {
+    if is_url_like(target) {
+        let url = Url::parse(target).ok()?;
         return matches!(url.scheme(), "http" | "https" | "mailto")
             .then_some(Destination::External(url));
     }
@@ -831,36 +1020,37 @@ pub fn destination(current: &Path, target: &str) -> Option<Destination> {
         .split_once('#')
         .map_or((target, None), |(path, fragment)| (path, Some(fragment)));
     let raw_path = raw_path.split_once('?').map_or(raw_path, |(path, _)| path);
-    let decoded = percent_decode_str(raw_path).decode_utf8().ok()?;
-    if decoded.contains(['\\', '\0']) {
-        return None;
-    }
-    let path = if decoded.is_empty() {
-        current.to_owned()
-    } else {
-        let (mut path, relative) = if let Some(rooted) = decoded.strip_prefix('/') {
-            if current.is_absolute() {
-                return None;
-            }
-            (PathBuf::new(), rooted)
-        } else {
-            (current.parent()?.to_owned(), decoded.as_ref())
-        };
-        for component in Path::new(relative).components() {
-            match component {
-                Component::Normal(name) if name != ".git" => path.push(name),
-                Component::CurDir => {}
-                Component::ParentDir if path.pop() => {}
-                _ => return None,
-            }
-        }
-        path
-    };
-    let fragment = raw_fragment
+    let mut fragment = raw_fragment
         .and_then(|value| percent_decode_str(value).decode_utf8().ok())
         .filter(|value| !value.is_empty())
         .map(|value| value.into_owned());
+    let decoded_full = percent_decode_str(raw_path).decode_utf8().ok()?;
+    let mut path = resolve_local_candidate(
+        current,
+        repository,
+        decoded_full.as_ref(),
+        allow_local_abs_fallback,
+    )?;
+    if fragment.is_none()
+        && let (stripped, Some(line)) = split_path_and_line_spec(raw_path)
+        && let Ok(decoded_stripped) = percent_decode_str(stripped).decode_utf8()
+        && let Some(candidate) = resolve_local_candidate(
+            current,
+            repository,
+            decoded_stripped.as_ref(),
+            allow_local_abs_fallback,
+        )
+        && !candidate_exists(repository, &path)
+        && candidate_exists(repository, &candidate)
+    {
+        path = candidate;
+        fragment = Some(format!("L{line}"));
+    }
     Some(Destination::Local { path, fragment })
+}
+
+pub fn destination(current: &Path, target: &str) -> Option<Destination> {
+    destination_inner(current, None, target, false)
 }
 
 fn decode_url_fragment(uri: &Url) -> Option<String> {
@@ -882,6 +1072,24 @@ fn valid_local_file_url_path(uri: &Url) -> Option<PathBuf> {
     Some(path)
 }
 
+fn apply_file_url_line_spec(
+    repository: Option<&Repository>,
+    mut path: PathBuf,
+    mut fragment: Option<String>,
+) -> (PathBuf, Option<String>) {
+    if fragment.is_none()
+        && let Some(raw) = path.to_str()
+        && let (stripped, Some(line)) = split_path_and_line_spec(raw)
+    {
+        let candidate = PathBuf::from(stripped);
+        if !candidate_exists(repository, &path) && candidate_exists(repository, &candidate) {
+            path = candidate;
+            fragment = Some(format!("L{line}"));
+        }
+    }
+    (path, fragment)
+}
+
 pub fn file_url_destination(target: &str) -> Option<Destination> {
     let trimmed = target.trim();
     let uri = Url::parse(trimmed).ok()?;
@@ -889,10 +1097,8 @@ pub fn file_url_destination(target: &str) -> Option<Destination> {
         return None;
     }
     let path = valid_local_file_url_path(&uri)?;
-    Some(Destination::Local {
-        path,
-        fragment: decode_url_fragment(&uri),
-    })
+    let (path, fragment) = apply_file_url_line_spec(None, path, decode_url_fragment(&uri));
+    Some(Destination::Local { path, fragment })
 }
 
 pub(crate) fn file_url_destination_for_repo(
@@ -907,14 +1113,12 @@ pub(crate) fn file_url_destination_for_repo(
     let path = repository
         .and_then(|repo| repo.source_path(trimmed))
         .or_else(|| valid_local_file_url_path(&uri))?;
-    Some(Destination::Local {
-        path,
-        fragment: decode_url_fragment(&uri),
-    })
+    let (path, fragment) = apply_file_url_line_spec(repository, path, decode_url_fragment(&uri));
+    Some(Destination::Local { path, fragment })
 }
 
 pub fn link_destination(current: &Path, target: &str) -> Option<Destination> {
-    file_url_destination(target).or_else(|| destination(current, target))
+    file_url_destination(target).or_else(|| destination_inner(current, None, target, true))
 }
 
 pub(crate) fn link_destination_for_repo(
@@ -922,7 +1126,8 @@ pub(crate) fn link_destination_for_repo(
     repository: Option<&Repository>,
     target: &str,
 ) -> Option<Destination> {
-    file_url_destination_for_repo(repository, target).or_else(|| destination(current, target))
+    file_url_destination_for_repo(repository, target)
+        .or_else(|| destination_inner(current, repository, target, true))
 }
 
 pub(crate) fn local_document_uri(
@@ -2389,6 +2594,7 @@ impl Render for DocReader {
             agent_link: false,
         };
         let link_path = self.path.clone();
+        let link_repo = link_source.repository.clone();
         let link_text = self.document.source.clone();
         let body = TextView::new(&self.text)
             .code_languages(code_languages)
@@ -2449,7 +2655,7 @@ impl Render for DocReader {
                 },
                 move |target| {
                     matches!(
-                        link_destination(&link_path, target),
+                        link_destination_for_repo(&link_path, link_repo.as_deref(), target),
                         Some(Destination::Local { .. })
                     )
                 },

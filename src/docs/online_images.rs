@@ -42,7 +42,7 @@ use crate::{
     },
 };
 
-use super::{Destination, destination};
+use super::{Destination, destination, link_destination};
 
 const MAX_DOWNLOAD_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_PIXELS: u64 = 24_000_000;
@@ -137,20 +137,34 @@ impl DocumentImages {
             }
             ImageRequest::Embedded(uri.clone())
         } else {
-            let Destination::Local { path, .. } = destination(&self.document, uri)? else {
+            let repo_first = (self.remote.is_some() || !self.document.is_absolute())
+                .then(|| destination(&self.document, uri))
+                .flatten()
+                .filter(|dest| match dest {
+                    Destination::Local { path, .. } => {
+                        self.remote.is_some() || self.root.join(path).exists()
+                    }
+                    Destination::External(_) => false,
+                });
+            let Destination::Local { path, .. } =
+                repo_first.or_else(|| link_destination(&self.document, uri))?
+            else {
                 return None;
             };
             if let Some(remote) = &self.remote {
+                if path.is_absolute() {
+                    return None;
+                }
                 image_viewer::format(&path)?;
                 ImageRequest::Remote {
                     connection: remote.ssh.connection_id(),
                     path,
                 }
             } else {
-                ImageRequest::Local(
-                    self.root.join(path),
-                    self.confined.then(|| self.root.clone()),
-                )
+                let is_abs = path.is_absolute();
+                let resolved = if is_abs { path } else { self.root.join(path) };
+                let confined_root = (self.confined && !is_abs).then(|| self.root.clone());
+                ImageRequest::Local(resolved, confined_root)
             }
         })
     }

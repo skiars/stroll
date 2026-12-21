@@ -8,7 +8,7 @@ use rust_i18n::t;
 
 use super::{
     Destination, DocReader, Heading, PreparedDocument, destination, is_markdown, line_fragment,
-    link_destination, online_images, single_line_fragment,
+    link_destination_for_repo, online_images, single_line_fragment,
 };
 
 #[derive(Default)]
@@ -27,9 +27,14 @@ pub(super) fn show(
 ) {
     window.defer(cx, move |window, cx| {
         _ = reader.update(cx, |doc, cx| {
-            let menu = PopupMenu::build(window, cx, |mut menu, _, cx| {
+            let repo = doc
+                .workspace
+                .read_with(cx, |ws, _| ws.document_repository())
+                .ok()
+                .flatten();
+            let menu = PopupMenu::build(window, cx, |mut menu, _, _| {
                 if let Some(ref link) = target.link {
-                    menu = doc.link_menu(menu, link.clone(), &reader);
+                    menu = doc.link_menu(menu, link.clone(), repo.as_deref(), &reader);
                 }
                 if let Some(image) = target.image {
                     let items = doc.image_menu_items(image, &reader);
@@ -55,12 +60,9 @@ pub(super) fn show(
                 if let Some(link) = target.link
                     && let Some(Destination::Local {
                         path: target_path, ..
-                    }) = link_destination(&doc.path, &link)
+                    }) = link_destination_for_repo(&doc.path, repo.as_deref(), &link)
                     && !doc.standalone
-                    && doc
-                        .workspace
-                        .read_with(cx, |ws, _| ws.document_repository().is_some())
-                        .unwrap_or(false)
+                    && repo.is_some()
                 {
                     let workspace = doc.workspace.clone();
                     menu = menu.separator().item(
@@ -150,9 +152,10 @@ impl DocReader {
         &self,
         mut menu: PopupMenu,
         link: SharedString,
+        repository: Option<&crate::repository::Repository>,
         reader: &WeakEntity<Self>,
     ) -> PopupMenu {
-        let open = match link_destination(&self.path, &link) {
+        let open = match link_destination_for_repo(&self.path, repository, &link) {
             Some(Destination::Local { path, fragment }) => {
                 let (label, icon) = if path == self.path && fragment.is_some() {
                     (t!("docs.jump_to_section"), IconName::CornerDownRight)
