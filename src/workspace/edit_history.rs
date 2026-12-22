@@ -1268,7 +1268,8 @@ mod tests {
                         workspace
                             .begin_git_edit([path.to_owned()], FileAction::Restore, cx)
                             .unwrap();
-                        let outcome = Workspace::run_git_edit(&repo, path, edit).unwrap();
+                        let backend = repo.git_backend();
+                        let outcome = Workspace::run_git_edit(&repo, &backend, path, edit).unwrap();
                         workspace.finish_recorded_git_edit(&repo, path, outcome, window, cx);
                     }
                 });

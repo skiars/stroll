@@ -153,6 +153,20 @@ impl GitPanel {
         );
     }
 
+    pub(in crate::workspace) fn open_blame_commit_in(
+        &mut self,
+        subrepo: Option<PathBuf>,
+        commit: &git::BlameLine,
+        source: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_subrepo != subrepo {
+            self.select_subrepo(subrepo, window, cx);
+        }
+        self.open_blame_commit(commit, source, window, cx);
+    }
+
     pub(in crate::workspace) fn open_blame_commit(
         &mut self,
         commit: &git::BlameLine,
@@ -1410,7 +1424,12 @@ impl GitPanel {
                         for (key, text, language) in sources {
                             let file = &review.detail.files[ix];
                             let worktree_path =
-                                snapshot_worktree_path(&review.detail.comparison, file, key.1);
+                                snapshot_worktree_path(&review.detail.comparison, file, key.1).map(
+                                    |path| match &this.active_subrepo {
+                                        Some(prefix) => prefix.join(path),
+                                        None => path,
+                                    },
+                                );
                             let snap_path = snapshot_path(file, key.1);
                             let selected = workspace.as_ref().and_then(|workspace| {
                                 snapshot_highlight_override(workspace.read(cx), snap_path, &text)
@@ -1748,7 +1767,11 @@ impl GitPanel {
                                 &detail.comparison,
                                 &detail.files[ix],
                                 DiffSide::Original,
-                            );
+                            )
+                            .map(|path| match &this.active_subrepo {
+                                Some(prefix) => prefix.join(path),
+                                None => path,
+                            });
                             let language = crate::workspace::language_for_source(
                                 worktree_path.as_deref().unwrap_or(&edit_path),
                                 &source,

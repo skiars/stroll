@@ -114,6 +114,8 @@ struct Connection {
     #[cfg(feature = "desktop")]
     reflog_and_history_tools: std::sync::OnceLock<bool>,
     #[cfg(feature = "desktop")]
+    subrepos: std::sync::OnceLock<bool>,
+    #[cfg(feature = "desktop")]
     #[allow(dead_code)]
     agent: std::sync::OnceLock<bool>,
     #[cfg(all(test, feature = "desktop"))]
@@ -518,6 +520,14 @@ impl SshSession {
     }
 
     #[cfg(feature = "desktop")]
+    pub(crate) fn supports_subrepos(&self) -> bool {
+        *self.0.subrepos.get_or_init(|| {
+            let version = super::SUBREPOS_VERSION;
+            self.call::<u32>(Request::Hello(version)).ok() == Some(version)
+        })
+    }
+
+    #[cfg(feature = "desktop")]
     #[allow(dead_code)]
     pub(crate) fn supports_agent(&self) -> bool {
         *self.0.agent.get_or_init(|| {
@@ -703,6 +713,7 @@ impl Connection {
             tags_and_stash: Default::default(),
             #[cfg(feature = "desktop")]
             reflog_and_history_tools: Default::default(),
+            subrepos: Default::default(),
             #[cfg(feature = "desktop")]
             agent: Default::default(),
             #[cfg(all(test, feature = "desktop"))]

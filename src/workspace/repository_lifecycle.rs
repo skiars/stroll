@@ -558,9 +558,12 @@ impl Workspace {
             *repo.worktree_lsp.write().unwrap() = Arc::default();
         }
         let previous_common_dir = self.repository.as_ref().map(|r| r.common_dir.clone());
+        self.subrepos = Arc::default();
+        self.subrepos_task = Task::ready(());
         self.repository = Some(Arc::new(repo));
         self.on_agent_repository_changed(previous_common_dir.as_deref(), window, cx);
         self.refresh_worktrees(cx);
+        self.refresh_subrepositories(window, cx);
         self.git = None;
         self.git_edit.clear();
         self.git_history.busy = false;
@@ -824,10 +827,13 @@ impl Workspace {
         }
         self.terminal_view_changed();
         let previous_common_dir = self.repository.as_ref().map(|r| r.common_dir.clone());
+        self.subrepos = Arc::default();
+        self.subrepos_task = Task::ready(());
         self.repository = Some(Arc::new(repo));
         self.on_agent_repository_changed(previous_common_dir.as_deref(), window, cx);
         self.refresh_conflict_session(window, cx);
         self.refresh_worktrees(cx);
+        self.refresh_subrepositories(window, cx);
         self.restore_terminals(window, cx);
         self.watch_connection(window, cx);
         self.rebuild_tree();

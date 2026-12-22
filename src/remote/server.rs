@@ -46,7 +46,7 @@ struct Server {
     locator: Mutex<ActiveSearch>,
     watch: Mutex<Option<git::watch::RepoWatcher>>,
     watch_replies: Option<mpsc::SyncSender<WireReply>>,
-    review_commit: Mutex<Option<Arc<git::Changes>>>,
+    review_commit: Mutex<Option<(PathBuf, Arc<git::Changes>)>>,
     terminals: Mutex<HashMap<u64, Terminal>>,
     next_terminal: AtomicU64,
     lsp_snapshot: Mutex<Option<LspSnapshot>>,
@@ -335,6 +335,7 @@ impl Server {
                             | super::GIT_REFLOG_AND_HISTORY_TOOLS_VERSION
                             | super::AGENT_VERSION
                             | super::REMOTE_AGENT_CONFIG_VERSION
+                            | super::SUBREPOS_VERSION
                     ),
                     "SSH workspace protocol version mismatch. Update the remote helper."
                 );
@@ -472,7 +473,89 @@ impl Server {
                 crate::repository::files::scan_tree(root)?,
                 crate::repository::files::branch(root),
             )),
-            Request::WorktreeStatus => value(session.call(|state| Ok(state.status()?.clone()))?),
+            Request::ScanSubRepositories => {
+                value(crate::repository::subrepos::scan_subrepositories(root)?)
+            }
+            Request::InSubRepo { rel_path, request } => {
+                ensure!(
+                    !matches!(*request, Request::InSubRepo { .. }),
+                    "Nested subrepository forwarding is not allowed"
+                );
+                let sub_root = crate::repository::files::operation_path(root, rel_path.as_path())?;
+                let canonical_root = root.canonicalize()?;
+                let canonical_sub = sub_root.canonicalize()?;
+                ensure!(
+                    canonical_sub.starts_with(&canonical_root)
+                        && canonical_sub != canonical_root
+                        && crate::repository::is_repository_root(&canonical_sub),
+                    "Invalid subrepository path"
+                );
+                self.handle_git_request(&canonical_sub, true, *request)
+            }
+            Request::WorktreeStatus
+            | Request::Worktrees
+            | Request::History
+            | Request::Commits(..)
+            | Request::Commit(_)
+            | Request::SearchRevisions(_)
+            | Request::Changes(_)
+            | Request::ReviewFiles(_)
+            | Request::ReviewStats(..)
+            | Request::UntrackedStats(..)
+            | Request::Patch(..)
+            | Request::Snapshot(..)
+            | Request::ImageDiffSide(..)
+            | Request::ImageDiffResource(..)
+            | Request::Stage(..)
+            | Request::FileChanges(..)
+            | Request::FileChangesBatch(_)
+            | Request::FileVersions(_)
+            | Request::SourceHistory(..)
+            | Request::BlameBaseline(..)
+            | Request::Blame(..)
+            | Request::FileVersion(_)
+            | Request::LayerSnapshot(..)
+            | Request::EditFile(_)
+            | Request::CommitState
+            | Request::StagedCommitContext(_)
+            | Request::CreateCommit(..)
+            | Request::StageOperation(..)
+            | Request::StageWithHistory(..)
+            | Request::EditOperation(_)
+            | Request::EditWithHistory(_)
+            | Request::OperationHistory
+            | Request::GitManagement
+            | Request::PreviewWorktreeRemoval(..)
+            | Request::CompareUpstream(..)
+            | Request::PushOptions(_)
+            | Request::PushBranches(_)
+            | Request::PreviewPush(_)
+            | Request::ManageGit(_)
+            | Request::RestoreHistoryText(..)
+            | Request::UndoOperation(_)
+            | Request::ReplayGitHistory(..)
+            | Request::CanCherryPick(..)
+            | Request::HistoryEditPlan(..)
+            | Request::HistoryResetPlan(..)
+            | Request::HistoryAmendMessage(..)
+            | Request::HistoryRewriteRecord(..)
+            | Request::HistoryEditProgress
+            | Request::RecoverHistoryBackup
+            | Request::EditHistory(..)
+            | Request::ConflictSession
+            | Request::ConflictFileData(_)
+            | Request::ResolveConflictFile(..)
+            | Request::ConflictOperation(_)
+            | Request::StashList
+            | Request::StashSave(_)
+            | Request::StashApply { .. }
+            | Request::StashDrop { .. }
+            | Request::RestoreFileFromRevision { .. }
+            | Request::Reflog { .. }
+            | Request::HistoryReflogResetPlan(..)
+            | Request::ExportPatch(_)
+            | Request::PreviewApplyPatch { .. }
+            | Request::ApplyPatch { .. } => self.handle_git_request(root, false, request),
             Request::LspEditTime => value(std::time::SystemTime::now()),
             Request::LspEditTarget(path, before) => value(
                 crate::repository::files::lsp_edit_target(root, path.as_path(), before)?,
@@ -599,15 +682,6 @@ impl Server {
                 }
                 value(())
             }
-            Request::Worktrees => value(repo.worktrees()?),
-            Request::WorktreeIdentity => value(crate::repository::worktree_identity::identity(
-                root,
-                &repo.common_dir,
-            )?),
-            Request::WorktreeMarker(admin, id) => value(
-                crate::repository::worktree_identity::has_marker(&repo.common_dir, &admin, &id)?,
-            ),
-            Request::Exists(path) => value(repo.exists(path.as_path())),
             Request::Openable(paths) => value(git::openable(root, &paths)),
             Request::LocatorPaths => value(crate::repository::worktree_paths(root)?),
             Request::Locator(query) => value(locator::search_visible_text(&repo, &query)?),
@@ -791,299 +865,17 @@ impl Server {
                     .invalidate(|candidate| candidate == path.as_path());
                 value(recreated)
             }
-            Request::History => value(git::history(root)?),
-            Request::Commits(oid, query, offset) => {
-                value(git::commits(root, &oid, &query, offset)?)
-            }
-            Request::Commit(oid) => value(git::commit(root, &oid)?),
-            Request::SearchRevisions(query) => value(git::search_revisions(root, &query)?),
-            Request::Changes(comparison) => {
-                let detail = Arc::new(session.call(|state| git::changes(state, comparison))?);
-                self.remember_commit(&detail);
-                value(detail)
-            }
-            Request::ReviewFiles(comparison) => {
-                value(session.call(|state| self.patch_files(state, comparison))?)
-            }
-            Request::ReviewStats(comparison, base) => {
-                value(session.call(|state| git::review_stats(state, comparison, &base))?)
-            }
-            Request::UntrackedStats(comparison, base, files) => value(
-                session
-                    .call(|state| git::untracked_review_stats(state, comparison, &base, &files))?,
+            Request::WorktreeIdentity => value(crate::repository::worktree_identity::identity(
+                root,
+                &repo.common_dir,
+            )?),
+            Request::WorktreeMarker(admin, id) => value(
+                crate::repository::worktree_identity::has_marker(&repo.common_dir, &admin, &id)?,
             ),
-            Request::Patch(comparison, path, context, whitespace) => {
-                ensure!(context <= 100_000, "Invalid number of diff context lines");
-                value(session.call(|state| {
-                    let detail = self.patch_files(state, comparison)?;
-                    let file = detail
-                        .files
-                        .iter()
-                        .find(|file| file.path == path)
-                        .context("Changes are out of date. Refresh the workspace.")?;
-                    git::raw_patch(state, &detail, file, context, whitespace)
-                })?)
-            }
-            Request::Snapshot(comparison, path, side) => value(session.call(|state| {
-                let detail = self.patch_files(state, comparison)?;
-                let file = detail
-                    .files
-                    .iter()
-                    .find(|file| file.path == path)
-                    .context("Changes are out of date. Refresh the workspace.")?;
-                git::snapshot(state, &detail, file, side)
-            })?),
-            request @ (Request::ImageDiffSide(..) | Request::ImageDiffResource(..)) => {
-                let (comparison, base, path, side, expected) = match request {
-                    Request::ImageDiffSide(comparison, base, path, side) => {
-                        (comparison, base, path, side, None)
-                    }
-                    Request::ImageDiffResource(comparison, base, path, side, expected) => {
-                        (comparison, base, path, side, Some(expected))
-                    }
-                    _ => unreachable!(),
-                };
-                session.call(|state| {
-                    let detail = self.patch_files(state, comparison)?;
-                    ensure!(
-                        detail.base == base,
-                        "Changes are out of date. Refresh the workspace."
-                    );
-                    let file = detail
-                        .files
-                        .iter()
-                        .find(|file| file.path == path)
-                        .context("Changes are out of date. Refresh the workspace.")?;
-                    match expected {
-                        Some(expected) => value(git::image_diff_resource(
-                            state,
-                            &detail,
-                            file,
-                            side,
-                            expected.as_ref(),
-                        )?),
-                        None => value(git::image_diff_side(state, &detail, file, side)?),
-                    }
-                })
-            }
-            Request::Stage(expected, paths, staged) => {
-                let _guard = self.mutations.lock().unwrap();
-                git::stage(root, &expected, &paths, staged)?;
-                session.invalidate();
-                value(())
-            }
-            Request::FileChanges(path, options) => {
-                value(session.call(|state| git::file_changes(state, &path, options))?)
-            }
-            Request::FileChangesBatch(requests) => {
-                value(session.call(|state| git::file_changes_batch(state, &requests))?)
-            }
-            Request::FileVersions(paths) => value(session.call(|state| {
-                Ok(paths
-                    .iter()
-                    .map(|path| git::file_version(state, path).ok())
-                    .collect::<Vec<_>>())
-            })?),
-            Request::SourceHistory(target, offset) => {
-                value(session.call(|state| git::source_history(state.root(), &target, offset))?)
-            }
-            Request::BlameBaseline(path, head) => {
-                value(session.call(|state| git::blame_baseline(state, &path, &head))?)
-            }
-            Request::Blame(path, head, first, last) => {
-                value(session.call(|state| git::blame_lines(state, &path, &head, first, last))?)
-            }
-            Request::FileVersion(path) => {
-                value(session.call(|state| git::file_version(state, &path))?)
-            }
-            Request::LayerSnapshot(path, layer, side) => {
-                value(session.call(|state| git::layer_snapshot(state, &path, layer, side))?)
-            }
-            Request::EditFile(edit) => {
-                let _guard = self.mutations.lock().unwrap();
-                git::edit_file(&session.open_state()?, &edit)?;
-                session.invalidate();
-                value(())
-            }
-            Request::CommitState => value(git::commit_state(root)?),
-            Request::StagedCommitContext(expected) => {
-                value(git::staged_commit_context(root, &expected)?)
-            }
+            Request::Exists(path) => value(repo.exists(path.as_path())),
             Request::AllowsHoverTranslation(path) => value(
                 crate::ai::context::allowed_hover_source(root, path.as_path()),
             ),
-            Request::CreateCommit(expected, message) => {
-                let _guard = self.mutations.lock().unwrap();
-                let result = git::create_commit(root, &expected, &message);
-                session.invalidate();
-                value(result?)
-            }
-            Request::StageOperation(ref expected, ref paths, staged)
-            | Request::StageWithHistory(ref expected, ref paths, staged) => {
-                let _guard = self.mutations.lock().unwrap();
-                let result = git::stage_operation(root, expected, paths, staged);
-                session.invalidate();
-                let operation = result?;
-                if matches!(request, Request::StageWithHistory(..)) {
-                    value(operation)
-                } else {
-                    value(())
-                }
-            }
-            Request::EditOperation(ref edit) | Request::EditWithHistory(ref edit) => {
-                let _guard = self.mutations.lock().unwrap();
-                let result = git::edit_operation(root, edit);
-                session.invalidate();
-                let operation = result?;
-                if matches!(request, Request::EditWithHistory(..)) {
-                    value(operation)
-                } else {
-                    value(())
-                }
-            }
-            Request::OperationHistory => value(git::operation_history(root)?),
-            Request::GitManagement => value(git::git_management(root)?),
-            Request::PreviewWorktreeRemoval(path, reference) => {
-                value(git::preview_worktree_removal(root, &path, &reference)?)
-            }
-            Request::CompareUpstream(source, upstream) => {
-                value(git::compare_upstream(root, &source, &upstream)?)
-            }
-            Request::PushOptions(source) => value(git::push_options(root, &source)?),
-            Request::PushBranches(remote) => value(git::push_branches(root, &remote)?),
-            Request::PreviewPush(request) => value(git::preview_push(root, request)?),
-            Request::ManageGit(operation) => {
-                let _guard = self.mutations.lock().unwrap();
-                let result = git::manage_git(root, operation);
-                session.invalidate();
-                value(result?)
-            }
-            Request::RestoreHistoryText(id, undo) => {
-                value(git::restore_history_text(root, id, undo)?)
-            }
-            Request::UndoOperation(id) => {
-                let _guard = self.mutations.lock().unwrap();
-                let result = git::undo_operation(root, id);
-                session.invalidate();
-                value(result?)
-            }
-            Request::ReplayGitHistory(id, undo) => {
-                let _guard = self.mutations.lock().unwrap();
-                let result = git::replay_operation(root, id, undo);
-                session.invalidate();
-                value(result?)
-            }
-            Request::CanCherryPick(tip, targets) => {
-                value(git::can_cherry_pick(root, &tip, &targets)?)
-            }
-            Request::HistoryEditPlan(tip, targets) => {
-                value(git::prepare_history_plan(root, tip, &targets)?)
-            }
-            Request::HistoryResetPlan(tip, target) => {
-                value(git::prepare_history_reset(root, tip, &target)?)
-            }
-            Request::HistoryAmendMessage(tip, expected) => {
-                value(git::amend_message(root, &tip, &expected)?)
-            }
-            Request::HistoryRewriteRecord(branch, oid) => {
-                value(git::rewrite_record(root, &branch, &oid))
-            }
-            Request::HistoryEditProgress => {
-                let _guard = self.mutations.lock().unwrap();
-                value(git::history_edit_progress(root))
-            }
-            Request::RecoverHistoryBackup => {
-                let _guard = self.mutations.lock().unwrap();
-                value(git::recover_backup(root)?)
-            }
-            Request::EditHistory(edit, confirmed) => {
-                let _guard = self.mutations.lock().unwrap();
-                value(git::run_history_edit(root, edit, confirmed)?)
-            }
-            Request::ConflictSession => value(session.call(git::conflict_session)?),
-            Request::ConflictFileData(path) => {
-                value(session.call(|state| git::conflict_file_data(state, &path))?)
-            }
-            Request::ResolveConflictFile(path, expected, resolution) => {
-                let _guard = self.mutations.lock().unwrap();
-                let result = git::resolve_conflict_file(root, &path, &expected, resolution);
-                self.locator_paths.mark_stale();
-                self.locator_probe.clear();
-                self.locator_titles
-                    .invalidate(|candidate| candidate == Path::new(&path));
-                session.invalidate();
-                value(result?)
-            }
-            Request::ConflictOperation(action) => {
-                let _guard = self.mutations.lock().unwrap();
-                let result = git::run_conflict_operation(root, action);
-                self.locator_paths.mark_stale();
-                self.locator_probe.clear();
-                self.locator_titles.invalidate(|_| true);
-                session.invalidate();
-                value(result?)
-            }
-            Request::StashList => value(git::stash_list(root)?),
-            Request::StashSave(request) => {
-                let _guard = self.mutations.lock().unwrap();
-                let result = git::stash_save(root, request);
-                self.locator_paths.mark_stale();
-                self.locator_probe.clear();
-                self.locator_titles.invalidate(|_| true);
-                session.invalidate();
-                value(result?)
-            }
-            Request::StashApply { selector, oid, pop } => {
-                let _guard = self.mutations.lock().unwrap();
-                let result = git::stash_apply(root, &selector, &oid, pop);
-                self.locator_paths.mark_stale();
-                self.locator_probe.clear();
-                self.locator_titles.invalidate(|_| true);
-                session.invalidate();
-                value(result?)
-            }
-            Request::StashDrop { selector, oid } => {
-                let _guard = self.mutations.lock().unwrap();
-                let result = git::stash_drop(root, &selector, &oid);
-                session.invalidate();
-                value(result?)
-            }
-            Request::RestoreFileFromRevision {
-                revision,
-                source_path,
-                target_path,
-            } => {
-                let _guard = self.mutations.lock().unwrap();
-                let result =
-                    git::restore_file_from_revision(root, &revision, &source_path, &target_path);
-                self.locator_paths.mark_stale();
-                self.locator_probe.clear();
-                self.locator_titles
-                    .invalidate(|candidate| candidate == Path::new(&target_path));
-                session.invalidate();
-                value(result?)
-            }
-            Request::Reflog {
-                reference,
-                query,
-                offset,
-            } => value(git::reflog(root, &reference, &query, offset)?),
-            Request::HistoryReflogResetPlan(tip, target) => {
-                value(git::prepare_reflog_reset(root, tip, &target)?)
-            }
-            Request::ExportPatch(source) => value(git::export_patch(root, &source)?),
-            Request::PreviewApplyPatch { patch, three_way } => {
-                value(git::preview_apply_patch(root, &patch, three_way)?)
-            }
-            Request::ApplyPatch { patch, three_way } => {
-                let _guard = self.mutations.lock().unwrap();
-                let result = git::apply_patch(root, &patch, three_way);
-                self.locator_paths.mark_stale();
-                self.locator_probe.clear();
-                self.locator_titles.invalidate(|_| true);
-                session.invalidate();
-                value(result?)
-            }
             Request::TerminalOpen(size)
             | Request::TerminalOpenAt(size, _)
             | Request::TerminalOpenWithTitle(size, _) => {
@@ -1299,25 +1091,326 @@ impl Server {
         }
     }
 
+    fn handle_git_request(&self, root: &Path, is_subrepo: bool, request: Request) -> Result<Value> {
+        let session = git::session_for(root);
+        match request {
+            Request::WorktreeStatus => value(session.call(|state| Ok(state.status()?.clone()))?),
+            Request::Worktrees => value(crate::repository::local_worktrees(root)?),
+            Request::History => value(git::history(root)?),
+            Request::Commits(oid, query, offset) => {
+                value(git::commits(root, &oid, &query, offset)?)
+            }
+            Request::Commit(oid) => value(git::commit(root, &oid)?),
+            Request::SearchRevisions(query) => value(git::search_revisions(root, &query)?),
+            Request::Changes(comparison) => {
+                let detail = Arc::new(session.call(|state| git::changes(state, comparison))?);
+                self.remember_commit(root, &detail);
+                value(detail)
+            }
+            Request::ReviewFiles(comparison) => {
+                value(session.call(|state| self.patch_files(root, state, comparison))?)
+            }
+            Request::ReviewStats(comparison, base) => {
+                value(session.call(|state| git::review_stats(state, comparison, &base))?)
+            }
+            Request::UntrackedStats(comparison, base, files) => value(
+                session
+                    .call(|state| git::untracked_review_stats(state, comparison, &base, &files))?,
+            ),
+            Request::Patch(comparison, path, context, whitespace) => {
+                ensure!(context <= 100_000, "Invalid number of diff context lines");
+                value(session.call(|state| {
+                    let detail = self.patch_files(root, state, comparison)?;
+                    let file = detail
+                        .files
+                        .iter()
+                        .find(|file| file.path == path)
+                        .context("Changes are out of date. Refresh the workspace.")?;
+                    git::raw_patch(state, &detail, file, context, whitespace)
+                })?)
+            }
+            Request::Snapshot(comparison, path, side) => value(session.call(|state| {
+                let detail = self.patch_files(root, state, comparison)?;
+                let file = detail
+                    .files
+                    .iter()
+                    .find(|file| file.path == path)
+                    .context("Changes are out of date. Refresh the workspace.")?;
+                git::snapshot(state, &detail, file, side)
+            })?),
+            request @ (Request::ImageDiffSide(..) | Request::ImageDiffResource(..)) => {
+                let (comparison, base, path, side, expected) = match request {
+                    Request::ImageDiffSide(comparison, base, path, side) => {
+                        (comparison, base, path, side, None)
+                    }
+                    Request::ImageDiffResource(comparison, base, path, side, expected) => {
+                        (comparison, base, path, side, Some(expected))
+                    }
+                    _ => unreachable!(),
+                };
+                session.call(|state| {
+                    let detail = self.patch_files(root, state, comparison)?;
+                    ensure!(
+                        detail.base == base,
+                        "Changes are out of date. Refresh the workspace."
+                    );
+                    let file = detail
+                        .files
+                        .iter()
+                        .find(|file| file.path == path)
+                        .context("Changes are out of date. Refresh the workspace.")?;
+                    match expected {
+                        Some(expected) => value(git::image_diff_resource(
+                            state,
+                            &detail,
+                            file,
+                            side,
+                            expected.as_ref(),
+                        )?),
+                        None => value(git::image_diff_side(state, &detail, file, side)?),
+                    }
+                })
+            }
+            Request::Stage(expected, paths, staged) => {
+                let _guard = self.mutations.lock().unwrap();
+                git::stage(root, &expected, &paths, staged)?;
+                session.invalidate();
+                value(())
+            }
+            Request::FileChanges(path, options) => {
+                value(session.call(|state| git::file_changes(state, &path, options))?)
+            }
+            Request::FileChangesBatch(requests) => {
+                value(session.call(|state| git::file_changes_batch(state, &requests))?)
+            }
+            Request::FileVersions(paths) => value(session.call(|state| {
+                Ok(paths
+                    .iter()
+                    .map(|path| git::file_version(state, path).ok())
+                    .collect::<Vec<_>>())
+            })?),
+            Request::SourceHistory(target, offset) => {
+                value(session.call(|state| git::source_history(state.root(), &target, offset))?)
+            }
+            Request::BlameBaseline(path, head) => {
+                value(session.call(|state| git::blame_baseline(state, &path, &head))?)
+            }
+            Request::Blame(path, head, first, last) => {
+                value(session.call(|state| git::blame_lines(state, &path, &head, first, last))?)
+            }
+            Request::FileVersion(path) => {
+                value(session.call(|state| git::file_version(state, &path))?)
+            }
+            Request::LayerSnapshot(path, layer, side) => {
+                value(session.call(|state| git::layer_snapshot(state, &path, layer, side))?)
+            }
+            Request::EditFile(edit) => {
+                let _guard = self.mutations.lock().unwrap();
+                git::edit_file(&session.open_state()?, &edit)?;
+                session.invalidate();
+                value(())
+            }
+            Request::CommitState => value(git::commit_state(root)?),
+            Request::StagedCommitContext(expected) => {
+                value(git::staged_commit_context(root, &expected)?)
+            }
+            Request::CreateCommit(expected, message) => {
+                let _guard = self.mutations.lock().unwrap();
+                let result = git::create_commit(root, &expected, &message);
+                session.invalidate();
+                value(result?)
+            }
+            Request::StageOperation(ref expected, ref paths, staged)
+            | Request::StageWithHistory(ref expected, ref paths, staged) => {
+                let _guard = self.mutations.lock().unwrap();
+                let result = git::stage_operation(root, expected, paths, staged);
+                session.invalidate();
+                let operation = result?;
+                if matches!(request, Request::StageWithHistory(..)) {
+                    value(operation)
+                } else {
+                    value(())
+                }
+            }
+            Request::EditOperation(ref edit) | Request::EditWithHistory(ref edit) => {
+                let _guard = self.mutations.lock().unwrap();
+                let result = git::edit_operation(root, edit);
+                session.invalidate();
+                let operation = result?;
+                if matches!(request, Request::EditWithHistory(..)) {
+                    value(operation)
+                } else {
+                    value(())
+                }
+            }
+            Request::OperationHistory => value(git::operation_history(root)?),
+            Request::GitManagement => value(git::git_management(root)?),
+            Request::PreviewWorktreeRemoval(path, reference) => {
+                value(git::preview_worktree_removal(root, &path, &reference)?)
+            }
+            Request::CompareUpstream(source, upstream) => {
+                value(git::compare_upstream(root, &source, &upstream)?)
+            }
+            Request::PushOptions(source) => value(git::push_options(root, &source)?),
+            Request::PushBranches(remote) => value(git::push_branches(root, &remote)?),
+            Request::PreviewPush(request) => value(git::preview_push(root, request)?),
+            Request::ManageGit(operation) => {
+                let _guard = self.mutations.lock().unwrap();
+                let result = git::manage_git(root, operation);
+                session.invalidate();
+                value(result?)
+            }
+            Request::RestoreHistoryText(id, undo) => {
+                value(git::restore_history_text(root, id, undo)?)
+            }
+            Request::UndoOperation(id) => {
+                let _guard = self.mutations.lock().unwrap();
+                let result = git::undo_operation(root, id);
+                session.invalidate();
+                value(result?)
+            }
+            Request::ReplayGitHistory(id, undo) => {
+                let _guard = self.mutations.lock().unwrap();
+                let result = git::replay_operation(root, id, undo);
+                session.invalidate();
+                value(result?)
+            }
+            Request::CanCherryPick(tip, targets) => {
+                value(git::can_cherry_pick(root, &tip, &targets)?)
+            }
+            Request::HistoryEditPlan(tip, targets) => {
+                value(git::prepare_history_plan(root, tip, &targets)?)
+            }
+            Request::HistoryResetPlan(tip, target) => {
+                value(git::prepare_history_reset(root, tip, &target)?)
+            }
+            Request::HistoryAmendMessage(tip, expected) => {
+                value(git::amend_message(root, &tip, &expected)?)
+            }
+            Request::HistoryRewriteRecord(branch, oid) => {
+                value(git::rewrite_record(root, &branch, &oid))
+            }
+            Request::HistoryEditProgress => {
+                let _guard = self.mutations.lock().unwrap();
+                value(git::history_edit_progress(root))
+            }
+            Request::RecoverHistoryBackup => {
+                let _guard = self.mutations.lock().unwrap();
+                value(git::recover_backup(root)?)
+            }
+            Request::EditHistory(edit, confirmed) => {
+                let _guard = self.mutations.lock().unwrap();
+                value(git::run_history_edit(root, edit, confirmed)?)
+            }
+            Request::ConflictSession => value(session.call(git::conflict_session)?),
+            Request::ConflictFileData(path) => {
+                value(session.call(|state| git::conflict_file_data(state, &path))?)
+            }
+            Request::ResolveConflictFile(path, expected, resolution) => {
+                let _guard = self.mutations.lock().unwrap();
+                let result = git::resolve_conflict_file(root, &path, &expected, resolution);
+                self.locator_paths.mark_stale();
+                self.locator_probe.clear();
+                self.locator_titles
+                    .invalidate(|candidate| is_subrepo || candidate == Path::new(&path));
+                session.invalidate();
+                value(result?)
+            }
+            Request::ConflictOperation(action) => {
+                let _guard = self.mutations.lock().unwrap();
+                let result = git::run_conflict_operation(root, action);
+                self.locator_paths.mark_stale();
+                self.locator_probe.clear();
+                self.locator_titles.invalidate(|_| true);
+                session.invalidate();
+                value(result?)
+            }
+            Request::StashList => value(git::stash_list(root)?),
+            Request::StashSave(request) => {
+                let _guard = self.mutations.lock().unwrap();
+                let result = git::stash_save(root, request);
+                self.locator_paths.mark_stale();
+                self.locator_probe.clear();
+                self.locator_titles.invalidate(|_| true);
+                session.invalidate();
+                value(result?)
+            }
+            Request::StashApply { selector, oid, pop } => {
+                let _guard = self.mutations.lock().unwrap();
+                let result = git::stash_apply(root, &selector, &oid, pop);
+                self.locator_paths.mark_stale();
+                self.locator_probe.clear();
+                self.locator_titles.invalidate(|_| true);
+                session.invalidate();
+                value(result?)
+            }
+            Request::StashDrop { selector, oid } => {
+                let _guard = self.mutations.lock().unwrap();
+                let result = git::stash_drop(root, &selector, &oid);
+                session.invalidate();
+                value(result?)
+            }
+            Request::RestoreFileFromRevision {
+                revision,
+                source_path,
+                target_path,
+            } => {
+                let _guard = self.mutations.lock().unwrap();
+                let result =
+                    git::restore_file_from_revision(root, &revision, &source_path, &target_path);
+                self.locator_paths.mark_stale();
+                self.locator_probe.clear();
+                self.locator_titles
+                    .invalidate(|candidate| is_subrepo || candidate == Path::new(&target_path));
+                session.invalidate();
+                value(result?)
+            }
+            Request::Reflog {
+                reference,
+                query,
+                offset,
+            } => value(git::reflog(root, &reference, &query, offset)?),
+            Request::HistoryReflogResetPlan(tip, target) => {
+                value(git::prepare_reflog_reset(root, tip, &target)?)
+            }
+            Request::ExportPatch(source) => value(git::export_patch(root, &source)?),
+            Request::PreviewApplyPatch { patch, three_way } => {
+                value(git::preview_apply_patch(root, &patch, three_way)?)
+            }
+            Request::ApplyPatch { patch, three_way } => {
+                let _guard = self.mutations.lock().unwrap();
+                let result = git::apply_patch(root, &patch, three_way);
+                self.locator_paths.mark_stale();
+                self.locator_probe.clear();
+                self.locator_titles.invalidate(|_| true);
+                session.invalidate();
+                value(result?)
+            }
+            _ => anyhow::bail!("Unsupported Git request for subrepository"),
+        }
+    }
+
     fn patch_files(
         &self,
+        root: &Path,
         state: &git::RepoState,
         comparison: git::Comparison,
     ) -> Result<Arc<git::Changes>> {
         if comparison.commit_target().is_some()
-            && let Some(detail) = self.review_commit.lock().unwrap().as_ref()
+            && let Some((cached_root, detail)) = self.review_commit.lock().unwrap().as_ref()
+            && cached_root == root
             && detail.comparison == comparison
         {
             return Ok(detail.clone());
         }
         let detail = Arc::new(git::review_files(state, comparison)?);
-        self.remember_commit(&detail);
+        self.remember_commit(root, &detail);
         Ok(detail)
     }
 
-    fn remember_commit(&self, detail: &Arc<git::Changes>) {
+    fn remember_commit(&self, root: &Path, detail: &Arc<git::Changes>) {
         if detail.comparison.commit_target().is_some() {
-            *self.review_commit.lock().unwrap() = Some(detail.clone());
+            *self.review_commit.lock().unwrap() = Some((root.to_owned(), detail.clone()));
         }
     }
 

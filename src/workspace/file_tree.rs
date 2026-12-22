@@ -408,15 +408,19 @@ pub(super) fn tree_menu(
 ) -> AnyElement {
     element
         .context_menu(move |mut menu, _, cx| {
-            let Some((repo, busy, clipboard, paste, focus)) = workspace
+            let Some((repo, busy, clipboard, paste, focus, is_subrepo)) = workspace
                 .read_with(cx, |this, _| {
                     this.repository.clone().map(|repo| {
+                        let is_subrepo = entry
+                            .as_ref()
+                            .is_some_and(|e| e.directory && this.is_subrepository_dir(&e.path));
                         (
                             repo,
                             this.tree_busy || this.tree.tree_edit.is_some(),
                             this.tree_clipboard_available(cx),
                             this.tree_paste_available(cx),
                             this.tree.tree_focus.clone(),
+                            is_subrepo,
                         )
                     })
                 })
@@ -461,8 +465,21 @@ pub(super) fn tree_menu(
                         TreeAction::Create(true),
                         t!("workspace.tree_new_directory").into(),
                         mutable,
-                    ))
-                    .separator();
+                    ));
+                if is_subrepo && let Some(entry) = entry.as_ref() {
+                    let sub_path = entry.path.clone();
+                    let ws = workspace.clone();
+                    menu = menu.separator().item(
+                        PopupMenuItem::new(t!("git.open_subrepo"))
+                            .icon(IconName::FolderGit2)
+                            .on_click(move |_, window, cx| {
+                                _ = ws.update(cx, |this, cx| {
+                                    this.open_subrepo_in_git_view(sub_path.clone(), window, cx);
+                                });
+                            }),
+                    );
+                }
+                menu = menu.separator();
             } else if let Some(entry) = &entry
                 && !entry.symlink
             {
@@ -1897,7 +1914,7 @@ impl Workspace {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum DirectoryStatus {
     Added,
     Changed,
@@ -1929,6 +1946,46 @@ impl TreeStatus {
         Self { files, directories }
     }
 
+    pub(super) fn from_repositories(
+        root: Arc<crate::git::WorktreeStatus>,
+        subrepos: Vec<(PathBuf, Arc<crate::git::WorktreeStatus>)>,
+    ) -> Self {
+        if subrepos.is_empty() {
+            return Self::new(root);
+        }
+        let mut merged = crate::git::WorktreeStatus::new();
+        for (path, status) in root.iter() {
+            let entry_path = Path::new(path);
+            let inside_subrepo = subrepos.iter().any(|(rel, _)| {
+                entry_path
+                    .strip_prefix(rel)
+                    .is_ok_and(|rest| !rest.as_os_str().is_empty())
+            });
+            if !inside_subrepo {
+                merged.insert(path.clone(), status.clone());
+            }
+        }
+        // Apply shallowest to deepest so nested subrepo statuses override enclosing ones.
+        let mut subrepos = subrepos;
+        subrepos.sort_by_key(|(rel, _)| rel.components().count());
+        for (rel, status) in subrepos {
+            let prefix = rel
+                .to_string_lossy()
+                .replace(std::path::MAIN_SEPARATOR, "/");
+            if prefix.is_empty() {
+                continue;
+            }
+            for (file_path, file_status) in status.iter() {
+                let mut prefixed = file_status.clone();
+                if let Some(old) = &prefixed.old_path {
+                    prefixed.old_path = Some(format!("{prefix}/{old}"));
+                }
+                merged.insert(format!("{prefix}/{file_path}"), prefixed);
+            }
+        }
+        Self::new(Arc::new(merged))
+    }
+
     pub(super) fn decoration_color(
         &self,
         entry: &Entry,
@@ -1951,6 +2008,51 @@ impl TreeStatus {
             color.s *= 0.55;
         }
         Some(color)
+    }
+}
+
+#[cfg(test)]
+mod tree_status_tests {
+    use super::*;
+    use crate::git::WorktreeFile;
+
+    #[::core::prelude::v1::test]
+    fn merges_subrepo_statuses_and_propagates_to_ancestors() {
+        let mut root = crate::git::WorktreeStatus::new();
+        let mut modified = WorktreeFile::default();
+        modified.code = 'M';
+        modified.unstaged = true;
+        root.insert("root.rs".to_owned(), modified.clone());
+        root.insert("vendor/sub".to_owned(), modified);
+
+        let mut sub = crate::git::WorktreeStatus::new();
+        let mut conflict = WorktreeFile::default();
+        conflict.code = 'U';
+        conflict.conflict = true;
+        sub.insert("src/lib.rs".to_owned(), conflict);
+
+        let empty_merged = TreeStatus::from_repositories(Arc::new(root.clone()), Vec::new());
+        let plain = TreeStatus::new(Arc::new(root.clone()));
+        assert!(empty_merged == plain);
+
+        let merged = TreeStatus::from_repositories(
+            Arc::new(root),
+            vec![(PathBuf::from("vendor/sub"), Arc::new(sub))],
+        );
+        assert!(merged.files.contains_key("root.rs"));
+        assert_eq!(merged.files["vendor/sub/src/lib.rs"].code, 'U');
+        assert_eq!(
+            merged.directories.get(Path::new("vendor/sub/src")),
+            Some(&DirectoryStatus::Conflict)
+        );
+        assert_eq!(
+            merged.directories.get(Path::new("vendor/sub")),
+            Some(&DirectoryStatus::Conflict)
+        );
+        assert_eq!(
+            merged.directories.get(Path::new("vendor")),
+            Some(&DirectoryStatus::Conflict)
+        );
     }
 }
 

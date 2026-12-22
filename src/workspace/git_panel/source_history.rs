@@ -65,6 +65,20 @@ impl SourceHistoryRequest {
 }
 
 impl GitPanel {
+    pub(in crate::workspace) fn open_source_history_in(
+        &mut self,
+        subrepo: Option<PathBuf>,
+        path: String,
+        selection: Option<HistorySelection>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_subrepo != subrepo {
+            self.select_subrepo(subrepo, window, cx);
+        }
+        self.open_source_history(path, selection, window, cx);
+    }
+
     pub(in crate::workspace) fn open_source_history(
         &mut self,
         path: String,

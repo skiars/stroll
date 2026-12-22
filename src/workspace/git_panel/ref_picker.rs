@@ -8,7 +8,7 @@ use gpui_component::{
 use super::*;
 use crate::{
     paths,
-    repository::Worktree,
+    repository::{SubRepoKind, Worktree},
     workspace::{
         hover_info::{BranchHover, Info},
         worktree_marker,
@@ -744,10 +744,275 @@ impl RenderOnce for RefRow {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RepoGroup {
+    Main,
+    Submodules,
+    Nested,
+}
+
+impl RepoGroup {
+    fn selector(self) -> &'static str {
+        match self {
+            Self::Main => "main",
+            Self::Submodules => "submodules",
+            Self::Nested => "nested",
+        }
+    }
+
+    fn label(self) -> SharedString {
+        match self {
+            Self::Main => t!("git.main_repository"),
+            Self::Submodules => t!("git.submodules"),
+            Self::Nested => t!("git.nested_repositories"),
+        }
+        .into()
+    }
+}
+
+#[derive(Clone)]
+struct RepoChoice {
+    target: Option<PathBuf>,
+    label: SharedString,
+    branch: String,
+    changed_count: usize,
+    group: RepoGroup,
+    active: bool,
+}
+
+struct RepoSection {
+    group: RepoGroup,
+    rows: Vec<usize>,
+}
+
+struct RepoList {
+    panel: WeakEntity<GitPanel>,
+    repos: Vec<RepoChoice>,
+    sections: Vec<RepoSection>,
+    query: String,
+    cursor: Option<IndexPath>,
+}
+
+impl RepoList {
+    fn rebuild(&mut self) {
+        let query = self.query.trim().to_lowercase();
+        let mut sections = Vec::new();
+        for group in [RepoGroup::Main, RepoGroup::Submodules, RepoGroup::Nested] {
+            let rows: Vec<usize> = self
+                .repos
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| {
+                    item.group == group
+                        && (query.is_empty()
+                            || item.label.to_lowercase().contains(&query)
+                            || item.branch.to_lowercase().contains(&query))
+                })
+                .map(|(ix, _)| ix)
+                .collect();
+            if !rows.is_empty() {
+                sections.push(RepoSection { group, rows });
+            }
+        }
+        self.sections = sections;
+    }
+
+    fn item_at(&self, ix: IndexPath) -> Option<&RepoChoice> {
+        let &index = self.sections.get(ix.section)?.rows.get(ix.row)?;
+        self.repos.get(index)
+    }
+
+    fn active_position(&self) -> Option<IndexPath> {
+        self.sections
+            .iter()
+            .enumerate()
+            .find_map(|(section, group)| {
+                group
+                    .rows
+                    .iter()
+                    .position(|&index| self.repos[index].active)
+                    .map(|row| IndexPath::default().section(section).row(row))
+            })
+    }
+}
+
+impl ListDelegate for RepoList {
+    type Item = RefRow;
+
+    fn sections_count(&self, _: &App) -> usize {
+        self.sections.len()
+    }
+
+    fn items_count(&self, section: usize, _: &App) -> usize {
+        self.sections
+            .get(section)
+            .map_or(0, |section| section.rows.len())
+    }
+
+    fn render_section_header(
+        &mut self,
+        section: usize,
+        _: &mut Window,
+        cx: &mut Context<PickerList<Self>>,
+    ) -> Option<impl IntoElement> {
+        let group = self.sections.get(section)?.group;
+        Some(
+            h_flex()
+                .debug_selector(move || format!("git-repo-section:{}", group.selector()))
+                .h(px(24.))
+                .px(px(8.))
+                .text_size(GIT_BADGE_SIZE)
+                .text_color(Palette::for_mode(cx.theme().mode).muted)
+                .child(group.label()),
+        )
+    }
+
+    fn render_item(
+        &mut self,
+        ix: IndexPath,
+        _: &mut Window,
+        cx: &mut Context<PickerList<Self>>,
+    ) -> Option<RefRow> {
+        let colors = Palette::for_mode(cx.theme().mode);
+        let choice = self.item_at(ix)?;
+        let selector = match &choice.target {
+            None => "git-repo-item:main".to_owned(),
+            Some(rel) => format!(
+                "git-repo-item:{}",
+                rel.to_string_lossy()
+                    .replace(std::path::MAIN_SEPARATOR, "/")
+            ),
+        };
+        let icon_name = match choice.group {
+            RepoGroup::Main | RepoGroup::Submodules => IconName::FolderGit2,
+            RepoGroup::Nested => IconName::Folder,
+        };
+        let icon_color = if choice.active {
+            colors.accent
+        } else {
+            colors.muted
+        };
+        Some(RefRow {
+            id: SharedString::from(selector.clone()).into(),
+            selector,
+            label: choice.label.clone(),
+            tooltip: None,
+            expanded: None,
+            committed: choice.active,
+            keyboard: false,
+            branch_menu: None,
+            body: h_flex()
+                .size_full()
+                .gap(px(6.))
+                .child(icon(icon_name, icon_color, 13.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(choice.label.clone()),
+                )
+                .when(!choice.branch.is_empty(), |row| {
+                    row.child(
+                        div()
+                            .max_w(px(110.))
+                            .truncate()
+                            .text_size(GIT_BADGE_SIZE)
+                            .text_color(colors.muted)
+                            .font_family(crate::workspace::ui_code_font(cx))
+                            .child(choice.branch.clone()),
+                    )
+                })
+                .when(choice.changed_count > 0, |row| {
+                    row.child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(4.))
+                            .rounded(px(4.))
+                            .bg(colors.soft)
+                            .text_size(GIT_BADGE_SIZE)
+                            .text_color(colors.accent)
+                            .child(choice.changed_count.to_string()),
+                    )
+                })
+                .when(choice.active, |row| {
+                    row.child(icon(IconName::Check, colors.accent, 13.))
+                })
+                .into_any_element(),
+        })
+    }
+
+    fn perform_search(
+        &mut self,
+        query: &str,
+        window: &mut Window,
+        cx: &mut Context<PickerList<Self>>,
+    ) -> Task<()> {
+        self.query = query.to_owned();
+        self.rebuild();
+        if !query.is_empty() && !self.sections.is_empty() {
+            cx.defer_in(window, |list, window, cx| {
+                if list.selected_index().is_none()
+                    && !list.delegate().query.is_empty()
+                    && !list.delegate().sections.is_empty()
+                {
+                    list.set_selected_index(Some(IndexPath::default()), window, cx);
+                    cx.notify();
+                }
+            });
+        }
+        cx.notify();
+        Task::ready(())
+    }
+
+    fn render_empty(
+        &mut self,
+        _: &mut Window,
+        cx: &mut Context<PickerList<Self>>,
+    ) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_2()
+            .text_color(Palette::for_mode(cx.theme().mode).muted)
+            .child(t!("git.no_matching_refs"))
+    }
+
+    fn set_selected_index(
+        &mut self,
+        cursor: Option<IndexPath>,
+        _: &mut Window,
+        _: &mut Context<PickerList<Self>>,
+    ) {
+        self.cursor = cursor;
+    }
+
+    fn confirm(&mut self, _: bool, window: &mut Window, cx: &mut Context<PickerList<Self>>) {
+        let Some(target) = self
+            .cursor
+            .and_then(|ix| self.item_at(ix))
+            .map(|c| c.target.clone())
+        else {
+            return;
+        };
+        let panel = self.panel.clone();
+        window.defer(cx, move |window, cx| {
+            _ = panel.update(cx, |panel, cx| {
+                panel.ref_picker.repo_open = false;
+                panel.ref_picker.repo_trigger.focus(window, cx);
+                panel.select_subrepo(target, window, cx);
+                cx.notify();
+            });
+        });
+    }
+}
+
 pub(super) struct RefPicker {
     list: Entity<PickerList<RefList>>,
     trigger: FocusHandle,
     open: bool,
+    repo_list: Entity<PickerList<RepoList>>,
+    repo_trigger: FocusHandle,
+    repo_open: bool,
     worktree_task: Task<()>,
     pub(super) recent: Vec<String>,
 }
@@ -759,6 +1024,7 @@ impl RefPicker {
         cx: &mut Context<GitPanel>,
     ) -> Self {
         let panel = cx.weak_entity();
+        let repo_panel = panel.clone();
         Self {
             trigger: cx.focus_handle(),
             list: cx.new(|cx| {
@@ -780,9 +1046,39 @@ impl RefPicker {
                 .searchable(true)
             }),
             open: false,
+            repo_trigger: cx.focus_handle(),
+            repo_list: cx.new(|cx| {
+                PickerList::new(
+                    RepoList {
+                        panel: repo_panel,
+                        repos: Vec::new(),
+                        sections: Vec::new(),
+                        query: String::new(),
+                        cursor: None,
+                    },
+                    window,
+                    cx,
+                )
+                .searchable(true)
+            }),
+            repo_open: false,
             worktree_task: Task::ready(()),
             recent,
         }
+    }
+
+    pub(super) fn reset_for_repo(&mut self, window: &mut Window, cx: &mut Context<GitPanel>) {
+        self.open = false;
+        self.worktree_task = Task::ready(());
+        self.list.update(cx, |list, cx| {
+            let delegate = list.delegate_mut();
+            delegate.refs.clear();
+            delegate.sections.clear();
+            delegate.selected.clear();
+            delegate.worktrees.clear();
+            list.set_selected_index(None, window, cx);
+            cx.notify();
+        });
     }
 
     pub(super) fn remember(&mut self, reference: &str) {
@@ -880,6 +1176,99 @@ impl RefPicker {
 }
 
 impl GitPanel {
+    pub(super) fn sync_repo_picker(&mut self, cx: &mut Context<Self>) {
+        let main_label: SharedString =
+            crate::repository::project_name(&self.repository.root, &self.repository.common_dir)
+                .into();
+        let main_branch = if self.active_subrepo.is_none() && !self.branch.is_empty() {
+            branch_name(&self.branch).to_owned()
+        } else {
+            self.repository.branch.clone()
+        };
+        let main_changed = if self.active_subrepo.is_none() {
+            self.history
+                .as_ref()
+                .map(|history| history.changes.len())
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let mut repos = Vec::with_capacity(1 + self.subrepos.len());
+        repos.push(RepoChoice {
+            target: None,
+            label: main_label,
+            branch: main_branch,
+            changed_count: main_changed,
+            group: RepoGroup::Main,
+            active: self.active_subrepo.is_none(),
+        });
+        for sub in self.subrepos.iter() {
+            let active = self.active_subrepo.as_deref() == Some(sub.rel_path.as_path());
+            let branch = if active && !self.branch.is_empty() {
+                branch_name(&self.branch).to_owned()
+            } else {
+                sub.branch.clone()
+            };
+            let changed_count = if active {
+                self.history
+                    .as_ref()
+                    .map(|history| history.changes.len())
+                    .unwrap_or(sub.changed_count)
+            } else {
+                sub.changed_count
+            };
+            repos.push(RepoChoice {
+                target: Some(sub.rel_path.clone()),
+                label: sub.display_path().into(),
+                branch,
+                changed_count,
+                group: match sub.kind {
+                    SubRepoKind::Submodule => RepoGroup::Submodules,
+                    SubRepoKind::Nested => RepoGroup::Nested,
+                },
+                active,
+            });
+        }
+        self.ref_picker.repo_list.update(cx, |list, cx| {
+            let delegate = list.delegate_mut();
+            delegate.repos = repos;
+            delegate.rebuild();
+            cx.notify();
+        });
+    }
+
+    pub(super) fn set_repo_picker_open(
+        &mut self,
+        open: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ref_picker.repo_open = open;
+        if open {
+            self.ref_picker.open = false;
+            self.sync_repo_picker(cx);
+            let workspace = self.workspace.clone();
+            window.defer(cx, move |window, cx| {
+                _ = workspace.update(cx, |ws, cx| ws.refresh_subrepositories(window, cx));
+            });
+            self.ref_picker.repo_list.update(cx, |list, cx| {
+                if list.delegate().query.is_empty() {
+                    list.delegate_mut().rebuild();
+                } else {
+                    list.set_query("", window, cx);
+                }
+                let active = list.delegate().active_position();
+                list.set_selected_index(active, window, cx);
+                if let Some(ix) = active {
+                    list.scroll_to_item(ix, ScrollStrategy::Center, window, cx);
+                }
+                list.focus(window, cx);
+                cx.notify();
+            });
+        }
+        cx.notify();
+    }
+
     pub(super) fn set_ref_picker_open(
         &mut self,
         open: bool,
@@ -888,6 +1277,7 @@ impl GitPanel {
     ) {
         self.ref_picker.open = open;
         if open {
+            self.ref_picker.repo_open = false;
             self.ref_picker.list.update(cx, |list, cx| {
                 let delegate = list.delegate_mut();
                 delegate.expanded = [
@@ -917,10 +1307,12 @@ impl GitPanel {
         if !self.ref_picker.open {
             return;
         }
-        let repo = self.repository.clone();
-        let root = repo.root.clone();
+        let backend = self.backend.clone();
+        let root = self.active_root();
         self.ref_picker.worktree_task = cx.spawn_in(window, async move |panel, cx| {
-            let trees = cx.background_spawn(async move { repo.worktrees() }).await;
+            let trees = cx
+                .background_spawn(async move { backend.worktrees() })
+                .await;
             if let Ok(trees) = trees {
                 let worktrees = trees
                     .into_iter()
@@ -942,6 +1334,129 @@ impl GitPanel {
         });
     }
 
+    fn render_repo_picker_button(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
+        colors: Palette,
+        in_frame: bool,
+    ) -> impl IntoElement + use<> {
+        let is_subrepo = self.active_subrepo.is_some();
+        let label: SharedString = self.active_repo_label().into();
+        let changed = self
+            .history
+            .as_ref()
+            .map(|history| history.changes.len())
+            .unwrap_or(0);
+        let button = quiet_button("git-repo-picker-trigger")
+            .debug_selector(|| "git-repo-picker-trigger".into())
+            .w_full()
+            .when(in_frame, |btn| {
+                btn.h(px(26.)).rounded_none().rounded_t(px(5.))
+            })
+            .when(!in_frame, |btn| {
+                btn.input_h(ControlSize::default())
+                    .border_1()
+                    .border_color(if self.ref_picker.repo_open {
+                        colors.accent
+                    } else {
+                        cx.theme().input
+                    })
+                    .bg(search_field_background(cx))
+            })
+            .when(is_subrepo, |btn| btn.bg(colors.accent.opacity(0.10)))
+            .px(px(7.))
+            .track_focus(&self.ref_picker.repo_trigger)
+            .accessibility_label(format!("{}: {label}", t!("git.select_repository")))
+            .child(
+                h_flex()
+                    .size_full()
+                    .gap(px(6.))
+                    .text_size(GIT_TEXT_SIZE)
+                    .text_color(colors.ink)
+                    .child(icon(
+                        IconName::FolderGit2,
+                        if is_subrepo {
+                            colors.accent
+                        } else {
+                            colors.muted
+                        },
+                        13.,
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .when(is_subrepo, |el| el.font_medium())
+                            .child(label),
+                    )
+                    .when(changed > 0, |row| {
+                        row.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(4.))
+                                .rounded(px(4.))
+                                .bg(colors.soft)
+                                .text_size(GIT_BADGE_SIZE)
+                                .text_color(colors.muted)
+                                .child(changed.to_string()),
+                        )
+                    })
+                    .child(icon(IconName::ChevronDown, colors.muted, 12.)),
+            );
+        let width = (window.viewport_size().width - px(16.)).clamp(px(0.), px(365.));
+        let height = (window.viewport_size().height - px(162.)).clamp(px(70.), px(270.));
+        let list = self.ref_picker.repo_list.clone();
+        div()
+            .id("git-repo-picker-row")
+            .w_full()
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "down" && this.ref_picker.repo_trigger.is_focused(window)
+                {
+                    cx.stop_propagation();
+                    this.set_repo_picker_open(true, window, cx);
+                }
+            }))
+            .child(
+                Popover::new("git-repo-picker")
+                    .overlay_closable(false)
+                    .dropdown_motion()
+                    .scrollable(false)
+                    .offset(px(4.))
+                    .p_0()
+                    .w(width)
+                    .open(self.ref_picker.repo_open)
+                    .trigger_style(div().w_full().style().clone())
+                    .track_focus(&list.focus_handle(cx))
+                    .on_open_change(cx.listener(|this, &open, window, cx| {
+                        this.set_repo_picker_open(open, window, cx);
+                    }))
+                    .trigger(button)
+                    .content(move |_, _, _| {
+                        div()
+                            .id("git-repo-picker-content")
+                            .debug_selector(|| "git-repo-picker-popup".into())
+                            .child(
+                                List::new(&list)
+                                    .popup_scrollbar()
+                                    .paddings(Edges::all(px(4.)))
+                                    .max_h(height)
+                                    .search_placeholder(t!("git.search_repos")),
+                            )
+                    }),
+            )
+    }
+
+    pub(super) fn render_repo_picker_only(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
+        colors: Palette,
+    ) -> impl IntoElement + use<> {
+        self.render_repo_picker_button(window, cx, colors, false)
+    }
+
     pub(super) fn render_ref_picker(
         &self,
         window: &Window,
@@ -949,6 +1464,7 @@ impl GitPanel {
         colors: Palette,
     ) -> impl IntoElement + use<> {
         let mode = cx.theme().mode;
+        let has_subrepos = !self.subrepos.is_empty();
         let list = &self.ref_picker.list;
         let choice = list
             .read(cx)
@@ -965,13 +1481,16 @@ impl GitPanel {
         let button = quiet_button("git-ref-picker-trigger")
             .w_full()
             .input_h(ControlSize::default())
-            .border_1()
-            .border_color(if self.ref_picker.open {
-                colors.accent
-            } else {
-                cx.theme().input
+            .when(!has_subrepos, |btn| {
+                btn.border_1()
+                    .border_color(if self.ref_picker.open {
+                        colors.accent
+                    } else {
+                        cx.theme().input
+                    })
+                    .bg(search_field_background(cx))
             })
-            .bg(search_field_background(cx))
+            .when(has_subrepos, |btn| btn.rounded_none().rounded_b(px(5.)))
             .px(px(7.))
             .track_focus(&self.ref_picker.trigger)
             .accessibility_label(a11y)
@@ -994,7 +1513,7 @@ impl GitPanel {
         let width = (window.viewport_size().width - px(16.)).clamp(px(0.), px(365.));
         let height = (window.viewport_size().height - px(162.)).clamp(px(70.), px(270.));
         let enabled = self.history.is_some();
-        div()
+        let ref_picker = div()
             .id("git-branch-picker")
             .debug_selector(|| "git-branch-picker".into())
             .w_full()
@@ -1040,6 +1559,24 @@ impl GitPanel {
                     .into_any_element()
             } else {
                 button.into_any_element()
+            });
+        if !has_subrepos {
+            return ref_picker.into_any_element();
+        }
+        v_flex()
+            .w_full()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(if self.ref_picker.open || self.ref_picker.repo_open {
+                colors.accent
+            } else {
+                cx.theme().input
             })
+            .bg(search_field_background(cx))
+            .overflow_hidden()
+            .child(self.render_repo_picker_button(window, cx, colors, true))
+            .child(div().w_full().h(px(1.)).bg(colors.border))
+            .child(ref_picker)
+            .into_any_element()
     }
 }

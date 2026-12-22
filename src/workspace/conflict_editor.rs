@@ -784,13 +784,12 @@ impl Workspace {
         {
             return;
         }
+        let Some((_, backend, rel)) = self.git_target_for_path(path) else {
+            return;
+        };
         let Some(repo) = self.repository.clone() else {
             return;
         };
-        let Some(rel) = repo_relative_path(Some(&repo), path) else {
-            return;
-        };
-        let backend = repo.git_backend();
         if !backend.supports_conflict_editor() {
             return;
         }
@@ -1857,10 +1856,10 @@ impl Workspace {
         if self.conflict_busy || self.saving.contains(path) || self.git_edit.contains(path) {
             return;
         }
-        let Some(repo) = self.repository.clone() else {
+        let Some((_, backend, git_path)) = self.git_target_for_path(path) else {
             return;
         };
-        let Some(git_path) = repo_relative_path(Some(&repo), path) else {
+        let Some(repo) = self.repository.clone() else {
             return;
         };
         let Some(file) = self.files.get(path) else {
@@ -1886,7 +1885,6 @@ impl Workspace {
         let committed_invalid_utf8 = file.committed_invalid_utf8.clone();
         let path_owned = path.to_owned();
         let editor_id = file.editor.entity_id();
-        let backend = repo.git_backend();
 
         self.conflict_busy = true;
         self.saving.insert(path_owned.clone());
@@ -1990,14 +1988,13 @@ impl Workspace {
         if self.conflict_busy {
             return;
         }
+        let Some((_, backend, git_path)) = self.git_target_for_path(path) else {
+            return;
+        };
         let Some(repo) = self.repository.clone() else {
             return;
         };
-        let Some(git_path) = repo_relative_path(Some(&repo), path) else {
-            return;
-        };
         let expected = self.conflict_data.get(path).map(|d| d.version.clone());
-        let backend = repo.git_backend();
         let path_owned = path.to_owned();
 
         self.conflict_busy = true;

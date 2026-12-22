@@ -176,6 +176,10 @@ fn fields(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
         .filter(|part| !part.is_empty())
 }
 
+pub(crate) fn worktree_status_at(root: &Path) -> Result<WorktreeStatus> {
+    worktree_status(root)
+}
+
 pub(super) fn worktree_status(root: &Path) -> Result<WorktreeStatus> {
     let output = read(
         root,

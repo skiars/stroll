@@ -78,6 +78,16 @@ impl EditorGit {
         }
         editor.update(cx, |editor, cx| editor.clear_gutter_hunk(cx));
     }
+
+    #[cfg(test)]
+    pub(in crate::workspace) fn changes_for_test(&self) -> Option<&FileChanges> {
+        self.changes.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(in crate::workspace) fn blame_commit_for_test(&self) -> Option<&git::BlameLine> {
+        self.blame.shown_commit()
+    }
 }
 
 struct HunkLocation {
@@ -312,7 +322,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (Some(repo), Some(file)) = (&self.repository, self.files.get_mut(path)) else {
+        let (Some(_), Some(file)) = (&self.repository, self.files.get_mut(path)) else {
             return;
         };
         if file.large_file {
@@ -336,17 +346,17 @@ impl Workspace {
                 .set(decoration_ranges(changes, &file.saved.to_string(), cx), cx);
             return;
         }
-        let Some(git_path) = git_path(repo, path) else {
-            return;
-        };
-        let backend = repo.git_backend();
         let version = changes.version.clone();
         let base = file.git.draft_base.clone();
         let text = file.committed.clone();
         let revision = file.revision;
         let editor = file.editor.downgrade();
-        let path = path.to_owned();
-        file.git.draft_marks = cx.spawn_in(window, async move |this, cx| {
+        let Some((_, backend, git_path)) = self.git_target_for_path(path) else {
+            return;
+        };
+        let ws_path = path.to_owned();
+        let spawn_path = ws_path.clone();
+        let task = cx.spawn_in(window, async move |this, cx| {
             let executor = cx.background_executor().clone();
             executor.timer(Duration::from_millis(90)).await;
             let result = executor
@@ -366,7 +376,7 @@ impl Workspace {
                 .await;
             let _ =
                 this.update_in(cx, |workspace, _, cx| {
-                    let Some(file) = workspace.files.get_mut(&path).filter(|file| {
+                    let Some(file) = workspace.files.get_mut(&spawn_path).filter(|file| {
                         file.editor.downgrade() == editor && file.revision == revision
                     }) else {
                         return;
@@ -383,6 +393,9 @@ impl Workspace {
                     }
                 });
         });
+        if let Some(file) = self.files.get_mut(&ws_path) {
+            file.git.draft_marks = task;
+        }
     }
 
     pub(super) fn track_editor_edits(
@@ -473,18 +486,16 @@ impl Workspace {
             return;
         }
         self.refresh_active_commit_markers(window, cx);
-        let (Some(repo), Some(file)) = (self.repository.as_ref(), self.active_file()) else {
+        let (Some(repo), Some(file)) = (self.repository.clone(), self.active_file()) else {
             return;
         };
         let path = file.path.clone();
-        let Some(git_path) = git_path(repo, &path) else {
+        let Some((_, backend, git_path)) = self.git_target_for_path(&path) else {
             return;
         };
-        let backend = repo.git_backend();
         if !backend.supports_git_edit() {
             return;
         }
-        let repo = repo.clone();
         let once = self.repository_watch_active;
         let cached = file
             .git
@@ -755,6 +766,7 @@ impl Workspace {
 
     pub(super) fn run_git_edit(
         repo: &Repository,
+        backend: &git::Backend,
         path: &Path,
         edit: git::FileEdit,
     ) -> Result<GitEditOutcome> {
@@ -769,7 +781,7 @@ impl Workspace {
         } else {
             None
         };
-        let operation = repo.git_backend().edit_file(edit)?;
+        let operation = backend.edit_file(edit)?;
         let after = restore.then(|| Self::restored_document(repo, path));
         Ok(GitEditOutcome {
             operation,
@@ -780,19 +792,19 @@ impl Workspace {
 
     pub(super) fn run_git_restore_from_revision(
         repo: &Repository,
+        backend: &git::Backend,
         revision: &str,
         source_path: &str,
-        target_path: &str,
+        git_target_path: &str,
+        workspace_path: &Path,
     ) -> Result<GitEditOutcome> {
-        let path = Path::new(target_path);
-        let before = Self::restored_document(repo, path)
+        let before = Self::restored_document(repo, workspace_path)
             .ok()
             .flatten()
             .filter(|document| !document.mixed_newlines);
         let operation =
-            repo.git_backend()
-                .restore_file_from_revision(revision, source_path, target_path)?;
-        let after = Some(Self::restored_document(repo, path));
+            backend.restore_file_from_revision(revision, source_path, git_target_path)?;
+        let after = Some(Self::restored_document(repo, workspace_path));
         Ok(GitEditOutcome {
             operation,
             before,
@@ -1150,9 +1162,8 @@ impl Workspace {
             .as_ref()
             .is_some_and(|status| status.untracked);
         let git_path = self
-            .repository
-            .as_ref()
-            .and_then(|repo| git_path(repo, path));
+            .git_target_for_path(path)
+            .map(|(_, _, git_path)| git_path);
         let stage_file = untracked && patch.layer == Layer::Unstaged;
         let Some(git_path) = git_path.filter(|_| stage_file || block.target.is_some()) else {
             let label = if untracked {
@@ -1213,7 +1224,10 @@ impl Workspace {
                 return;
             }
             let repo = this.repository.clone().unwrap();
-            let backend = repo.git_backend();
+            let Some((_, backend, _)) = this.git_target_for_path(&path) else {
+                this.git_edit.remove(&path);
+                return;
+            };
             let expected_disk = edit.version.disk;
             let work = cx.background_spawn(async move {
                 let target = edit.block.context(t!("git.cannot_edit"))?;
@@ -1297,7 +1311,9 @@ impl Workspace {
             self.restore_buffer_hunk(path, edit, window, cx);
             return;
         }
-        let Some(repo) = self.repository.clone() else {
+        let (Some(repo), Some((_, backend, _))) =
+            (self.repository.clone(), self.git_target_for_path(&path))
+        else {
             return;
         };
         let origin = repo.clone();
@@ -1311,7 +1327,8 @@ impl Workspace {
         });
         self.git_watch = Task::ready(());
         let target = path.clone();
-        let work = cx.background_spawn(async move { Self::run_git_edit(&repo, &target, edit) });
+        let work =
+            cx.background_spawn(async move { Self::run_git_edit(&repo, &backend, &target, edit) });
         cx.spawn_in(window, async move |this, cx| {
             let result = work.await;
             _ = this.update_in(cx, |workspace, window, cx| {
@@ -1641,11 +1658,7 @@ impl Workspace {
         let Some(file) = self.active_file() else {
             return;
         };
-        let Some(path) = self
-            .repository
-            .as_ref()
-            .and_then(|repo| git_path(repo, &file.path))
-        else {
+        let Some((subrepo, _, path)) = self.git_target_for_path(&file.path) else {
             return;
         };
         let selection = if selected {
@@ -1671,22 +1684,9 @@ impl Workspace {
             && let Some(panel) = &self.git
         {
             panel.update(cx, |panel, cx| {
-                panel.open_source_history(path, selection, window, cx)
+                panel.open_source_history_in(subrepo, path, selection, window, cx)
             });
         }
-    }
-}
-
-fn git_path(repo: &Repository, path: &Path) -> Option<String> {
-    if path.is_absolute() || untitled::is_untitled(path) {
-        return None;
-    }
-    if repo.ssh.is_some() || cfg!(windows) {
-        crate::remote::RepoPath::from_local(path)
-            .ok()
-            .map(|path| path.as_str().to_owned())
-    } else {
-        path.to_str().map(str::to_owned)
     }
 }
 

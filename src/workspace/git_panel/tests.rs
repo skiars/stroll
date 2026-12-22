@@ -13,6 +13,7 @@ mod inlay_hints_tests;
 mod management_tools_tests;
 mod navigation_render_tests;
 mod reflog_and_history_tools_tests;
+mod subrepo_tests;
 mod tags_and_stash_tests;
 
 fn git(root: &Path, args: &[&str]) {

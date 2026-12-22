@@ -534,8 +534,9 @@ impl GitPanel {
             return;
         }
         let backend = self.backend.clone();
-        let initial_dir = if self.root.is_dir() {
-            self.root.clone()
+        let active_root = self.active_root();
+        let initial_dir = if active_root.is_dir() {
+            active_root
         } else {
             dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
         };

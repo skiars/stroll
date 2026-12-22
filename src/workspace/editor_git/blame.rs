@@ -150,6 +150,11 @@ impl Blame {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn shown_commit(&self) -> Option<&git::BlameLine> {
+        self.shown.as_ref()?.commit.as_deref()
+    }
+
     fn update_presentation(&mut self, row: Option<usize>, version: BufferVersion) {
         let Some(row) = row else {
             self.shown = None;
@@ -233,12 +238,17 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let subrepo = self
+            .tabs
+            .active()
+            .and_then(|path| self.subrepo_for_path(path))
+            .map(|(sub, _)| sub.rel_path.clone());
         self.switch_view(WorkspaceView::Git, window, cx);
         if self.view == WorkspaceView::Git
             && let Some(panel) = &self.git
         {
             panel.update(cx, |panel, cx| {
-                panel.open_blame_commit(commit, source, window, cx)
+                panel.open_blame_commit_in(subrepo, commit, source, window, cx)
             });
         }
     }
@@ -251,16 +261,15 @@ impl Workspace {
         if self.view != WorkspaceView::Editor {
             return;
         }
-        let (Some(repo), Some(path)) = (
-            self.repository.clone(),
-            self.tabs.active().map(Path::to_owned),
-        ) else {
+        let Some(path) = self.tabs.active().map(Path::to_owned) else {
+            return;
+        };
+        let Some((_, backend, git_path)) = self.git_target_for_path(&path) else {
             return;
         };
         let Some(file) = self.files.get_mut(&path) else {
             return;
         };
-        let backend = repo.git_backend();
         let target = file
             .git
             .changes
@@ -273,7 +282,6 @@ impl Workspace {
                     && backend.supports_blame()
             })
             .and_then(|changes| {
-                let git_path = git_path(&repo, &path)?;
                 Some(Target {
                     head: changes.version.head.clone()?,
                     path: changes.version.blame_path(&git_path)?.to_owned(),

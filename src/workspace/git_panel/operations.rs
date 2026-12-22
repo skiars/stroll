@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use gpui::{PromptButton, PromptLevel};
 use gpui_component::{
     WindowExt as _,
@@ -746,7 +744,7 @@ impl GitPanel {
     ) {
         let check = self.workspace.read_with(cx, |workspace, _| {
             edits.iter().try_for_each(|edit| {
-                workspace.check_git_file(Path::new(&edit.path), FileAction::Restore)
+                workspace.check_git_file(&self.workspace_path(&edit.path), FileAction::Restore)
             })
         });
         if let Ok(Err(error)) = check {

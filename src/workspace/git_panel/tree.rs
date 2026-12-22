@@ -813,6 +813,7 @@ impl GitPanel {
         let view = cx.weak_entity();
         let retry_view = view.clone();
         let workspace = self.workspace.clone();
+        let active_subrepo = self.active_subrepo.clone();
         let repository = self.repository.clone();
         let mode = detail.comparison.worktree_mode().unwrap_or(Mode::All);
         let historical = detail.comparison.commit_target().is_some() || mode == Mode::Staged;
@@ -853,9 +854,11 @@ impl GitPanel {
                         && workspace
                             .read_with(cx, |workspace, _| {
                                 paths.iter().all(|path| {
-                                    workspace
-                                        .check_git_file(std::path::Path::new(path), action)
-                                        .is_ok()
+                                    let ws_path = match &active_subrepo {
+                                        Some(prefix) => prefix.join(path),
+                                        None => PathBuf::from(path),
+                                    };
+                                    workspace.check_git_file(&ws_path, action).is_ok()
                                 })
                             })
                             .unwrap_or(false);
@@ -1347,6 +1350,29 @@ impl GitPanel {
                                             }),
                                     );
                                 }
+                            }
+                            if let Ok(Some(target)) = menu_view.read_with(cx, |panel, _| {
+                                let file = menu_detail.files.get(ix)?;
+                                if !file.submodule() {
+                                    return None;
+                                }
+                                let ws_path = panel.workspace_path(&file.path);
+                                panel.has_subrepo(&ws_path).then_some(ws_path)
+                            }) {
+                                let open_view = menu_view.clone();
+                                menu = menu.separator().item(
+                                    PopupMenuItem::new(t!("git.open_subrepo"))
+                                        .icon(IconName::FolderGit2)
+                                        .on_click(move |_, window, cx| {
+                                            _ = open_view.update(cx, |panel, cx| {
+                                                panel.select_subrepo(
+                                                    Some(target.clone()),
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                        }),
+                                );
                             }
                             worktree_items.extend(worktree_restore_items(
                                 &menu_view,

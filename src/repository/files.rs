@@ -221,7 +221,7 @@ fn ensure_operation_directory(metadata: &fs::Metadata) -> Result<()> {
     Ok(())
 }
 
-fn operation_path(root: &Path, path: &Path) -> Result<PathBuf> {
+pub(crate) fn operation_path(root: &Path, path: &Path) -> Result<PathBuf> {
     validate_operation_path(path)?;
     let mut parent = root.to_owned();
     for part in path.parent().into_iter().flat_map(Path::components) {

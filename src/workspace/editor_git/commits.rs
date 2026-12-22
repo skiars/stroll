@@ -13,6 +13,7 @@ fn commit_tooltip(range: &CommitRange) -> SharedString {
 
 #[derive(Default)]
 pub(in crate::workspace) struct CommitMarkers {
+    subrepo: Option<PathBuf>,
     range: Option<Arc<CommitRange>>,
     marks: Option<Arc<CommitMarks>>,
     task: Option<Task<()>>,
@@ -302,10 +303,12 @@ fn commit_marker_color(mode: ThemeMode) -> Hsla {
 impl Workspace {
     pub(in crate::workspace) fn mark_editor_commits(
         &mut self,
+        subrepo: Option<PathBuf>,
         range: CommitRange,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.commit_markers.subrepo = subrepo;
         self.commit_markers.range = Some(Arc::new(range));
         self.load_commit_markers(true, window, cx);
     }
@@ -333,7 +336,9 @@ impl Workspace {
             return;
         }
         self.commit_markers.refresh_pending = false;
-        let backend = repo.git_backend();
+        let Ok(backend) = repo.git_backend_for(self.commit_markers.subrepo.as_deref()) else {
+            return;
+        };
         let previous = (!requested)
             .then(|| self.commit_markers.marks.clone())
             .flatten();
@@ -415,24 +420,30 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (Some(scope), Some(repo), Some(file)) = (
-            self.commit_markers.marks.clone(),
-            self.repository.as_ref(),
-            self.files.get_mut(path),
-        ) else {
+        let target = self.git_target_for_path(path);
+        let active_subrepo = self.commit_markers.subrepo.clone();
+        let (Some(scope), Some(file)) =
+            (self.commit_markers.marks.clone(), self.files.get_mut(path))
+        else {
             return;
         };
         let marks = &mut file.git.commits;
-        let index = git_path(repo, path)
-            .filter(|_| !file.missing && !file.document.conflict)
-            .and_then(|path| {
-                let head_path = match &file.git.changes {
-                    Some(changes) => changes.version.blame_path(&path)?,
-                    None => &path,
-                };
-                scope.files.get(head_path).copied()
-            });
-        let Some(index) = index else {
+        let Some((subrepo, backend, git_rel)) =
+            target.filter(|_| !file.missing && !file.document.conflict)
+        else {
+            marks.clear(&file.editor, cx);
+            return;
+        };
+        if subrepo != active_subrepo {
+            marks.clear(&file.editor, cx);
+            return;
+        }
+        let head_path = match &file.git.changes {
+            Some(changes) => changes.version.blame_path(&git_rel),
+            None => Some(git_rel.as_str()),
+        };
+        let Some(index) = head_path.and_then(|head_path| scope.files.get(head_path).copied())
+        else {
             marks.clear(&file.editor, cx);
             return;
         };
@@ -452,7 +463,6 @@ impl Workspace {
         }
         marks.revision = Some(revision);
         let patch = marks.patch.clone();
-        let backend = repo.git_backend();
         let editor = file.editor.downgrade();
         let text = file.committed.clone();
         let path = path.to_owned();

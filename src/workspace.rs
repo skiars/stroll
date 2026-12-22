@@ -719,6 +719,8 @@ pub struct Workspace {
     pub(in crate::workspace) editor_font: Option<SharedString>,
     pub(in crate::workspace) terminal_font: Option<SharedString>,
     pub(in crate::workspace) repository: Option<Arc<Repository>>,
+    pub(in crate::workspace) subrepos: Arc<Vec<crate::repository::SubRepository>>,
+    pub(in crate::workspace) subrepos_task: Task<()>,
     // Refresh the tree without replacing the active repository's identity for in-flight work.
     pub(in crate::workspace) repository_snapshot: Option<Arc<Repository>>,
     pub(in crate::workspace) recent_ssh_repositories: VecDeque<Arc<Repository>>,
@@ -934,6 +936,8 @@ impl Workspace {
             editor_font,
             terminal_font,
             repository: None,
+            subrepos: Arc::default(),
+            subrepos_task: Task::ready(()),
             repository_snapshot: None,
             recent_ssh_repositories: VecDeque::new(),
             tree: TreeUiState::new(cx),
@@ -1232,6 +1236,115 @@ impl Workspace {
         cx.notify();
     }
 
+    pub(in crate::workspace) fn subrepo_for_path(
+        &self,
+        path: &Path,
+    ) -> Option<(&crate::repository::SubRepository, PathBuf)> {
+        crate::repository::resolve_subrepo_owner(&self.subrepos, path)
+    }
+
+    pub(in crate::workspace) fn is_subrepository_dir(&self, path: &Path) -> bool {
+        self.subrepos.iter().any(|sub| sub.rel_path == path)
+    }
+
+    pub(in crate::workspace) fn git_target_for_path(
+        &self,
+        path: &Path,
+    ) -> Option<(Option<PathBuf>, crate::git::Backend, String)> {
+        if path.is_absolute() || untitled::is_untitled(path) {
+            return None;
+        }
+        let repo = self.repository.as_ref()?;
+        if let Some((sub, inner)) = self.subrepo_for_path(path) {
+            let backend = repo.git_backend_for(Some(&sub.rel_path)).ok()?;
+            let git_rel = if repo.ssh.is_some() || cfg!(windows) {
+                crate::remote::RepoPath::from_local(&inner)
+                    .ok()?
+                    .as_str()
+                    .to_owned()
+            } else {
+                inner.to_str()?.to_owned()
+            };
+            return Some((Some(sub.rel_path.clone()), backend, git_rel));
+        }
+        let git_rel = if repo.ssh.is_some() || cfg!(windows) {
+            crate::remote::RepoPath::from_local(path)
+                .ok()?
+                .as_str()
+                .to_owned()
+        } else {
+            path.to_str()?.to_owned()
+        };
+        Some((None, repo.git_backend(), git_rel))
+    }
+
+    pub(in crate::workspace) fn refresh_subrepositories(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repo) = self.repository.clone() else {
+            self.subrepos = Arc::default();
+            self.subrepos_task = Task::ready(());
+            return;
+        };
+        let scan_repo = repo.clone();
+        self.subrepos_task = cx.spawn_in(window, async move |this, cx| {
+            let scanned = cx
+                .background_spawn(async move { scan_repo.scan_subrepositories() })
+                .await;
+            let Ok(subrepos) = scanned else {
+                return;
+            };
+            _ = this.update_in(cx, |this, window, cx| {
+                if !this
+                    .repository
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &repo))
+                {
+                    return;
+                }
+                let changed = *this.subrepos != subrepos;
+                let subrepos = Arc::new(subrepos);
+                this.subrepos = subrepos.clone();
+                if let Some(panel) = this.git.clone() {
+                    panel.update(cx, |panel, cx| {
+                        panel.set_subrepositories(subrepos.clone(), window, cx);
+                    });
+                }
+                if changed || !subrepos.is_empty() {
+                    this.refresh_tree_status_only(window, cx);
+                }
+                if changed
+                    && this.view == WorkspaceView::Editor
+                    && this
+                        .tabs
+                        .active()
+                        .is_some_and(|active| this.subrepo_for_path(active).is_some())
+                {
+                    this.watch_editor_git(window, cx);
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    pub(in crate::workspace) fn open_subrepo_in_git_view(
+        &mut self,
+        subrepo: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.switch_view(WorkspaceView::Git, window, cx);
+        if self.view == WorkspaceView::Git
+            && let Some(panel) = self.git.clone()
+        {
+            panel.update(cx, |panel, cx| {
+                panel.select_subrepo(Some(subrepo), window, cx);
+            });
+        }
+    }
+
     pub(in crate::workspace) fn open_git_panel(
         &mut self,
         window: &mut Window,
@@ -1257,6 +1370,9 @@ impl Workspace {
                 panel.set_project_gradient(gradient_title_bar, cx);
                 panel.set_inlay_hints_enabled(inlay_hints, window, cx);
                 panel.set_diff_vim(vim_mode, cx);
+                if !self.subrepos.is_empty() {
+                    panel.set_subrepositories(self.subrepos.clone(), window, cx);
+                }
                 panel
             }));
         }

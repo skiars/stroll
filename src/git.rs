@@ -247,6 +247,7 @@ pub(crate) fn openable(root: &Path, paths: &[Option<String>]) -> Vec<bool> {
 #[derive(Clone)]
 pub(crate) struct Backend {
     root: std::path::PathBuf,
+    subrepo: Option<crate::remote::RepoPath>,
     ssh: Option<crate::remote::SshSession>,
     session: Option<std::sync::Arc<GitSession>>,
 }
@@ -256,7 +257,55 @@ impl Backend {
     pub fn new(root: std::path::PathBuf, ssh: Option<crate::remote::SshSession>) -> Self {
         // Allocate the structure without starting any processes. Each worktree root shares it across the process.
         let session = ssh.is_none().then(|| session_for(&root));
-        Self { root, ssh, session }
+        Self {
+            root,
+            subrepo: None,
+            ssh,
+            session,
+        }
+    }
+
+    pub fn for_subrepo(
+        repo_root: &Path,
+        rel_path: &Path,
+        ssh: Option<crate::remote::SshSession>,
+    ) -> Result<Self> {
+        let subrepo = crate::remote::RepoPath::from_local(rel_path)?;
+        let (root, session) = if ssh.is_none() {
+            let root = repo_root.join(rel_path);
+            let session = Some(session_for(&root));
+            (root, session)
+        } else {
+            (repo_root.to_owned(), None)
+        };
+        Ok(Self {
+            root,
+            subrepo: Some(subrepo),
+            ssh,
+            session,
+        })
+    }
+
+    pub(crate) fn wrap_request(&self, request: crate::remote::Request) -> crate::remote::Request {
+        match &self.subrepo {
+            Some(rel_path) => crate::remote::Request::InSubRepo {
+                rel_path: rel_path.clone(),
+                request: Box::new(request),
+            },
+            None => request,
+        }
+    }
+
+    pub(crate) fn worktrees(&self) -> Result<Vec<crate::repository::Worktree>> {
+        if let Some(ssh) = &self.ssh {
+            let mut trees: Vec<crate::repository::Worktree> =
+                ssh.call(self.wrap_request(crate::remote::Request::Worktrees))?;
+            for tree in &mut trees {
+                tree.root = ssh.target().locator(&tree.root);
+            }
+            return Ok(trees);
+        }
+        crate::repository::local_worktrees(&self.root)
     }
 
     pub fn supports_git_edit(&self) -> bool {
@@ -309,6 +358,9 @@ impl Backend {
         undo: bool,
     ) -> Result<Option<(crate::remote::Bytes, [u8; 32])>> {
         match &self.ssh {
+            Some(ssh) if self.subrepo.is_some() => {
+                ssh.call(self.wrap_request(crate::remote::Request::RestoreHistoryText(id, undo)))
+            }
             Some(ssh) => ssh.restore_history_text(id, undo),
             None => restore_history_text(&self.root, id, undo),
         }
@@ -340,7 +392,7 @@ impl Backend {
         match &self.ssh {
             Some(ssh) => {
                 anyhow::ensure!(ssh.supports_git_operations(), t!("git.upgrade_operations"));
-                ssh.call(request)
+                ssh.call(self.wrap_request(request))
             }
             None => local(&self.root),
         }
@@ -353,7 +405,8 @@ impl Backend {
                 ssh.call::<u32>(crate::remote::Request::Hello(version)).ok() == Some(version),
                 t!("git.upgrade_management")
             );
-            let mut data: Management = ssh.call(crate::remote::Request::GitManagement)?;
+            let mut data: Management =
+                ssh.call(self.wrap_request(crate::remote::Request::GitManagement))?;
             if data.remote_branches.is_none() {
                 // Older management responses include only local branches.
                 data.remote_branches = Some(
@@ -377,7 +430,7 @@ impl Backend {
                 ssh.call::<u32>(crate::remote::Request::Hello(version)).ok() == Some(version),
                 t!("git.upgrade_management")
             );
-            ssh.call(crate::remote::Request::CompareUpstream(source, upstream))
+            ssh.call(self.wrap_request(crate::remote::Request::CompareUpstream(source, upstream)))
         } else {
             compare_upstream(&self.root, &source, &upstream)
         }
@@ -398,8 +451,10 @@ impl Backend {
             Some(ssh) => {
                 let version = crate::remote::PUSH_BRANCHES_VERSION;
                 if ssh.call::<u32>(crate::remote::Request::Hello(version)).ok() == Some(version) {
-                    ssh.call(crate::remote::Request::PushBranches(remote.clone()))
-                        .ok()
+                    ssh.call(
+                        self.wrap_request(crate::remote::Request::PushBranches(remote.clone())),
+                    )
+                    .ok()
                 } else {
                     None
                 }
@@ -444,7 +499,7 @@ impl Backend {
     ) -> Result<T> {
         if let Some(ssh) = &self.ssh {
             anyhow::ensure!(ssh.supports_push_review(), t!("git.upgrade_push_review"));
-            ssh.call(request)
+            ssh.call(self.wrap_request(request))
         } else {
             local(&self.root)
         }
@@ -461,10 +516,12 @@ impl Backend {
                 ssh.call::<u32>(crate::remote::Request::Hello(version)).ok() == Some(version),
                 t!("git.upgrade_management")
             );
-            ssh.call(crate::remote::Request::PreviewWorktreeRemoval(
-                path.to_owned(),
-                reference.to_owned(),
-            ))
+            ssh.call(
+                self.wrap_request(crate::remote::Request::PreviewWorktreeRemoval(
+                    path.to_owned(),
+                    reference.to_owned(),
+                )),
+            )
         } else {
             preview_worktree_removal(&self.root, path, reference)
         }
@@ -542,7 +599,7 @@ impl Backend {
                     t!("git.upgrade_management")
                 }
             );
-            ssh.call(crate::remote::Request::ManageGit(operation))
+            ssh.call(self.wrap_request(crate::remote::Request::ManageGit(operation)))
         } else {
             manage_git(&self.root, operation)
         };
@@ -684,7 +741,7 @@ impl Backend {
     pub(crate) fn worktree_status(&self) -> Result<std::sync::Arc<WorktreeStatus>> {
         if let Some(ssh) = &self.ssh {
             if ssh.supports_workspace_files() {
-                return ssh.call(crate::remote::Request::WorktreeStatus);
+                return ssh.call(self.wrap_request(crate::remote::Request::WorktreeStatus));
             }
             return self
                 .review_files(Comparison::Worktree {
@@ -861,15 +918,25 @@ impl Backend {
         };
         let (key, hash) = match &version {
             ImageDiffVersion::Blob(oid) => {
-                let key = SourceKey::new("git-blob", &[repo.storage_key(), oid.as_bytes()]);
+                let key = if let Some(sub) = &self.subrepo {
+                    SourceKey::new(
+                        "git-blob",
+                        &[repo.storage_key(), sub.as_str().as_bytes(), oid.as_bytes()],
+                    )
+                } else {
+                    SourceKey::new("git-blob", &[repo.storage_key(), oid.as_bytes()])
+                };
                 (key, cache.source::<()>(key).map(|entry| entry.hash))
             }
             ImageDiffVersion::Worktree(version) => {
-                let path = Path::new(&file.path);
+                let ws_path = match &self.subrepo {
+                    Some(sub) => sub.as_path().join(&file.path),
+                    None => std::path::PathBuf::from(&file.path),
+                };
                 let key = if let Some(remote) = repo.remote_resources() {
-                    remote.source_key(&RepoPath::from_local(path)?, true)
+                    remote.source_key(&RepoPath::from_local(&ws_path)?, true)
                 } else {
-                    local_resource_key(&repo.resolve(path)?)
+                    local_resource_key(&repo.resolve(&ws_path)?)
                 };
                 let hash = cache
                     .source::<EntryVersion>(key)
@@ -928,16 +995,16 @@ impl Backend {
             return Ok(Vec::new());
         }
         match &self.ssh {
-            Some(ssh) if ssh.supports_batch() => {
-                ssh.call(crate::remote::Request::FileChangesBatch(requests.to_vec()))
-            }
+            Some(ssh) if ssh.supports_batch() => ssh.call(
+                self.wrap_request(crate::remote::Request::FileChangesBatch(requests.to_vec())),
+            ),
             Some(ssh) => {
                 // Fall back to per-file requests when an older helper lacks batch support.
                 let mut changes = Vec::with_capacity(requests.len());
                 for (path, options) in requests {
-                    changes.push(
-                        ssh.call(crate::remote::Request::FileChanges(path.clone(), *options))?,
-                    );
+                    changes.push(ssh.call(self.wrap_request(
+                        crate::remote::Request::FileChanges(path.clone(), *options),
+                    ))?);
                 }
                 Ok(changes)
             }
@@ -964,7 +1031,7 @@ impl Backend {
         if let Some(ssh) = &self.ssh {
             if ssh.supports_repository_watch() {
                 return ssh
-                    .call(crate::remote::Request::FileVersions(paths.to_vec()))
+                    .call(self.wrap_request(crate::remote::Request::FileVersions(paths.to_vec())))
                     .unwrap_or_else(|_| vec![None; paths.len()]);
             }
             return paths
@@ -1041,7 +1108,7 @@ impl Backend {
             if !ssh.supports_conflict_editor() {
                 return Ok(None);
             }
-            return ssh.call(crate::remote::Request::ConflictSession);
+            return ssh.call(self.wrap_request(crate::remote::Request::ConflictSession));
         }
         match &self.session {
             Some(session) => session.call(conflict_session),
@@ -1055,7 +1122,9 @@ impl Backend {
                 ssh.supports_conflict_editor(),
                 "SSH workspace protocol version mismatch. Update the remote helper."
             );
-            return ssh.call(crate::remote::Request::ConflictFileData(path.to_owned()));
+            return ssh.call(
+                self.wrap_request(crate::remote::Request::ConflictFileData(path.to_owned())),
+            );
         }
         match &self.session {
             Some(session) => session.call(|state| conflict_file_data(state, path)),
@@ -1074,11 +1143,13 @@ impl Backend {
                 ssh.supports_conflict_editor(),
                 "SSH workspace protocol version mismatch. Update the remote helper."
             );
-            ssh.call(crate::remote::Request::ResolveConflictFile(
-                path.to_owned(),
-                expected.clone(),
-                resolution,
-            ))
+            ssh.call(
+                self.wrap_request(crate::remote::Request::ResolveConflictFile(
+                    path.to_owned(),
+                    expected.clone(),
+                    resolution,
+                )),
+            )
         } else {
             resolve_conflict_file(&self.root, path, expected, resolution)
         };
@@ -1092,7 +1163,7 @@ impl Backend {
                 ssh.supports_conflict_editor(),
                 "SSH workspace protocol version mismatch. Update the remote helper."
             );
-            ssh.call(crate::remote::Request::ConflictOperation(action))
+            ssh.call(self.wrap_request(crate::remote::Request::ConflictOperation(action)))
         } else {
             run_conflict_operation(&self.root, action)
         };
@@ -1121,7 +1192,7 @@ impl Backend {
     pub fn stash_save(&self, request: StashSaveRequest) -> Result<()> {
         self.require_tags_and_stash()?;
         let result = if let Some(ssh) = &self.ssh {
-            ssh.call(crate::remote::Request::StashSave(request))
+            ssh.call(self.wrap_request(crate::remote::Request::StashSave(request)))
         } else {
             stash_save(&self.root, request)
         };
@@ -1132,11 +1203,11 @@ impl Backend {
     pub fn stash_apply(&self, selector: &str, oid: &str, pop: bool) -> Result<StashApplyResult> {
         self.require_tags_and_stash()?;
         let result = if let Some(ssh) = &self.ssh {
-            ssh.call(crate::remote::Request::StashApply {
+            ssh.call(self.wrap_request(crate::remote::Request::StashApply {
                 selector: selector.to_owned(),
                 oid: oid.to_owned(),
                 pop,
-            })
+            }))
         } else {
             stash_apply(&self.root, selector, oid, pop)
         };
@@ -1147,10 +1218,10 @@ impl Backend {
     pub fn stash_drop(&self, selector: &str, oid: &str) -> Result<()> {
         self.require_tags_and_stash()?;
         let result = if let Some(ssh) = &self.ssh {
-            ssh.call(crate::remote::Request::StashDrop {
+            ssh.call(self.wrap_request(crate::remote::Request::StashDrop {
                 selector: selector.to_owned(),
                 oid: oid.to_owned(),
-            })
+            }))
         } else {
             stash_drop(&self.root, selector, oid)
         };
@@ -1180,11 +1251,13 @@ impl Backend {
     ) -> Result<Option<Operation>> {
         self.require_reflog_and_history_tools()?;
         let result = if let Some(ssh) = &self.ssh {
-            ssh.call(crate::remote::Request::RestoreFileFromRevision {
-                revision: revision.to_owned(),
-                source_path: source_path.to_owned(),
-                target_path: target_path.to_owned(),
-            })
+            ssh.call(
+                self.wrap_request(crate::remote::Request::RestoreFileFromRevision {
+                    revision: revision.to_owned(),
+                    source_path: source_path.to_owned(),
+                    target_path: target_path.to_owned(),
+                }),
+            )
         } else {
             restore_file_from_revision(&self.root, revision, source_path, target_path)
         };
@@ -1226,10 +1299,10 @@ impl Backend {
     pub fn apply_patch(&self, patch: &str, three_way: bool) -> Result<()> {
         self.require_reflog_and_history_tools()?;
         let result = if let Some(ssh) = &self.ssh {
-            ssh.call(crate::remote::Request::ApplyPatch {
+            ssh.call(self.wrap_request(crate::remote::Request::ApplyPatch {
                 patch: patch.to_owned(),
                 three_way,
-            })
+            }))
         } else {
             apply_patch(&self.root, patch, three_way)
         };
@@ -1277,7 +1350,7 @@ impl Backend {
             ) {
                 self.require_tags_and_stash()?;
             }
-            return ssh.call(request);
+            return ssh.call(self.wrap_request(request));
         }
         match &self.session {
             Some(session) => session.call(local),

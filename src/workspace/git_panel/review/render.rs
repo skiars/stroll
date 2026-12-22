@@ -236,7 +236,90 @@ impl GitPanel {
                 })),
             )
             .when(!show_history, |row| {
-                row.child(
+                row.when(!self.subrepos.is_empty(), |row| {
+                    let is_subrepo = self.active_subrepo.is_some();
+                    let label: SharedString = self.active_repo_label().into();
+                    let main_label: SharedString = crate::repository::project_name(
+                        &self.repository.root,
+                        &self.repository.common_dir,
+                    )
+                    .into();
+                    let active_subrepo = self.active_subrepo.clone();
+                    let subrepos = self.subrepos.clone();
+                    let panel = cx.weak_entity();
+                    row.child(
+                        action_button("git-toolbar-repo-chip")
+                            .debug_selector(|| "git-toolbar-repo-chip".into())
+                            .small()
+                            .h(px(24.))
+                            .px_2()
+                            .max_w(px(180.))
+                            .map(|btn| {
+                                if is_subrepo {
+                                    btn.secondary()
+                                } else {
+                                    btn.ghost()
+                                }
+                            })
+                            .icon(icon(
+                                IconName::FolderGit2,
+                                if is_subrepo {
+                                    colors.accent
+                                } else {
+                                    colors.muted
+                                },
+                                12.,
+                            ))
+                            .label(label)
+                            .dropdown_menu(move |mut menu, _, _| {
+                                let main_panel = panel.clone();
+                                menu = menu
+                                    .check_side(gpui_component::Side::Right)
+                                    .item_with_check(
+                                        PopupMenuItem::new(main_label.clone())
+                                            .icon(IconName::FolderGit2)
+                                            .on_click(move |_, window, cx| {
+                                                _ = main_panel.update(cx, |this, cx| {
+                                                    this.select_subrepo(None, window, cx);
+                                                });
+                                            }),
+                                        active_subrepo.is_none(),
+                                    );
+                                if !subrepos.is_empty() {
+                                    menu = menu.separator();
+                                    for sub in subrepos.iter() {
+                                        let sub_panel = panel.clone();
+                                        let rel = sub.rel_path.clone();
+                                        let checked = active_subrepo.as_ref() == Some(&rel);
+                                        let icon_name = match sub.kind {
+                                            crate::repository::SubRepoKind::Submodule => {
+                                                IconName::FolderGit2
+                                            }
+                                            crate::repository::SubRepoKind::Nested => {
+                                                IconName::Folder
+                                            }
+                                        };
+                                        menu = menu.item_with_check(
+                                            PopupMenuItem::new(sub.display_path())
+                                                .icon(icon_name)
+                                                .on_click(move |_, window, cx| {
+                                                    _ = sub_panel.update(cx, |this, cx| {
+                                                        this.select_subrepo(
+                                                            Some(rel.clone()),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }),
+                                            checked,
+                                        );
+                                    }
+                                }
+                                menu
+                            }),
+                    )
+                })
+                .child(
                     icon_control(
                         "git-refresh-center",
                         IconName::RefreshCw,
@@ -1061,12 +1144,19 @@ impl GitPanel {
                 return div().into_any_element();
             };
             let file = &detail.files[ix];
-            let Some((display, counts, can_open)) = view
+            let Some((display, counts, can_open, subrepo_target)) = view
                 .read_with(cx, |this, _| {
                     let review = this.review.as_ref()?;
                     if !Arc::ptr_eq(&review.detail, &detail) {
                         return None;
                     }
+                    let subrepo_target = file
+                        .submodule()
+                        .then(|| {
+                            let ws_path = this.workspace_path(&file.path);
+                            this.has_subrepo(&ws_path).then_some(ws_path)
+                        })
+                        .flatten();
                     Some((
                         review.patch_display[ix].clone(),
                         review
@@ -1075,6 +1165,7 @@ impl GitPanel {
                             .copied()
                             .or(change_stat(&review.stats, file).counts),
                         review.openable[ix],
+                        subrepo_target,
                     ))
                 })
                 .ok()
@@ -1121,6 +1212,25 @@ impl GitPanel {
                 })
                 .when_some(counts, |row, counts| {
                     row.child(diff_counts(counts, GIT_TEXT_SIZE, cx))
+                })
+                .when_some(subrepo_target, |row, target| {
+                    let sub_view = view.clone();
+                    let selector = format!("git-open-submodule:{path}");
+                    row.child(
+                        action_button(("git-open-submodule", ix))
+                            .small()
+                            .h(px(24.))
+                            .secondary()
+                            .icon(IconName::FolderGit2)
+                            .icon_size(px(12.))
+                            .label(t!("git.open_subrepo"))
+                            .debug_selector(move || selector)
+                            .on_click(move |_, window, cx| {
+                                _ = sub_view.update(cx, |panel, cx| {
+                                    panel.select_subrepo(Some(target.clone()), window, cx);
+                                });
+                            }),
+                    )
                 })
                 .when(file.conflict(), |row| {
                     let resolve_view = view.clone();

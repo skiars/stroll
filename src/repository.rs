@@ -7,6 +7,9 @@ pub(crate) mod markdown_title;
 pub(crate) mod resources;
 mod selection;
 pub(crate) use selection::{Worktree, local_worktrees};
+pub(crate) mod subrepos;
+#[cfg(feature = "desktop")]
+pub(crate) use subrepos::{SubRepoKind, SubRepository, resolve_subrepo_owner};
 #[cfg(feature = "desktop")]
 mod search_history;
 #[cfg(feature = "desktop")]
@@ -20,7 +23,8 @@ mod worktree_state;
 pub(crate) use edit_history::{DraftRelocation, SavedEditHistory};
 
 pub(crate) use selection::{
-    DirectoryEntry, DirectoryListing, common_dir, directory_name, repository_root,
+    DirectoryEntry, DirectoryListing, common_dir, directory_name, is_repository_root,
+    repository_root,
 };
 #[cfg(feature = "desktop")]
 pub(crate) use selection::{RecentRepository, project_name, ssh_project_name};
@@ -329,6 +333,25 @@ impl Repository {
     #[cfg(feature = "desktop")]
     pub(crate) fn git_backend(&self) -> crate::git::Backend {
         crate::git::Backend::new(self.root.clone(), self.ssh.clone())
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn git_backend_for(&self, subrepo: Option<&Path>) -> Result<crate::git::Backend> {
+        match subrepo {
+            None => Ok(self.git_backend()),
+            Some(rel) => crate::git::Backend::for_subrepo(&self.root, rel, self.ssh.clone()),
+        }
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn scan_subrepositories(&self) -> Result<Vec<SubRepository>> {
+        if let Some(ssh) = &self.ssh {
+            if !ssh.supports_subrepos() {
+                return Ok(Vec::new());
+            }
+            return ssh.call(Request::ScanSubRepositories);
+        }
+        subrepos::scan_subrepositories(&self.root)
     }
 
     #[cfg(feature = "desktop")]

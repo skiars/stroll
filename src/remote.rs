@@ -81,6 +81,7 @@ pub(crate) const GIT_REFLOG_AND_HISTORY_TOOLS_VERSION: u32 = 57;
 pub(crate) const AGENT_VERSION: u32 = 58;
 pub(crate) const LSP_MEMORY_GUARD_VERSION: u32 = 59;
 pub(crate) const REMOTE_AGENT_CONFIG_VERSION: u32 = 60;
+pub(crate) const SUBREPOS_VERSION: u32 = 61;
 const MAX_FRAME: usize = 40 * 1024 * 1024;
 
 #[cfg(feature = "desktop")]
@@ -446,6 +447,11 @@ pub(crate) enum Request {
     ProbeAgents(Vec<crate::agent::AgentProfile>),
     ListAgentSessions(Vec<(PathBuf, Option<String>, bool)>),
     RemoteAgentConfig,
+    ScanSubRepositories,
+    InSubRepo {
+        rel_path: RepoPath,
+        request: Box<Request>,
+    },
 }
 
 #[derive(Serialize, Deserialize)]

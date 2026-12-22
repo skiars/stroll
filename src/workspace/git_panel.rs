@@ -532,6 +532,10 @@ struct PanelLayoutState {
 pub(super) struct GitPanel {
     root: PathBuf,
     repository: Arc<Repository>,
+    subrepos: Arc<Vec<crate::repository::SubRepository>>,
+    active_subrepo: Option<PathBuf>,
+    subrepo_watcher: Task<()>,
+    saved_commit_drafts: HashMap<Option<PathBuf>, String>,
     backend: git::Backend,
     workspace: WeakEntity<Workspace>,
     project_gradient: bool,
@@ -781,6 +785,10 @@ impl GitPanel {
         history_scroll.set_pixel_aligned_scroll(true);
         let mut panel = Self {
             root: repository.root.clone(),
+            subrepos: Arc::default(),
+            active_subrepo: None,
+            subrepo_watcher: Task::ready(()),
+            saved_commit_drafts: HashMap::new(),
             backend: repository.git_backend(),
             repository,
             workspace: workspace.clone(),
@@ -957,6 +965,14 @@ impl GitPanel {
     }
 
     fn sync_conflict_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_subrepo.is_some() {
+            if self.conflict.file.is_some() || self.conflict.last_session.is_some() {
+                self.conflict.last_session = None;
+                self.clear_conflict_file();
+                cx.notify();
+            }
+            return;
+        }
         let Ok((session, busy, locked)) = self.workspace.read_with(cx, |ws, _| {
             let locked = self
                 .conflict
@@ -1046,6 +1062,259 @@ impl GitPanel {
         });
         self.refresh_placeholders(cx);
         cx.notify();
+    }
+
+    pub(in crate::workspace) fn workspace_path(&self, git_path: &str) -> PathBuf {
+        match &self.active_subrepo {
+            Some(prefix) => prefix.join(git_path),
+            None => PathBuf::from(git_path),
+        }
+    }
+
+    pub(super) fn active_root(&self) -> PathBuf {
+        match &self.active_subrepo {
+            Some(prefix) => self.root.join(prefix),
+            None => self.root.clone(),
+        }
+    }
+
+    pub(super) fn active_repo_label(&self) -> String {
+        match &self.active_subrepo {
+            Some(prefix) => prefix
+                .to_string_lossy()
+                .replace(std::path::MAIN_SEPARATOR, "/"),
+            None => {
+                crate::repository::project_name(&self.repository.root, &self.repository.common_dir)
+            }
+        }
+    }
+
+    pub(super) fn has_subrepo(&self, ws_path: &std::path::Path) -> bool {
+        self.subrepos.iter().any(|sub| sub.rel_path == ws_path)
+    }
+
+    pub(in crate::workspace) fn set_subrepositories(
+        &mut self,
+        subrepos: Arc<Vec<crate::repository::SubRepository>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.subrepos = subrepos.clone();
+        if let Some(active) = self.active_subrepo.clone()
+            && !subrepos.iter().any(|sub| sub.rel_path == active)
+        {
+            self.select_subrepo(None, window, cx);
+        }
+        self.sync_repo_picker(cx);
+        App::notify(cx, self.history_pane.entity_id());
+        App::notify(cx, self.review_pane.entity_id());
+        App::notify(cx, self.tree_pane.entity_id());
+        cx.notify();
+    }
+
+    pub(in crate::workspace) fn select_subrepo(
+        &mut self,
+        subrepo: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let subrepo = subrepo.filter(|rel| {
+            !rel.as_os_str().is_empty() && self.subrepos.iter().any(|sub| sub.rel_path == *rel)
+        });
+        if self.active_subrepo == subrepo {
+            return;
+        }
+        let Ok(backend) = self.repository.git_backend_for(subrepo.as_deref()) else {
+            return;
+        };
+        let current_draft = self.commit.message.read(cx).value().to_string();
+        self.saved_commit_drafts
+            .insert(self.active_subrepo.clone(), current_draft);
+        let restored_draft = self
+            .saved_commit_drafts
+            .get(&subrepo)
+            .cloned()
+            .unwrap_or_default();
+
+        self.active_subrepo = subrepo;
+        self.backend = backend;
+
+        self.history_task = Task::ready(());
+        self.commits_task = Task::ready(());
+        self.detail_task = Task::ready(());
+        self.snapshot_task = Task::ready(());
+        self.stage_task = Task::ready(());
+        self.query_task = Task::ready(());
+        self.commit.state_task = Task::ready(());
+        self.commit.ai_task = Task::ready(());
+        self.commit.ai_pending = false;
+        self.commit.amend = None;
+        self.commit.state = None;
+        self.subrepo_watcher = Task::ready(());
+        self.loader = ReviewLoaderState::default();
+
+        self.source_history = None;
+        self.review = None;
+        self.snapshot = None;
+        self.conflict.last_session = None;
+        self.clear_conflict_file();
+        self.history = None;
+        self.commits = Rc::default();
+        self.graph = Rc::default();
+        self.graph_layout = graph::Graph::default();
+        self.history_scroll.reset(0);
+        self.worktree_counts = (0, 0, 0);
+        self.selection = None;
+        self.history_pick.clear();
+        self.history_progress = None;
+        self.history_rewrite = None;
+        self.confirm_restore = None;
+        self.repo_changes = Default::default();
+        self.history_error = None;
+        self.history_page_error = None;
+        self.detail_error = None;
+        self.stage_error = None;
+        self.more = false;
+        self.history_loading = false;
+        self.commits_loading = false;
+        self.detail_loading = false;
+        self.staging = false;
+        self.branch.clear();
+        self.startup_session = None;
+        self.restore_history = None;
+        self.history_before_search = None;
+        self.pending_file_reveal = None;
+        self.pending_hunk_navigation = None;
+        self.pending_editor_open = None;
+        self.pending_position = None;
+        self.pending_review_anchor = None;
+        self.loading_session_diff = None;
+        self.stash.entries.clear();
+        self.stash.error = None;
+        self.stash.loading = false;
+        self.reflog.reference.clear();
+        self.reflog.entries.clear();
+        self.reflog.error = None;
+        self.reflog.page_error = None;
+        self.reflog.loading = false;
+        self.reflog.more = false;
+        self.follow_next_checkout = false;
+        self.worktree_directories = Arc::default();
+        self.worktree_collapsed_files = Arc::default();
+
+        self.commit.message.update(cx, |input, cx| {
+            input.set_value(restored_draft, window, cx);
+        });
+        self.ref_picker.reset_for_repo(window, cx);
+        self.sync_repo_picker(cx);
+        self.watch_active_subrepo(window, cx);
+        self.refresh(window, cx);
+        match self.history_mode {
+            HistoryViewMode::Commits => {}
+            HistoryViewMode::Stashes => self.refresh_stashes(window, cx),
+            HistoryViewMode::Reflog => self.refresh_reflog(false, window, cx),
+        }
+        App::notify(cx, self.history_pane.entity_id());
+        App::notify(cx, self.review_pane.entity_id());
+        App::notify(cx, self.tree_pane.entity_id());
+        cx.notify();
+    }
+
+    fn watch_active_subrepo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.subrepo_watcher = Task::ready(());
+        let Some(rel) = self.active_subrepo.clone() else {
+            return;
+        };
+        if self.repository.ssh.is_some() {
+            return;
+        }
+        let sub_root = self.root.join(&rel);
+        let common_root = sub_root.clone();
+        let task = cx.background_spawn(async move {
+            let common = crate::repository::common_dir(&common_root)?;
+            let watch = git::watch::RepoWatcher::open(&common_root, &common)?;
+            let events = watch.events.clone();
+            Ok::<_, anyhow::Error>((watch, events))
+        });
+        self.subrepo_watcher = cx.spawn_in(window, async move |this, cx| {
+            let Ok((_watch, events)) = task.await else {
+                return;
+            };
+            while events.wake.recv().await.is_ok() {
+                cx.background_executor().timer(git::watch::DEBOUNCE).await;
+                let mut changes = events.take();
+                if !changes.paths.is_empty() {
+                    let root = sub_root.clone();
+                    changes = cx
+                        .background_spawn(async move {
+                            changes.classify_ignored_paths(&root);
+                            changes.paths.retain(|p| !changes.ignored_paths.contains(p));
+                            changes.ignored_paths.clear();
+                            changes
+                        })
+                        .await;
+                }
+                changes.directories.clear();
+                changes.renames.clear();
+                changes.structure = false;
+                if events.wake.is_closed() {
+                    changes.rescan = true;
+                }
+                if !changes.is_empty() {
+                    let ok = this
+                        .update_in(cx, |this, window, cx| {
+                            if this.active_subrepo.as_ref() == Some(&rel) {
+                                this.repository_changed(changes, window, cx);
+                            }
+                        })
+                        .is_ok();
+                    if !ok {
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
+    pub(super) fn workspace_repository_changed(
+        &mut self,
+        mut changes: git::watch::RepoChanges,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(rel) = self.active_subrepo.clone() {
+            // Local subrepos mount their own watcher; only forward SSH or rescan fallbacks here.
+            if self.repository.ssh.is_some() {
+                let prefix = format!(
+                    "{}/",
+                    rel.to_string_lossy()
+                        .replace(std::path::MAIN_SEPARATOR, "/")
+                );
+                let sub_paths: BTreeSet<String> = changes
+                    .paths
+                    .iter()
+                    .filter_map(|p| p.strip_prefix(&prefix).map(ToOwned::to_owned))
+                    .collect();
+                let mut forwarded = git::watch::RepoChanges {
+                    paths: sub_paths,
+                    refs: changes.subrepo_git || changes.rescan,
+                    index: changes.subrepo_git || changes.rescan,
+                    rescan: changes.rescan,
+                    ..Default::default()
+                };
+                if !forwarded.is_empty() {
+                    forwarded.subrepo_git = false;
+                    forwarded.subrepo_structure = false;
+                    self.repository_changed(forwarded, window, cx);
+                }
+            }
+            return;
+        }
+        changes.subrepo_git = false;
+        changes.subrepo_structure = false;
+        if !changes.is_empty() {
+            self.repository_changed(changes, window, cx);
+        }
     }
 
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2628,6 +2897,10 @@ impl GitPanel {
                                 ),
                             )
                             .child(self.remote_control("git-remote-menu", cx)),
+                    )
+                    .when(
+                        !self.subrepos.is_empty() && (scoped || !show_commits),
+                        |pane| pane.child(self.render_repo_picker_only(window, cx, colors)),
                     )
                     .when_some(self.source_history.as_ref(), |pane, scope| {
                         pane.child(self.source_history_header(scope, colors, cx))

@@ -31,6 +31,10 @@ pub(crate) struct RepoChanges {
     pub unpaired_renames: BTreeSet<PathBuf>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub ignored_paths: BTreeSet<String>,
+    #[serde(default)]
+    pub subrepo_git: bool,
+    #[serde(default)]
+    pub subrepo_structure: bool,
 }
 
 impl RepoChanges {
@@ -39,6 +43,8 @@ impl RepoChanges {
         self.index |= changes.index;
         self.rescan |= changes.rescan;
         self.structure |= changes.structure;
+        self.subrepo_git |= changes.subrepo_git;
+        self.subrepo_structure |= changes.subrepo_structure;
         if self.directories.len() + changes.directories.len() <= MAX_PATHS {
             self.directories.extend(changes.directories);
         } else {
@@ -119,6 +125,8 @@ impl RepoChanges {
             && self.local_paths.is_empty()
             && self.unpaired_renames.is_empty()
             && self.directories.is_empty()
+            && !self.subrepo_git
+            && !self.subrepo_structure
     }
 }
 
@@ -186,6 +194,7 @@ impl RepoWatcher {
             common.join("refs"),
             common.join("reftable"),
             common.join("worktrees"),
+            common.join("modules"),
             git.join("logs"),
         ] {
             if folder.is_dir() && !folder.starts_with(&root) {
@@ -324,6 +333,42 @@ fn pair_windows_rename(
     event
 }
 
+fn is_subrepo_git_metadata(path: &Path) -> bool {
+    let mut components = path.components().peekable();
+    let Some(first) = components.next() else {
+        return false;
+    };
+    let name = first.as_os_str();
+    if name == "index" || name == "HEAD" || name == "packed-refs" {
+        return true;
+    }
+    if name == "logs" {
+        return components
+            .next()
+            .is_some_and(|next| next.as_os_str() == "HEAD");
+    }
+    if name == "refs" {
+        return path.extension().is_none_or(|ext| ext != "lock");
+    }
+    if name == "reftable" {
+        return true;
+    }
+    false
+}
+
+fn is_module_git_metadata(path: &Path) -> bool {
+    // Module directories can be nested (e.g., `modules/vendor/sub/index` or
+    // `modules/outer/modules/inner/refs/heads/main`). Check suffixes starting at every segment.
+    let components: Vec<_> = path.components().collect();
+    for start in 1..components.len() {
+        let tail: PathBuf = components[start..].iter().collect();
+        if is_subrepo_git_metadata(&tail) {
+            return true;
+        }
+    }
+    false
+}
+
 fn classify(root: &Path, git: &Path, common: &Path, event: notify::Event) -> RepoChanges {
     use notify::{
         EventKind,
@@ -342,6 +387,9 @@ fn classify(root: &Path, git: &Path, common: &Path, event: notify::Event) -> Rep
             changes.index |= path == Path::new("index");
             changes.rescan |= path == Path::new("info/exclude");
             changes.refs |= path == Path::new("HEAD") || path == Path::new("logs/HEAD");
+            if let Ok(module_path) = path.strip_prefix("modules") {
+                changes.subrepo_git |= is_module_git_metadata(module_path);
+            }
         }
         if let Ok(path) = path.strip_prefix(common) {
             changes.refs |= path == Path::new("packed-refs")
@@ -350,6 +398,9 @@ fn classify(root: &Path, git: &Path, common: &Path, event: notify::Event) -> Rep
                 || path.starts_with("worktrees")
                     && (path.file_name().is_some_and(|name| name == "HEAD")
                         || structural && path.components().count() <= 2);
+            if let Ok(module_path) = path.strip_prefix("modules") {
+                changes.subrepo_git |= is_module_git_metadata(module_path);
+            }
         }
         if path.starts_with(git) || path.starts_with(common) {
             continue;
@@ -357,7 +408,23 @@ fn classify(root: &Path, git: &Path, common: &Path, event: notify::Event) -> Rep
         if let Ok(path) = path.strip_prefix(root) {
             if path == Path::new(".git") || path.as_os_str().is_empty() {
                 changes.rescan = true;
+            } else if let Some(git_pos) =
+                path.components().enumerate().skip(1).find_map(|(ix, c)| {
+                    matches!(c, std::path::Component::Normal(name) if name == ".git").then_some(ix)
+                })
+            {
+                let inner: PathBuf = path.components().skip(git_pos + 1).collect();
+                if inner.as_os_str().is_empty() {
+                    if structural {
+                        changes.subrepo_structure = true;
+                    }
+                } else if is_subrepo_git_metadata(&inner) {
+                    changes.subrepo_git = true;
+                }
             } else if let Some(name) = path.to_str() {
+                if path == Path::new(".gitmodules") {
+                    changes.subrepo_structure = true;
+                }
                 changes.structure |= structural;
                 if structural && let Some(parent) = path.parent() {
                     changes.directories.insert(parent.to_owned());
@@ -455,5 +522,55 @@ mod rename_tests {
             match_unpaired_renames([from.clone(), to].into(), vec![(from, identity)]).is_empty()
         );
         Ok(())
+    }
+
+    #[test]
+    fn classifies_subrepo_git_metadata_and_structure_without_polluting_paths() {
+        use notify::{Event, EventKind, event::CreateKind, event::DataChange, event::ModifyKind};
+
+        let root = Path::new("/tmp/parent");
+        let git = Path::new("/tmp/parent/.git");
+        let common = Path::new("/tmp/parent/.git");
+
+        let index_event = Event {
+            kind: EventKind::Modify(ModifyKind::Data(DataChange::Content)),
+            paths: vec![PathBuf::from("/tmp/parent/packages/sub/.git/index")],
+            attrs: Default::default(),
+        };
+        let changes = classify(root, git, common, index_event);
+        assert!(changes.subrepo_git);
+        assert!(!changes.subrepo_structure);
+        assert!(changes.paths.is_empty());
+        assert!(changes.directories.is_empty());
+
+        let module_event = Event {
+            kind: EventKind::Modify(ModifyKind::Data(DataChange::Content)),
+            paths: vec![PathBuf::from(
+                "/tmp/parent/.git/modules/vendor/sub/refs/heads/main",
+            )],
+            attrs: Default::default(),
+        };
+        let changes = classify(root, git, common, module_event);
+        assert!(changes.subrepo_git);
+        assert!(!changes.refs);
+        assert!(changes.paths.is_empty());
+
+        let dotgit_create = Event {
+            kind: EventKind::Create(CreateKind::Folder),
+            paths: vec![PathBuf::from("/tmp/parent/nested/.git")],
+            attrs: Default::default(),
+        };
+        let changes = classify(root, git, common, dotgit_create);
+        assert!(changes.subrepo_structure);
+        assert!(changes.paths.is_empty());
+
+        let gitmodules_event = Event {
+            kind: EventKind::Modify(ModifyKind::Data(DataChange::Content)),
+            paths: vec![PathBuf::from("/tmp/parent/.gitmodules")],
+            attrs: Default::default(),
+        };
+        let changes = classify(root, git, common, gitmodules_event);
+        assert!(changes.subrepo_structure);
+        assert!(changes.paths.contains(".gitmodules"));
     }
 }

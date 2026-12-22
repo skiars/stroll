@@ -408,7 +408,7 @@ impl Backend {
         match &self.ssh {
             Some(ssh) => {
                 ensure!(ssh.supports_history_edit(), t!("git.upgrade_history_edit"));
-                ssh.call(request)
+                ssh.call(self.wrap_request(request))
             }
             None => local(&self.root),
         }

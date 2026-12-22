@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use gpui_component::{WindowExt as _, notification::NotificationType};
 use rust_i18n::t;
 
@@ -54,13 +52,21 @@ impl GitPanel {
             })
             .cloned()
             .collect::<Vec<_>>();
+        let affected_ws_paths = affected_paths
+            .iter()
+            .map(|path| self.workspace_path(path))
+            .collect::<Vec<_>>();
+        let affected_ws_strings = affected_ws_paths
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
         let repo = match self.workspace.update(cx, |workspace, cx| {
             let repo = workspace
                 .repository
                 .clone()
                 .filter(|repo| repo.root == self.root)
                 .ok_or_else(|| anyhow::anyhow!(t!("git.worktree_changed")))?;
-            workspace.begin_git_edit(affected_paths.iter().map(PathBuf::from), action, cx)?;
+            workspace.begin_git_edit(affected_ws_paths.iter().cloned(), action, cx)?;
             Ok::<_, anyhow::Error>(repo)
         }) {
             Ok(Ok(repo)) => repo,
@@ -89,7 +95,12 @@ impl GitPanel {
                         .as_ref()
                         .is_some_and(|current| Arc::ptr_eq(current, &repo))
                     {
-                        workspace.finish_stage_files(&affected_paths, result.is_ok(), window, cx);
+                        workspace.finish_stage_files(
+                            &affected_ws_strings,
+                            result.is_ok(),
+                            window,
+                            cx,
+                        );
                     }
                 });
             });
@@ -238,7 +249,7 @@ impl GitPanel {
                     (
                         workspace
                             .check_git_file(
-                                std::path::Path::new(&review.detail.files[ix].path),
+                                &self.workspace_path(&review.detail.files[ix].path),
                                 action,
                             )
                             .is_ok(),
@@ -319,6 +330,10 @@ impl GitPanel {
             .iter()
             .map(|edit| edit.path.clone())
             .collect::<Vec<_>>();
+        let ws_paths = paths
+            .iter()
+            .map(|path| self.workspace_path(path))
+            .collect::<Vec<_>>();
         let repo = self.workspace.update(cx, |workspace, cx| {
             let repo = workspace
                 .repository
@@ -328,7 +343,7 @@ impl GitPanel {
             if action == git::FileAction::Restore {
                 workspace.flush_drafts(cx)?;
             }
-            workspace.begin_git_edit(paths.iter().map(PathBuf::from), action, cx)?;
+            workspace.begin_git_edit(ws_paths.iter().cloned(), action, cx)?;
             Ok::<_, anyhow::Error>(repo)
         });
         let repo = match repo {
@@ -346,7 +361,9 @@ impl GitPanel {
         self.stage_error = None;
         self.focus.focus(window, cx);
         let origin = repo.clone();
+        let backend = self.backend.clone();
         let work_paths = paths.clone();
+        let edit_ws_paths = ws_paths.clone();
         let task = cx.background_spawn(async move {
             let mut completed = Vec::new();
             let total = edits.len();
@@ -359,7 +376,7 @@ impl GitPanel {
                 });
             let result = (|| {
                 if total > 1 {
-                    let versions = repo.git_backend().file_versions(&work_paths);
+                    let versions = backend.file_versions(&work_paths);
                     for (edit, version) in edits.iter().zip(versions) {
                         anyhow::ensure!(
                             version.as_ref() == Some(&edit.version),
@@ -369,16 +386,16 @@ impl GitPanel {
                         );
                     }
                 }
-                for edit in edits {
-                    let path = PathBuf::from(&edit.path);
-                    let outcome = Workspace::run_git_edit(&repo, &path, edit).map_err(|error| {
-                        if total > 1 {
-                            anyhow::anyhow!("{}: {error}", path.display())
-                        } else {
-                            error
-                        }
-                    })?;
-                    completed.push((path, outcome));
+                for (edit, ws_path) in edits.into_iter().zip(edit_ws_paths) {
+                    let outcome = Workspace::run_git_edit(&repo, &backend, &ws_path, edit)
+                        .map_err(|error| {
+                            if total > 1 {
+                                anyhow::anyhow!("{}: {error}", ws_path.display())
+                            } else {
+                                error
+                            }
+                        })?;
+                    completed.push((ws_path, outcome));
                 }
                 Ok::<_, anyhow::Error>(())
             })();
@@ -412,12 +429,12 @@ impl GitPanel {
                         .as_ref()
                         .is_some_and(|repo| Arc::ptr_eq(repo, &origin))
                     {
-                        let remaining = &paths[completed.len()..];
+                        let remaining = &ws_paths[completed.len()..];
                         for (path, outcome) in completed {
                             workspace.finish_recorded_git_edit(&origin, &path, outcome, window, cx);
                         }
                         for path in remaining {
-                            workspace.finish_git_edit(Path::new(path), None, false, window, cx);
+                            workspace.finish_git_edit(path, None, false, window, cx);
                         }
                     }
                 });
@@ -447,8 +464,9 @@ impl GitPanel {
         if self.writes_busy(cx) || !self.backend.supports_reflog_and_history_tools() {
             return;
         }
+        let ws_target = self.workspace_path(&target_path);
         let check = self.workspace.read_with(cx, |workspace, _| {
-            workspace.check_git_file(Path::new(&target_path), git::FileAction::Restore)
+            workspace.check_git_file(&ws_target, git::FileAction::Restore)
         });
         if let Ok(Err(error)) = check {
             super::super::toast::error(window, cx, error.to_string());
@@ -546,6 +564,7 @@ impl GitPanel {
         if self.writes_busy(cx) || !self.backend.supports_reflog_and_history_tools() {
             return;
         }
+        let ws_target = self.workspace_path(&target_path);
         let repo = self.workspace.update(cx, |workspace, cx| {
             let repo = workspace
                 .repository
@@ -553,11 +572,7 @@ impl GitPanel {
                 .filter(|repo| repo.root == self.root)
                 .ok_or_else(|| anyhow::anyhow!(t!("git.worktree_changed")))?;
             workspace.flush_drafts(cx)?;
-            workspace.begin_git_edit(
-                [PathBuf::from(&target_path)],
-                git::FileAction::Restore,
-                cx,
-            )?;
+            workspace.begin_git_edit([ws_target.clone()], git::FileAction::Restore, cx)?;
             Ok::<_, anyhow::Error>(repo)
         });
         let repo = match repo {
@@ -575,15 +590,19 @@ impl GitPanel {
         self.stage_error = None;
         self.focus.focus(window, cx);
         let origin = repo.clone();
+        let backend = self.backend.clone();
         let rev_for_task = revision.clone();
         let src_for_task = source_path.clone();
         let dst_for_task = target_path.clone();
+        let ws_for_task = ws_target.clone();
         let task = cx.background_spawn(async move {
             Workspace::run_git_restore_from_revision(
                 &repo,
+                &backend,
                 &rev_for_task,
                 &src_for_task,
                 &dst_for_task,
+                &ws_for_task,
             )
         });
         let workspace = self.workspace.clone();
@@ -599,11 +618,7 @@ impl GitPanel {
                                 .is_some_and(|repo| Arc::ptr_eq(repo, &origin))
                             {
                                 workspace.finish_recorded_git_edit(
-                                    &origin,
-                                    Path::new(&target_path),
-                                    outcome,
-                                    window,
-                                    cx,
+                                    &origin, &ws_target, outcome, window, cx,
                                 );
                             }
                         });
@@ -618,13 +633,7 @@ impl GitPanel {
                                 .as_ref()
                                 .is_some_and(|repo| Arc::ptr_eq(repo, &origin))
                             {
-                                workspace.finish_git_edit(
-                                    Path::new(&target_path),
-                                    None,
-                                    false,
-                                    window,
-                                    cx,
-                                );
+                                workspace.finish_git_edit(&ws_target, None, false, window, cx);
                             }
                         });
                     });

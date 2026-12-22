@@ -259,7 +259,7 @@ fn directory_entries(path: &Path, prefix: &str) -> Result<Vec<DirectoryEntry>> {
     Ok(entries)
 }
 
-fn is_repository_root(path: &Path) -> bool {
+pub(crate) fn is_repository_root(path: &Path) -> bool {
     // Git uses a directory for regular clones and a gitfile for linked worktrees.
     path.join(".git").exists()
         && repository_root(path)

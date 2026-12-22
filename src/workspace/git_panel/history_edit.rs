@@ -115,11 +115,12 @@ impl GitPanel {
             t!("git.editor_mark_commits", count = count)
         };
         let workspace = self.workspace.clone();
+        let subrepo = self.active_subrepo.clone();
         PopupMenuItem::new(label)
             .icon(IconName::GitCommitHorizontal)
             .on_click(move |_, window, cx| {
                 _ = workspace.update(cx, |workspace, cx| {
-                    workspace.mark_editor_commits(range.clone(), window, cx);
+                    workspace.mark_editor_commits(subrepo.clone(), range.clone(), window, cx);
                 });
             })
     }

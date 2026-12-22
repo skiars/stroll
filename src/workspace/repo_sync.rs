@@ -905,13 +905,22 @@ impl Workspace {
                 }));
             }
         }
+        let subrepos = self.subrepos.clone();
         let status_task = status_needed.then(|| {
             cx.background_spawn(async move {
-                source
-                    .git_backend()
-                    .worktree_status()
-                    .ok()
-                    .map(super::file_tree::TreeStatus::new)
+                let root_status = source.git_backend().worktree_status().ok()?;
+                let mut sub_statuses = Vec::new();
+                for sub in subrepos.iter() {
+                    if let Ok(backend) = source.git_backend_for(Some(&sub.rel_path))
+                        && let Ok(status) = backend.worktree_status()
+                    {
+                        sub_statuses.push((sub.rel_path.clone(), status));
+                    }
+                }
+                Some(super::file_tree::TreeStatus::from_repositories(
+                    root_status,
+                    sub_statuses,
+                ))
             })
         });
         let attempted = directories.clone();
@@ -1466,11 +1475,16 @@ impl Workspace {
         for path in images {
             self.load_image_tab(path, window, cx);
         }
+        if changes.subrepo_structure || changes.rescan {
+            self.refresh_subrepositories(window, cx);
+        }
         let active = self.tabs.active();
+        let active_in_subrepo = active.is_some_and(|path| self.subrepo_for_path(path).is_some());
         let active_changed = active.is_some_and(|path| {
             changes.index
                 || changes.refs
                 || changes.rescan
+                || (changes.subrepo_git && active_in_subrepo)
                 || changes
                     .paths
                     .iter()
@@ -1488,21 +1502,66 @@ impl Workspace {
             self.refresh_conflict_session(window, cx);
         }
         if let Some(panel) = self.git.as_ref() {
+            let subrepos = self.subrepos.clone();
             changes.rescan =
                 git_rescan || (!changes.directories.is_empty() && changes.paths.is_empty());
-            changes
-                .paths
-                .retain(|path| !changes.ignored_paths.contains(path));
+            changes.paths.retain(|path| {
+                !changes.ignored_paths.contains(path)
+                    || crate::repository::resolve_subrepo_owner(&subrepos, Path::new(path))
+                        .is_some()
+            });
             changes.ignored_paths.clear();
             changes.directories.clear();
             changes.renames.clear();
             changes.structure = false;
             if !changes.is_empty() {
                 panel.update(cx, |panel, cx| {
-                    panel.repository_changed(changes, window, cx)
+                    panel.workspace_repository_changed(changes, window, cx)
                 });
             }
         }
+    }
+
+    pub(in crate::workspace) fn refresh_tree_status_only(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repo) = self.repository.clone() else {
+            return;
+        };
+        let source = repo.clone();
+        let subrepos = self.subrepos.clone();
+        let task = cx.background_spawn(async move {
+            let root_status = source.git_backend().worktree_status().ok()?;
+            let mut sub_statuses = Vec::new();
+            for sub in subrepos.iter() {
+                if let Ok(backend) = source.git_backend_for(Some(&sub.rel_path))
+                    && let Ok(status) = backend.worktree_status()
+                {
+                    sub_statuses.push((sub.rel_path.clone(), status));
+                }
+            }
+            Some(super::file_tree::TreeStatus::from_repositories(
+                root_status,
+                sub_statuses,
+            ))
+        });
+        self.tree.tree_status_task = cx.spawn_in(window, async move |this, cx| {
+            if let Some(status) = task.await {
+                _ = this.update_in(cx, |this, _, cx| {
+                    if this
+                        .repository
+                        .as_ref()
+                        .is_some_and(|current| Arc::ptr_eq(current, &repo))
+                        && *this.tree.tree_status != status
+                    {
+                        this.tree.tree_status = Rc::new(status);
+                        cx.notify();
+                    }
+                });
+            }
+        });
     }
     pub(super) fn refresh_selected_document(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.view != WorkspaceView::Docs {

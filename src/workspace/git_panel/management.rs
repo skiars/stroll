@@ -3784,16 +3784,17 @@ impl GitPanel {
             _ => (t!("git.management_finished"), "git.management_failed"),
         };
         let success = success.into_owned();
-        let repo = open_created_worktree
-            .then(|| created_branch.as_ref().map(|_| self.repository.clone()))
+        let lookup_backend = open_created_worktree
+            .then(|| created_branch.as_ref().map(|_| self.backend.clone()))
             .flatten();
         let created_ref = created_branch.clone();
         let task = cx.background_spawn(async move {
             let result = backend.manage(operation);
             let created_root = if result.is_ok()
-                && let (Some(repo), Some(branch)) = (repo, created_ref.as_deref())
+                && let (Some(lookup_backend), Some(branch)) =
+                    (lookup_backend, created_ref.as_deref())
             {
-                repo.worktrees().ok().and_then(|trees| {
+                lookup_backend.worktrees().ok().and_then(|trees| {
                     trees
                         .into_iter()
                         .find(|tree| tree.available && tree.branch.as_deref() == Some(branch))

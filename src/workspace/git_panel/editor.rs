@@ -168,7 +168,7 @@ fn projected_inlay_hints(
     if &projection.text != text {
         return Task::ready(Ok(Vec::new()));
     }
-    let mut sources: HashMap<&Path, BTreeMap<usize, Vec<usize>>> = HashMap::new();
+    let mut sources: HashMap<PathBuf, BTreeMap<usize, Vec<usize>>> = HashMap::new();
     let mut verified_snapshots = HashMap::new();
     for view_row in ranges.iter().flat_map(|range| range.clone()) {
         let Some(line) = projection.lines.get(view_row).and_then(Option::as_ref) else {
@@ -177,7 +177,7 @@ fn projected_inlay_hints(
         let Some(path) = projection.hint_path(panel, &line.position) else {
             continue;
         };
-        let Some(file) = owner.files.get(path).filter(|file| !file.missing) else {
+        let Some(file) = owner.files.get(path.as_ref()).filter(|file| !file.missing) else {
             continue;
         };
         let original = line.position.line() - 1;
@@ -192,7 +192,7 @@ fn projected_inlay_hints(
                 };
                 row
             } else {
-                let anchored = line.source.as_deref() == Some(path)
+                let anchored = line.source.as_deref() == Some(path.as_ref())
                     && line.bytes.start == file.committed.line_start_offset(original);
                 if !anchored
                     && !*verified_snapshots
@@ -213,7 +213,7 @@ fn projected_inlay_hints(
             continue;
         }
         sources
-            .entry(path)
+            .entry(path.into_owned())
             .or_default()
             .entry(row)
             .or_default()
@@ -224,7 +224,7 @@ fn projected_inlay_hints(
     });
     let mut requests = Vec::new();
     for (path, rows) in sources {
-        let file = &owner.files[path];
+        let file = &owner.files[&path];
         let Some(server) = &file.language_server else {
             continue;
         };
@@ -240,7 +240,7 @@ fn projected_inlay_hints(
         let version = aligned.then(|| WorktreeVersion::of(file, cx)).flatten();
         let document = server.document.clone();
         let task = crate::lsp::editor_inlay_hints(&document, &text, &ranges, cx);
-        requests.push((path.to_owned(), document, text, version, rows, task));
+        requests.push((path, document, text, version, rows, task));
     }
     let workspace = workspace.downgrade();
     cx.spawn(async move |cx| {
@@ -291,10 +291,11 @@ impl Projection {
         &'a self,
         panel: &'a GitPanel,
         position: &DiffLinePosition,
-    ) -> Option<&'a Path> {
+    ) -> Option<Cow<'a, Path>> {
         self.snapshot(position)
             .and_then(|snapshot| snapshot.worktree_path.as_deref())
-            .or_else(|| panel.worktree_hint_path(position).map(Path::new))
+            .map(Cow::Borrowed)
+            .or_else(|| panel.worktree_hint_path(position).map(Cow::Owned))
     }
 
     fn source_range(&self, range: &Range<usize>) -> Option<(PathBuf, Range<usize>)> {
@@ -3698,7 +3699,7 @@ impl GitPanel {
                         let Some(line) = projection.lines[view_row].as_ref() else {
                             continue;
                         };
-                        if projection.hint_path(self, &line.position) != Some(path) {
+                        if projection.hint_path(self, &line.position).as_deref() != Some(path) {
                             continue;
                         }
                         tracks_source = true;
@@ -3881,15 +3882,15 @@ impl GitPanel {
                     .worktree
                     .as_ref()
                     .is_some_and(|status| !status.unstaged && !status.untracked)))
-        .then(|| PathBuf::from(&file.path))
+        .then(|| self.workspace_path(&file.path))
     }
 
-    fn worktree_hint_path(&self, position: &DiffLinePosition) -> Option<&str> {
+    fn worktree_hint_path(&self, position: &DiffLinePosition) -> Option<PathBuf> {
         let (review, _, file) = self.worktree_source_file(position)?;
         if !super::review::has_live_target(&review.detail.comparison) {
             return None;
         }
-        (self.document_layer() != Some(git::Layer::Staged)).then_some(&file.path)
+        (self.document_layer() != Some(git::Layer::Staged)).then(|| self.workspace_path(&file.path))
     }
 
     fn worktree_source_file(
@@ -4100,7 +4101,6 @@ impl GitPanel {
                         .enabled()
                         .then(|| self.worktree_hint_path(&position))
                         .flatten()
-                        .map(PathBuf::from)
                 });
                 let snapshots = review
                     .by_path

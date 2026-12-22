@@ -68,7 +68,7 @@ impl GitPanel {
         let panel = cx.weak_entity();
         let workspace = self.workspace.clone();
         let path_owned = path.to_owned();
-        let path_buf = PathBuf::from(path);
+        let path_buf = self.workspace_path(path);
         window.defer(cx, move |window, cx| {
             let valid = panel
                 .read_with(cx, |panel, _| {
@@ -518,7 +518,7 @@ impl GitPanel {
         cx: &mut Context<Self>,
         open: impl FnOnce(&mut Workspace, PathBuf, &mut Window, &mut Context<Workspace>) + 'static,
     ) {
-        let path = PathBuf::from(&self.review.as_ref().unwrap().detail.files[ix].path);
+        let path = self.workspace_path(&self.review.as_ref().unwrap().detail.files[ix].path);
         let root = self.root.clone();
         let workspace = self.workspace.clone();
         // Switching views reads this panel to save its session.
