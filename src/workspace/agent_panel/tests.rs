@@ -22465,3 +22465,116 @@ fn cached_movable_survives_rolled_back_transact_prepaint() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn coalesce_agent_events_merges_consecutive_updates_and_preserves_order() {
+    let usage = crate::agent::protocol::AgentUsage {
+        input: 10,
+        output: 20,
+        ..Default::default()
+    };
+    let events = vec![
+        AgentEvent::RunStateChanged(AgentRunState::Streaming),
+        AgentEvent::MessageUpdated {
+            id: "m1".into(),
+            blocks: vec![AssistantBlock::Text { text: "a".into() }],
+            usage: Some(usage.clone()),
+        },
+        AgentEvent::MessageUpdated {
+            id: "m1".into(),
+            blocks: vec![AssistantBlock::Text { text: "ab".into() }],
+            usage: None,
+        },
+        AgentEvent::ToolExecutionUpdated {
+            tool_call_id: "t1".into(),
+            tool_name: "bash".into(),
+            partial_output: Some("1".into()),
+        },
+        AgentEvent::ToolExecutionUpdated {
+            tool_call_id: "t1".into(),
+            tool_name: "bash".into(),
+            partial_output: Some("12".into()),
+        },
+        AgentEvent::ToolExecutionUpdated {
+            tool_call_id: "t2".into(),
+            tool_name: "read".into(),
+            partial_output: Some("x".into()),
+        },
+        AgentEvent::MessageUpdated {
+            id: "m1".into(),
+            blocks: vec![AssistantBlock::Text { text: "abc".into() }],
+            usage: None,
+        },
+        AgentEvent::MessageEnded {
+            item: TranscriptItem::Assistant {
+                id: "m1".into(),
+                blocks: vec![AssistantBlock::Text { text: "abc".into() }],
+                model: None,
+                provider: None,
+                usage: None,
+                stop_reason: None,
+                error_message: None,
+                streaming: false,
+                timestamp_ms: None,
+            },
+        },
+        AgentEvent::MessageUpdated {
+            id: "m2".into(),
+            blocks: vec![AssistantBlock::Text { text: "z".into() }],
+            usage: None,
+        },
+    ];
+
+    let coalesced = super::coalesce_agent_events(events);
+    assert_eq!(coalesced.len(), 7);
+    assert!(matches!(
+        &coalesced[0],
+        AgentEvent::RunStateChanged(AgentRunState::Streaming)
+    ));
+    match &coalesced[1] {
+        AgentEvent::MessageUpdated {
+            id,
+            blocks,
+            usage: u,
+        } => {
+            assert_eq!(id, "m1");
+            assert_eq!(blocks, &[AssistantBlock::Text { text: "ab".into() }]);
+            assert_eq!(u.as_ref(), Some(&usage));
+        }
+        other => panic!("expected coalesced MessageUpdated, got {other:?}"),
+    }
+    match &coalesced[2] {
+        AgentEvent::ToolExecutionUpdated {
+            tool_call_id,
+            partial_output,
+            ..
+        } => {
+            assert_eq!(tool_call_id, "t1");
+            assert_eq!(partial_output.as_deref(), Some("12"));
+        }
+        other => panic!("expected coalesced ToolExecutionUpdated t1, got {other:?}"),
+    }
+    match &coalesced[3] {
+        AgentEvent::ToolExecutionUpdated {
+            tool_call_id,
+            partial_output,
+            ..
+        } => {
+            assert_eq!(tool_call_id, "t2");
+            assert_eq!(partial_output.as_deref(), Some("x"));
+        }
+        other => panic!("expected ToolExecutionUpdated t2, got {other:?}"),
+    }
+    match &coalesced[4] {
+        AgentEvent::MessageUpdated { id, blocks, .. } => {
+            assert_eq!(id, "m1");
+            assert_eq!(blocks, &[AssistantBlock::Text { text: "abc".into() }]);
+        }
+        other => panic!("expected second MessageUpdated m1, got {other:?}"),
+    }
+    assert!(matches!(&coalesced[5], AgentEvent::MessageEnded { .. }));
+    assert!(matches!(
+        &coalesced[6],
+        AgentEvent::MessageUpdated { id, .. } if id == "m2"
+    ));
+}

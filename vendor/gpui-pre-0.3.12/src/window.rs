@@ -1243,6 +1243,7 @@ pub struct Window {
     is_minimizable: bool,
     sprite_atlas: Arc<dyn PlatformAtlas>,
     frame_glyphs: FxHashMap<RenderGlyphParams, Option<(AtlasTile, Point<ScaledPixels>)>>,
+    frame_glyphs_atlas_generation: Option<u64>,
     text_system: Rc<WindowTextSystem>,
     text_rendering_mode: Rc<Cell<TextRenderingMode>>,
     text_rendering_preference: Rc<Cell<TextRenderingPreference>>,
@@ -1315,6 +1316,7 @@ pub struct Window {
     long_press_capture: Option<EntityId>,
     pub(crate) refreshing: bool,
     pub(crate) frame_generation: u64,
+    pub(crate) next_paint_content_id: u64,
     pub(crate) activation_observers: SingleSubscriberSet<AnyObserver>,
     pub(crate) focus: Option<FocusId>,
     focus_enabled: bool,
@@ -2419,6 +2421,7 @@ impl Window {
             is_minimizable,
             sprite_atlas,
             frame_glyphs: FxHashMap::default(),
+            frame_glyphs_atlas_generation: None,
             text_system,
             text_rendering_mode: cx.text_rendering_mode.clone(),
             text_rendering_preference: cx.text_rendering_preference.clone(),
@@ -2484,6 +2487,7 @@ impl Window {
             long_press_capture: None,
             refreshing: false,
             frame_generation: 0,
+            next_paint_content_id: 1,
             activation_observers: SingleSubscriberSet::new(),
             focus: None,
             focus_enabled: true,
@@ -3850,7 +3854,14 @@ impl Window {
         }
         if !cx.mode.skip_drawing() {
             self.frame_generation = self.frame_generation.wrapping_add(1);
-            self.frame_glyphs.clear();
+            let atlas_gen = self.sprite_atlas.removal_generation();
+            if atlas_gen.is_none()
+                || atlas_gen != self.frame_glyphs_atlas_generation
+                || self.frame_glyphs.len() > 8192
+            {
+                self.frame_glyphs.clear();
+                self.frame_glyphs_atlas_generation = atlas_gen;
+            }
             self.draw_roots(cx);
             #[cfg(feature = "profiler")]
             {
@@ -4420,6 +4431,26 @@ impl Window {
         sorted_indices
     }
 
+    pub(crate) fn accessed_element_states_len(&self) -> usize {
+        self.next_frame.accessed_element_states.len()
+    }
+
+    pub(crate) fn snapshot_accessed_element_states(
+        &self,
+        start: usize,
+    ) -> Vec<(GlobalElementId, TypeId)> {
+        self.next_frame
+            .accessed_element_states
+            .get(start..)
+            .map_or_else(Vec::new, |slice| slice.to_vec())
+    }
+
+    pub(crate) fn extend_accessed_element_states(&mut self, states: &[(GlobalElementId, TypeId)]) {
+        self.next_frame
+            .accessed_element_states
+            .extend(states.iter().cloned());
+    }
+
     pub(crate) fn prepaint_index(&self) -> PrepaintStateIndex {
         PrepaintStateIndex {
             hitboxes_index: self.next_frame.hitboxes.len(),
@@ -4546,8 +4577,31 @@ impl Window {
         }
     }
 
+    pub(crate) fn allocate_paint_content_id(&mut self) -> u64 {
+        let id = self.next_paint_content_id;
+        self.next_paint_content_id = id.wrapping_add(1).max(1);
+        id
+    }
+
+    pub(crate) fn try_build_cached_scene_chunk(
+        &self,
+        range: Range<PaintIndex>,
+    ) -> Option<Arc<crate::scene::CachedSceneChunk>> {
+        self.rendered_frame
+            .scene
+            .try_build_cached_chunk(range.start.scene_index..range.end.scene_index)
+    }
+
     pub(crate) fn reuse_paint(&mut self, range: Range<PaintIndex>) {
-        self.reuse_paint_inner(range, None);
+        self.reuse_paint_inner(range, None, None);
+    }
+
+    pub(crate) fn reuse_paint_with_chunk(
+        &mut self,
+        range: Range<PaintIndex>,
+        chunk: &Arc<crate::scene::CachedSceneChunk>,
+    ) {
+        self.reuse_paint_inner(range, None, Some(chunk));
     }
 
     pub(crate) fn reuse_paint_translated(
@@ -4556,13 +4610,14 @@ impl Window {
         delta: Point<Pixels>,
         content_mask: ContentMask<Pixels>,
     ) {
-        self.reuse_paint_inner(range, Some((delta, content_mask)));
+        self.reuse_paint_inner(range, Some((delta, content_mask)), None);
     }
 
     fn reuse_paint_inner(
         &mut self,
         range: Range<PaintIndex>,
         translation: Option<(Point<Pixels>, ContentMask<Pixels>)>,
+        chunk: Option<&Arc<crate::scene::CachedSceneChunk>>,
     ) {
         // Cached elements still exist in the frame even when their paint methods don't run.
         #[cfg(any(test, feature = "test-support"))]
@@ -4619,6 +4674,8 @@ impl Window {
                 scaled_delta,
                 scaled_clip,
             );
+        } else if let Some(chunk) = chunk {
+            self.next_frame.scene.replay_cached_chunk(chunk);
         } else {
             self.next_frame.scene.replay(
                 range.start.scene_index..range.end.scene_index,
@@ -5123,15 +5180,25 @@ impl Window {
                 if highlights.next_if_eq(&(start + offset)).is_some() {
                     return None;
                 }
-                let PaintOperation::Primitive(primitive) = operation else {
-                    return None;
-                };
-                let visible = primitive
-                    .bounds()
-                    .intersect(&primitive.content_mask().bounds);
-                (!visible.is_empty()).then(|| {
-                    px(visible.top().as_f32() / scale)..px(visible.bottom().as_f32() / scale)
-                })
+                match operation {
+                    PaintOperation::Primitive(primitive) => {
+                        let visible = primitive
+                            .bounds()
+                            .intersect(&primitive.content_mask().bounds);
+                        (!visible.is_empty()).then(|| {
+                            px(visible.top().as_f32() / scale)
+                                ..px(visible.bottom().as_f32() / scale)
+                        })
+                    }
+                    PaintOperation::CachedSegment { chunk, segment, .. } => {
+                        let visible = chunk.segments[*segment].bounds;
+                        (!visible.is_empty()).then(|| {
+                            px(visible.top().as_f32() / scale)
+                                ..px(visible.bottom().as_f32() / scale)
+                        })
+                    }
+                    _ => None,
+                }
             })
             .reduce(|a, b| a.start.min(b.start)..a.end.max(b.end))
     }

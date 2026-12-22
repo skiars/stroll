@@ -869,6 +869,17 @@ mod tests {
             .debug_bounds("editor-blame")
             .expect("cached adjacent line is visible");
         assert!(second.top() > first.top());
+        assert!(
+            visual.debug_bounds("editor-blame-details").is_some(),
+            "detached interactive details stay open while hovered"
+        );
+        visual.simulate_mouse_move(first.center(), None, Modifiers::default());
+        visual.executor().advance_clock(Duration::from_millis(350));
+        visual.run_until_parked();
+        draw(visual);
+        visual.executor().advance_clock(Duration::from_millis(300));
+        visual.run_until_parked();
+        draw(visual);
         assert!(visual.debug_bounds("editor-blame-details").is_none());
         let editor = visual.update(|_, cx| workspace.read(cx).files[&path].editor.clone());
         // Freeze the background reply so every edited frame exercises the pending state.

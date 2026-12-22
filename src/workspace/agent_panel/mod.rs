@@ -852,6 +852,7 @@ pub(in crate::workspace) struct AgentPanelState {
     pub(crate) tool_repo_paths: HashMap<String, Vec<String>>,
     pub(crate) header_view: Entity<thread::AgentHeaderView>,
     pub(crate) transcript_view: Entity<AgentTranscriptView>,
+    pub(crate) bottom_chrome_view: Entity<thread::AgentBottomChromeView>,
     pub(crate) pending_deeplink: Option<(Option<String>, Option<String>)>,
 
     pub(crate) width_drag: Option<f32>,
@@ -1017,6 +1018,7 @@ impl AgentPanelState {
             .with_width_independent_heights();
         let workspace_weak = cx.weak_entity();
         let header_view = cx.new(|_| thread::AgentHeaderView(workspace_weak.clone()));
+        let bottom_chrome_view = cx.new(|_| thread::AgentBottomChromeView(workspace_weak.clone()));
         let transcript_view =
             cx.new(|cx| AgentTranscriptView::new(workspace_weak, transcript_list, font_size, cx));
 
@@ -1124,6 +1126,7 @@ impl AgentPanelState {
             tool_repo_paths: HashMap::new(),
             header_view,
             transcript_view,
+            bottom_chrome_view,
             pending_deeplink: None,
             width_drag: None,
             lean_split_drag: None,
@@ -3981,6 +3984,15 @@ impl Workspace {
 
         self.agent_panel.event_task = cx.spawn_in(window, async move |workspace, cx| {
             while let Ok(event) = events.recv().await {
+                let mut batch = Vec::with_capacity(1);
+                batch.push(event);
+                while batch.len() < AGENT_EVENT_BATCH_LIMIT {
+                    match events.try_recv() {
+                        Ok(next) => batch.push(next),
+                        Err(_) => break,
+                    }
+                }
+                let batch = coalesce_agent_events(batch);
                 let Ok(should_continue) = workspace.update_in(cx, |this, window, cx| {
                     if this
                         .agent_panel
@@ -3988,14 +4000,18 @@ impl Workspace {
                         .as_ref()
                         .is_some_and(|active| active.id == handle_id)
                     {
-                        this.apply_agent_event(event, window, cx);
+                        for event in batch {
+                            this.apply_agent_event(event, window, cx);
+                        }
                         true
                     } else if this
                         .agent_panel
                         .background_sessions
                         .contains_key(&handle_id)
                     {
-                        this.apply_background_agent_event(handle_id, event, window, cx);
+                        for event in batch {
+                            this.apply_background_agent_event(handle_id, event, window, cx);
+                        }
                         true
                     } else {
                         false
@@ -10007,7 +10023,6 @@ impl Workspace {
         cx: &Context<Self>,
         colors: Palette,
     ) -> AnyElement {
-        let width = self.agent_rail_width(window);
         let lean_path = (self.view == WorkspaceView::Editor)
             .then(|| {
                 self.active_file()
@@ -10016,6 +10031,8 @@ impl Workspace {
             })
             .flatten();
 
+        let width = self.agent_rail_width(window);
+        let rail_inner_width = (width - px(1.)).max(px(0.));
         let inner = if let Some(lean_path) = lean_path {
             let layout = self
                 .session
@@ -10026,7 +10043,8 @@ impl Workspace {
                     let split = self.agent_lean_split_fraction();
                     let lean_panel =
                         self.render_lean_infoview_panel(&lean_path, window, cx, colors);
-                    let agent_panel = self.render_agent_panel(true, window, cx, colors);
+                    let agent_panel =
+                        self.render_agent_panel(true, rail_inner_width, window, cx, colors);
                     v_flex()
                         .id("right-inspector-stacked")
                         .debug_selector(|| "right-inspector-stacked".into())
@@ -10255,7 +10273,7 @@ impl Workspace {
                             self.render_lean_infoview_panel(&lean_path, window, cx, colors)
                         }
                         RightInspectorTab::Agent => {
-                            self.render_agent_panel(true, window, cx, colors)
+                            self.render_agent_panel(true, rail_inner_width, window, cx, colors)
                         }
                     };
                     v_flex()
@@ -10271,7 +10289,7 @@ impl Workspace {
                 }
             }
         } else {
-            self.render_agent_panel(false, window, cx, colors)
+            self.render_agent_panel(false, rail_inner_width, window, cx, colors)
         };
 
         let viewport_width = window.viewport_size().width;
@@ -10282,9 +10300,9 @@ impl Workspace {
             .debug_selector(|| "right-inspector-rail".into())
             .key_context("AgentPanel")
             .relative()
-            .flex_none()
             .w(width)
             .h_full()
+            .flex_none()
             .min_w_0()
             .min_h_0()
             .flex()
@@ -10332,6 +10350,61 @@ impl Workspace {
             )
             .into_any_element()
     }
+}
+
+const AGENT_EVENT_BATCH_LIMIT: usize = 64;
+
+fn coalesce_agent_events(events: Vec<AgentEvent>) -> Vec<AgentEvent> {
+    let mut coalesced: Vec<AgentEvent> = Vec::with_capacity(events.len());
+    for event in events {
+        match event {
+            AgentEvent::MessageUpdated {
+                id,
+                mut blocks,
+                usage,
+            } => {
+                if let Some(AgentEvent::MessageUpdated {
+                    id: prev_id,
+                    blocks: prev_blocks,
+                    usage: prev_usage,
+                }) = coalesced.last_mut()
+                    && prev_id == &id
+                {
+                    merge_tool_call_progress(prev_blocks, &mut blocks);
+                    *prev_blocks = blocks;
+                    if usage.is_some() {
+                        *prev_usage = usage;
+                    }
+                    continue;
+                }
+                coalesced.push(AgentEvent::MessageUpdated { id, blocks, usage });
+            }
+            AgentEvent::ToolExecutionUpdated {
+                tool_call_id,
+                tool_name,
+                partial_output,
+            } => {
+                if let Some(AgentEvent::ToolExecutionUpdated {
+                    tool_call_id: prev_id,
+                    tool_name: prev_name,
+                    partial_output: prev_output,
+                }) = coalesced.last_mut()
+                    && prev_id == &tool_call_id
+                {
+                    *prev_name = tool_name;
+                    *prev_output = partial_output;
+                    continue;
+                }
+                coalesced.push(AgentEvent::ToolExecutionUpdated {
+                    tool_call_id,
+                    tool_name,
+                    partial_output,
+                });
+            }
+            other => coalesced.push(other),
+        }
+    }
+    coalesced
 }
 
 fn merge_tool_call_progress(existing: &[AssistantBlock], incoming: &mut [AssistantBlock]) {

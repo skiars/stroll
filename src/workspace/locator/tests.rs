@@ -1828,3 +1828,165 @@ fn locator_docs_prioritizes_open_documents_including_external() -> Result<()> {
     })?;
     Ok(())
 }
+
+#[::core::prelude::v1::test]
+fn locator_drag_updates_origin_dynamically_and_snaps_pixels() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("repo");
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .arg(&root)
+            .status()?
+            .success()
+    );
+    fs::write(root.join("main.rs"), "fn main() {}\n")?;
+    let repository = Arc::new(Repository::open(&root)?);
+    let store = Arc::new(Store::new(temp.path().join("state"))?);
+    let config = ConfigFile::load(Some(temp.path().join("config.toml")));
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        crate::test_support::text_system(cfg!(target_os = "linux")),
+    );
+    app.update(gpui_component::init);
+    let mut workspace = None;
+    let (_, visual) = app.add_window_view(|window, cx| {
+        let view = cx.new(|cx| {
+            let mut this = Workspace::with_config(store, config, WorkspaceView::Editor, window, cx);
+            this.repository = Some(repository);
+            this
+        });
+        workspace = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let workspace = workspace.unwrap();
+
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.open_text_locator(window, cx);
+            this.locator_seed_text_results_for_bench(20, window, cx);
+            this.locator_show_file_preview_for_bench(
+                PathBuf::from("main.rs"),
+                "fn main() {}\n".to_owned(),
+                window,
+                cx,
+            );
+        });
+    });
+    for _ in 0..4 {
+        visual.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.draw(cx).clear(cx);
+        });
+    }
+
+    let (before_bounds, scale) = visual.update(|window, cx| {
+        let this = workspace.read(cx);
+        (
+            this.locator_geometry_for_bench(window.viewport_size()).0,
+            window.scale_factor(),
+        )
+    });
+    let start_pt = point(
+        before_bounds.right() - px(80.),
+        before_bounds.top() + px(18.),
+    );
+    let dx = if before_bounds.left() > px(120.) {
+        -2.5
+    } else {
+        2.5
+    };
+    let dy = if before_bounds.top() > px(120.) {
+        -1.5
+    } else {
+        1.5
+    };
+
+    let drag_once = |visual: &mut VisualTestContext, start: Point<Pixels>| {
+        visual.update(|window, cx| {
+            window.dispatch_event(
+                PlatformInput::MouseDown(MouseDownEvent {
+                    position: start,
+                    modifiers: Modifiers::none(),
+                    button: MouseButton::Left,
+                    click_count: 1,
+                    first_mouse: false,
+                }),
+                cx,
+            );
+            window.draw(cx).clear(cx);
+        });
+
+        let mut final_pt = start;
+        for step in 1..=5 {
+            final_pt = point(
+                start.x + px(dx * step as f32),
+                start.y + px(dy * step as f32),
+            );
+            visual.update(|window, cx| {
+                window.dispatch_event(
+                    PlatformInput::MouseMove(MouseMoveEvent {
+                        position: final_pt,
+                        pressed_button: Some(MouseButton::Left),
+                        modifiers: Modifiers::none(),
+                    }),
+                    cx,
+                );
+                window.simulate_next_frame(cx);
+                window.draw(cx).clear(cx);
+            });
+        }
+        visual.update(|window, cx| {
+            window.dispatch_event(
+                PlatformInput::MouseUp(MouseUpEvent {
+                    position: final_pt,
+                    modifiers: Modifiers::none(),
+                    button: MouseButton::Left,
+                    click_count: 1,
+                }),
+                cx,
+            );
+            window.draw(cx).clear(cx);
+        });
+    };
+
+    drag_once(visual, start_pt);
+    let mid_bounds = visual.update(|window, cx| {
+        workspace
+            .read(cx)
+            .locator_geometry_for_bench(window.viewport_size())
+            .0
+    });
+    assert_ne!(
+        before_bounds.origin, mid_bounds.origin,
+        "dragging locator must update its origin"
+    );
+    assert_eq!(
+        (f32::from(mid_bounds.origin.x) * scale).fract(),
+        0.,
+        "locator dragged x position must snap to device pixels"
+    );
+    assert_eq!(
+        (f32::from(mid_bounds.origin.y) * scale).fract(),
+        0.,
+        "locator dragged y position must snap to device pixels"
+    );
+
+    // Second drag must compute origin dynamically from the updated bounds instead of jumping back.
+    let second_start = point(mid_bounds.right() - px(80.), mid_bounds.top() + px(18.));
+    drag_once(visual, second_start);
+    let after_bounds = visual.update(|window, cx| {
+        workspace
+            .read(cx)
+            .locator_geometry_for_bench(window.viewport_size())
+            .0
+    });
+    let first_delta = mid_bounds.origin - before_bounds.origin;
+    let second_delta = after_bounds.origin - mid_bounds.origin;
+    assert_eq!(
+        second_delta, first_delta,
+        "second drag must advance relative to the updated origin"
+    );
+    Ok(())
+}

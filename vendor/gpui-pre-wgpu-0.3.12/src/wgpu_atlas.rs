@@ -39,6 +39,7 @@ struct WgpuAtlasTextures {
     pending_uploads: Vec<PendingUpload>,
     next_texture_generation: u64,
     next_tile_generation: u64,
+    removal_generation: u64,
     tile_generations: FxHashMap<(AtlasTextureId, u32), u64>,
 }
 
@@ -49,6 +50,10 @@ pub struct WgpuTextureInfo {
 }
 
 impl WgpuAtlas {
+    pub(crate) fn removal_generation(&self) -> u64 {
+        self.0.lock().backend.removal_generation
+    }
+
     pub(crate) fn tile_generations(
         &self,
         tiles: impl Iterator<Item = AtlasTile>,
@@ -80,6 +85,7 @@ impl WgpuAtlas {
             pending_uploads: Vec::new(),
             next_texture_generation: 0,
             next_tile_generation: 0,
+            removal_generation: 0,
             tile_generations: FxHashMap::default(),
         })))
     }
@@ -117,6 +123,7 @@ impl WgpuAtlas {
             textures.storage = WgpuAtlasStorage::default();
             textures.pending_uploads.clear();
             textures.tile_generations.clear();
+            textures.removal_generation = textures.removal_generation.wrapping_add(1);
         });
     }
 
@@ -130,6 +137,7 @@ impl WgpuAtlas {
             textures.storage = WgpuAtlasStorage::default();
             textures.pending_uploads.clear();
             textures.tile_generations.clear();
+            textures.removal_generation = textures.removal_generation.wrapping_add(1);
         });
     }
 }
@@ -146,6 +154,10 @@ impl PlatformAtlas for WgpuAtlas {
     fn remove(&self, key: &AtlasKey) {
         self.0.lock().remove(key);
     }
+
+    fn removal_generation(&self) -> Option<u64> {
+        Some(WgpuAtlas::removal_generation(self))
+    }
 }
 
 impl AtlasBackend for WgpuAtlasTextures {
@@ -159,14 +171,20 @@ impl AtlasBackend for WgpuAtlasTextures {
         self.upload_texture(tile.texture_id, tile.bounds, bytes);
         let generation = self.next_tile_generation;
         self.next_tile_generation = generation.wrapping_add(1);
-        self.tile_generations
-            .insert((tile.texture_id, tile.tile_id.0), generation);
+        if self
+            .tile_generations
+            .insert((tile.texture_id, tile.tile_id.0), generation)
+            .is_some()
+        {
+            self.removal_generation = self.removal_generation.wrapping_add(1);
+        }
         Ok(tile)
     }
 
     fn remove(&mut self, tile: AtlasTile) {
         self.tile_generations
             .remove(&(tile.texture_id, tile.tile_id.0));
+        self.removal_generation = self.removal_generation.wrapping_add(1);
         let id = tile.texture_id;
         let Some(texture_slot) = self.storage[id.kind].textures.get_mut(id.index as usize) else {
             return;

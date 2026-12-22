@@ -450,3 +450,110 @@ fn dropdown_overflow_tooltips_preserve_option_clicks() {
     hover_label(visual, LONG_LABEL);
     assert!(visual.debug_bounds(LONG_TOOLTIP).is_some());
 }
+
+#[test]
+fn refresh_trigger_updates_build_tooltip_and_preserves_interactive_lock() {
+    use gpui_component::tooltip::{Positioner, TooltipRequest};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct MovingTrigger {
+        top: Rc<Cell<f32>>,
+        built_anchor_top: Rc<Cell<f32>>,
+    }
+
+    impl Render for MovingTrigger {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let y = self.top.get();
+            let built_anchor_top = self.built_anchor_top.clone();
+            div().size_full().child(
+                div()
+                    .id("moving-build-trigger")
+                    .absolute()
+                    .left(px(20.))
+                    .top(px(y))
+                    .w(px(100.))
+                    .h(px(30.))
+                    .managed_tooltip_request(true, move |bounds, _, _| {
+                        let anchor = bounds;
+                        let built_anchor_top = built_anchor_top.clone();
+                        Some(
+                            TooltipRequest::new(bounds, move |_, cx| {
+                                built_anchor_top.set(anchor.top().as_f32());
+                                cx.new(|_| {
+                                    Tooltip::new("moving-tip")
+                                        .bg(rgb(TOOLTIP_COLORS[0]))
+                                        .w(px(80.))
+                                        .h(px(24.))
+                                })
+                                .into()
+                            })
+                            .with_positioner(move || {
+                                Positioner::corner(
+                                    gpui::Anchor::TopLeft,
+                                    point(anchor.right() + px(8.), anchor.top()),
+                                )
+                                .margin(px(4.))
+                            })
+                            .paint_only(),
+                        )
+                    }),
+            )
+        }
+    }
+
+    let mut app = TestAppContext::build_with_text_system(
+        gpui::TestDispatcher::new(0),
+        None,
+        test_support::text_system(cfg!(target_os = "linux")),
+    );
+    app.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let built_anchor_top = Rc::new(Cell::new(-1.0f32));
+    let built_anchor_top_cb = built_anchor_top.clone();
+    let top = Rc::new(Cell::new(40.));
+    let probe = app.new(|_| MovingTrigger {
+        top: top.clone(),
+        built_anchor_top: built_anchor_top_cb,
+    });
+    let window = app
+        .update(|cx| {
+            cx.open_window(Default::default(), |window, cx| {
+                cx.new(|cx| Root::new(probe.clone(), window, cx))
+            })
+        })
+        .unwrap();
+    let mut cx = VisualTestContext::from_window(window.into(), &mut app);
+    draw(&mut cx);
+
+    cx.simulate_mouse_move(point(px(60.), px(55.)), None, Default::default());
+    wait(&mut cx);
+    let scale = cx.update(|window, _| window.scale_factor());
+    let initial = assert_shown(&mut cx, 0);
+    assert!(
+        (built_anchor_top.get() - 40.).abs() <= 0.5,
+        "expected initial build anchor 40, got {}",
+        built_anchor_top.get()
+    );
+
+    top.set(45.);
+    cx.update(|window, cx| {
+        probe.update(cx, |_, cx| cx.notify());
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+    draw(&mut cx);
+    let shifted = assert_shown(&mut cx, 0);
+    assert!(
+        (shifted.top().0 - initial.top().0 - 5. * scale).abs() <= 1.,
+        "expected build tooltip to shift by +{} scaled px: initial={initial:?}, shifted={shifted:?}",
+        5. * scale
+    );
+    assert!(
+        (built_anchor_top.get() - 45.).abs() <= 0.5,
+        "expected synchronous Build closure to refresh with moved anchor: got {}",
+        built_anchor_top.get()
+    );
+}

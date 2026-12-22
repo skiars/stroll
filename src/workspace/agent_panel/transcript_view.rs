@@ -237,6 +237,7 @@ impl RawTextRef<'_> {
 
 pub(super) struct CachedTextView {
     pub(super) state: Entity<TextViewState>,
+    focus_id: ElementId,
     extensions: MarkdownExtensions,
     has_rich_extensions: bool,
     pub(super) text: SharedString,
@@ -529,6 +530,7 @@ pub(in crate::workspace) struct AgentTranscriptView {
     running_activity_states: HashMap<SharedString, ThrottledActivityState>,
     running_activity_timer: Task<()>,
     pub(super) text_view_cache: HashMap<SharedString, CachedTextView>,
+    text_view_focus_ids: HashSet<ElementId>,
     row_pool: HashMap<SharedString, PooledRowView>,
     pub(super) search: AgentSearchState,
     lru_clock: u64,
@@ -597,6 +599,7 @@ impl AgentTranscriptView {
             running_activity_states: HashMap::new(),
             running_activity_timer: Task::ready(()),
             text_view_cache: HashMap::new(),
+            text_view_focus_ids: HashSet::new(),
             row_pool: HashMap::new(),
             search: AgentSearchState::default(),
             lru_clock: 0,
@@ -812,6 +815,7 @@ impl AgentTranscriptView {
         self.running_activity_states.clear();
         self.running_activity_timer = Task::ready(());
         self.text_view_cache.clear();
+        self.text_view_focus_ids.clear();
         self.row_pool.clear();
         self.search.clear_for_reset();
         self.link_preview_host.update(cx, |host, cx| host.clear(cx));
@@ -1808,10 +1812,13 @@ impl AgentTranscriptView {
                 TextViewState::markdown(text.as_ref(), cx)
             }
         });
+        let focus_id = ElementId::from(state.read(cx).focus_handle());
+        self.text_view_focus_ids.insert(focus_id.clone());
         self.text_view_cache.insert(
             cache_key.clone(),
             CachedTextView {
                 state: state.clone(),
+                focus_id,
                 extensions: extensions.clone(),
                 has_rich_extensions: !streaming,
                 text: text.clone(),
@@ -1848,10 +1855,13 @@ impl AgentTranscriptView {
 
         let markdown: SharedString = format_markdown().into();
         let state = cx.new(|cx| TextViewState::markdown(markdown.as_ref(), cx));
+        let focus_id = ElementId::from(state.read(cx).focus_handle());
+        self.text_view_focus_ids.insert(focus_id.clone());
         self.text_view_cache.insert(
             cache_key.clone(),
             CachedTextView {
                 state: state.clone(),
+                focus_id,
                 extensions: MarkdownExtensions::default(),
                 has_rich_extensions: false,
                 text: markdown,
@@ -1873,7 +1883,9 @@ impl AgentTranscriptView {
                 .min_by_key(|(_, v)| v.last_used)
                 .map(|(k, _)| k.clone())
         {
-            self.text_view_cache.remove(&evict_key);
+            if let Some(evicted) = self.text_view_cache.remove(&evict_key) {
+                self.text_view_focus_ids.remove(&evicted.focus_id);
+            }
         }
     }
 
@@ -4447,13 +4459,12 @@ impl Render for AgentTranscriptView {
                         last_width.set(Some(width));
                     }
                 }
-                let focused_tv = focus_view
-                    .read_with(cx, |tv, cx| {
-                        tv.text_view_cache
-                            .values()
-                            .any(|entry| entry.state.read(cx).focus_handle().is_focused(window))
-                    })
-                    .unwrap_or(false);
+                let focused_tv = window.focused(cx).is_some_and(|handle| {
+                    let focus_id = ElementId::from(&handle);
+                    focus_view
+                        .read_with(cx, |tv, _| tv.text_view_focus_ids.contains(&focus_id))
+                        .unwrap_or(false)
+                });
                 if focused_tv {
                     let ws = focus_ws.clone();
                     let view = focus_view.clone();
@@ -4464,13 +4475,13 @@ impl Render for AgentTranscriptView {
                             })
                             .unwrap_or(false);
                         if needs_focus {
-                            let still_focused_tv = view
-                                .read_with(cx, |tv, cx| {
-                                    tv.text_view_cache.values().any(|entry| {
-                                        entry.state.read(cx).focus_handle().is_focused(window)
-                                    })
+                            let still_focused_tv = window.focused(cx).is_some_and(|handle| {
+                                let focus_id = ElementId::from(&handle);
+                                view.read_with(cx, |tv, _| {
+                                    tv.text_view_focus_ids.contains(&focus_id)
                                 })
-                                .unwrap_or(false);
+                                .unwrap_or(false)
+                            });
                             if still_focused_tv {
                                 _ = ws.update(cx, |ws, cx| {
                                     ws.agent_panel.transcript_focus.focus(window, cx);

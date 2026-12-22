@@ -162,6 +162,27 @@ impl InstanceBinding {
     }
 }
 
+#[derive(Default)]
+struct CompactedInstances {
+    quads: Vec<Quad>,
+    shadows: Vec<Shadow>,
+    underlines: Vec<Underline>,
+    monochrome_sprites: Vec<MonochromeSprite>,
+    subpixel_sprites: Vec<SubpixelSprite>,
+    polychrome_sprites: Vec<PolychromeSprite>,
+}
+
+impl CompactedInstances {
+    fn clear(&mut self) {
+        self.quads.clear();
+        self.shadows.clear();
+        self.underlines.clear();
+        self.monochrome_sprites.clear();
+        self.subpixel_sprites.clear();
+        self.polychrome_sprites.clear();
+    }
+}
+
 struct InstanceBindings {
     quads: InstanceBinding,
     shadows: InstanceBinding,
@@ -356,6 +377,7 @@ struct WgpuResources {
     base_batches: Option<Vec<SceneBatch>>,
     repaint_bounds: Vec<Option<Bounds<ScaledPixels>>>,
     overlay_batches: Option<Vec<SceneBatch>>,
+    compacted_instances: CompactedInstances,
     partial_repaint: bool,
 }
 
@@ -1627,6 +1649,7 @@ impl WgpuRendererCore {
                 base_batches: None,
                 repaint_bounds: Vec::new(),
                 overlay_batches: None,
+                compacted_instances: CompactedInstances::default(),
                 partial_repaint: !cfg!(target_family = "wasm")
                     && !std::env::var_os("STROLL_PARTIAL_REPAINT").is_some_and(|v| v == "0"),
             },
@@ -1800,13 +1823,17 @@ impl WgpuRendererCore {
             })
             .flatten()
             .and_then(|(bounds, order, overlay)| {
-                Some((
-                    RetainedFrame::rect(bounds, surface.texture())?,
-                    order,
-                    overlay,
-                ))
+                let rect = if bounds.is_empty() && key.scene.overlay_only() {
+                    [0, 0, surface.texture().width(), surface.texture().height()]
+                } else {
+                    RetainedFrame::rect(bounds, surface.texture())?
+                };
+                Some((rect, order, overlay))
             });
         let overlay = region.and_then(|(_, _, overlay)| overlay);
+        let capture_order = region
+            .map(|(_, order, _)| order)
+            .filter(|&order| order > 0);
         let needs_composite = overlay.is_some()
             && !surface
                 .texture()
@@ -1845,41 +1872,67 @@ impl WgpuRendererCore {
             ));
         }
         let mut reuse = false;
+        let mut atlas_removal_gen = self.atlas.removal_generation();
+        let mut tiles_populated = false;
+        let overlay_only = region.is_some() && key.scene.overlay_only();
         if let Some((rect, _, _)) = region {
-            let tile_source = if key.scene.outside_reused() {
-                retained
-                    .as_ref()
-                    .map_or(&key.scene, RetainedFrame::partial_frame)
-            } else {
-                &key.scene
-            };
-            self.atlas
-                .tile_generations(tile_source.atlas_tiles(), &mut key.tiles);
             key.clear = clear_color;
             key.premultiplied_alpha = premultiplied_alpha;
             key.is_bgr = self.is_bgr;
-            match &retained {
-                Some(frame) if frame.matches(frame_view.texture(), rect) => {
-                    reuse = frame.reuse(&key)
-                }
-                _ => {
-                    if key.scene.outside_reused()
-                        && let Some(old) = retained.as_mut()
-                    {
-                        old.take_outside_into(&mut key.scene);
+            let fast_atlas_ok = key.scene.outside_reused()
+                && retained.as_ref().is_some_and(|frame| {
+                    frame.matches(frame_view.texture(), rect)
+                        && frame.atlas_removal_generation() == atlas_removal_gen
+                        && frame.has_all_tiles()
+                });
+            if fast_atlas_ok {
+                reuse = retained.as_ref().unwrap().reuse_with_unchanged_tiles(&key);
+            }
+            if !fast_atlas_ok || !reuse {
+                atlas_removal_gen = self.atlas.removal_generation();
+                let tile_source = if key.scene.outside_reused() {
+                    retained
+                        .as_ref()
+                        .map_or(&key.scene, RetainedFrame::partial_frame)
+                } else {
+                    &key.scene
+                };
+                self.atlas
+                    .tile_generations(tile_source.atlas_tiles(), &mut key.tiles);
+                tiles_populated = true;
+                match &retained {
+                    Some(frame) if frame.matches(frame_view.texture(), rect) => {
+                        reuse = frame.reuse(&key)
                     }
-                    retained = Some(RetainedFrame::new(
-                        &self.resources.device,
-                        frame_view.texture(),
-                        rect,
-                    ))
+                    _ => {
+                        if key.scene.outside_reused()
+                            && let Some(old) = retained.as_mut()
+                        {
+                            old.take_outside_into(&mut key.scene);
+                        }
+                        retained = Some(if overlay_only && capture_order.is_none() {
+                            RetainedFrame::new_overlay_only(
+                                &self.resources.device,
+                                frame_view.texture(),
+                                rect,
+                            )
+                        } else {
+                            RetainedFrame::new(&self.resources.device, frame_view.texture(), rect)
+                        })
+                    }
                 }
+            }
+            if reuse && tiles_populated && let Some(frame) = retained.as_mut() {
+                frame.set_atlas_removal_generation(
+                    atlas_removal_gen,
+                    key.tiles.iter().all(Option::is_some),
+                );
             }
         } else {
             retained = None;
         }
         let is_scroll = region.is_some() && key.scene.scroll_offset().is_some();
-        let scroll_update = if reuse && is_scroll {
+        let scroll_update = if reuse && is_scroll && !overlay_only {
             retained
                 .as_mut()
                 .unwrap()
@@ -1928,15 +1981,17 @@ impl WgpuRendererCore {
             .and(self.resources.frame_timing.as_ref())
             .and_then(|timing| timing.backdrop());
         let mut sampled_backdrop = false;
-        let mut scissors = Vec::new();
-        if let Some((dy, damage, copy, _)) = scroll_update {
+        let mut scissors: SmallVec<[(Option<[u32; 4]>, bool); 16]> = SmallVec::new();
+        if reuse && overlay.is_some() && overlay_only {
+            // Stationary base under a modal backdrop blur: skip base pass and upload completely.
+        } else if let Some((dy, damage, copy, _)) = scroll_update {
             if let Some(copy) = copy {
                 retained
                     .as_mut()
                     .unwrap()
                     .shift(&self.resources.device, &mut encoder, dy, copy);
             }
-            scissors.extend(damage.into_iter().map(Some));
+            scissors.extend(damage.into_iter().map(|r| (Some(r), false)));
         } else if reuse {
             let rect = region.map(|(rect, _, _)| rect);
             // Opaque scroll regions paint their base as the first primitive.
@@ -1944,29 +1999,23 @@ impl WgpuRendererCore {
             if !retained.as_ref().unwrap().has_opaque_scroll() {
                 retained.as_ref().unwrap().restore(&mut encoder);
             }
-            scissors.push(rect);
+            scissors.push((rect, false));
         } else {
-            scissors.push(None);
+            scissors.push((None, false));
+        }
+        if reuse && !key.scene.extra_dirty_regions().is_empty() {
+            for &extra_bounds in key.scene.extra_dirty_regions() {
+                if let Some(extra_rect) = RetainedFrame::rect(extra_bounds, surface.texture()) {
+                    scissors.push((Some(extra_rect), true));
+                }
+            }
         }
         let split = overlay.filter(|_| !self.uses_webgl_instance_data);
-        let instances = if scissors.is_empty() && split.is_some() {
-            None
-        } else {
-            Some(self.write_instances(scene, &mut instance_offset, split)?)
-        };
-        let overlay_instances = split
-            .map(|order| {
-                let mut cache = std::mem::take(&mut self.resources.overlay_instances);
-                let result = cache.update(&self.resources, scene, order);
-                self.resources.overlay_instances = cache;
-                result
-            })
-            .transpose()?;
         let mut base_batches = self.resources.base_batches.take().unwrap_or_default();
         let mut overlay_batches = self.resources.overlay_batches.take().unwrap_or_default();
         base_batches.clear();
         overlay_batches.clear();
-        let mut batches = scene.batches_with_capture(region.map(|(_, order, _)| order), overlay);
+        let mut batches = scene.batches_with_capture(capture_order, overlay);
         if !scissors.is_empty() {
             base_batches
                 .extend((&mut batches).take_while(|batch| !matches!(batch, SceneBatch::Overlay)));
@@ -1979,17 +2028,40 @@ impl WgpuRendererCore {
         self.prepare_texture_bind_groups(base_batches.iter().chain(&overlay_batches));
         let mut repaint_bounds = std::mem::take(&mut self.resources.repaint_bounds);
         repaint_bounds.clear();
-        if reuse && scissors.iter().any(Option::is_some) {
+        let has_extra = scissors.iter().any(|(_, allow_before)| *allow_before);
+        if reuse && scissors.iter().any(|(s, _)| s.is_some()) {
             let mut after_capture = false;
             repaint_bounds.extend(base_batches.iter().map(|batch| match batch {
                 SceneBatch::Capture => {
                     after_capture = true;
                     None
                 }
-                SceneBatch::Draw(batch) if after_capture => batch_bounds(scene, batch),
+                SceneBatch::Draw(batch) if after_capture || has_extra => batch_bounds(scene, batch),
                 _ => None,
             }));
         }
+        let instances = if scissors.is_empty() && split.is_some() {
+            None
+        } else if reuse && !self.uses_webgl_instance_data && scissors.iter().all(|(s, _)| s.is_some())
+        {
+            Some(self.write_compacted_instances(
+                scene,
+                &mut base_batches,
+                &repaint_bounds,
+                &scissors,
+                &mut instance_offset,
+            )?)
+        } else {
+            Some(self.write_instances(scene, &mut instance_offset, split)?)
+        };
+        let overlay_instances = split
+            .map(|order| {
+                let mut cache = std::mem::take(&mut self.resources.overlay_instances);
+                let result = cache.update(&self.resources, scene, order);
+                self.resources.overlay_instances = cache;
+                result
+            })
+            .transpose()?;
         let direct_blur = matches!(
             overlay_batches.first(),
             Some(SceneBatch::Backdrop(blur)) if blur.kernel_scale() > 1
@@ -2003,14 +2075,21 @@ impl WgpuRendererCore {
         if !scissors.is_empty() {
             self.resources.retained_revision = self.resources.retained_revision.wrapping_add(1);
         }
+        if !reuse
+            && capture_order.is_none()
+            && overlay_only
+            && let Some(retained) = retained.as_mut()
+        {
+            retained.commit_key(&mut key, atlas_removal_gen);
+        }
         let mut passes = scissors
             .into_iter()
-            .map(|scissor| (false, scissor))
-            .collect::<SmallVec<[_; 12]>>();
+            .map(|(scissor, allow_before)| (false, scissor, allow_before))
+            .collect::<SmallVec<[_; 16]>>();
         if overlay.is_some() {
-            passes.push((true, None));
+            passes.push((true, None, false));
         }
-        for (drawing_overlay, scissor) in passes {
+        for (drawing_overlay, scissor, allow_before_capture) in passes {
             let frame_view = if drawing_overlay {
                 let destination = composite
                     .as_ref()
@@ -2055,7 +2134,7 @@ impl WgpuRendererCore {
                 pass.set_scissor_rect(x, y, width, height);
             }
 
-            let mut before_capture = reuse && !drawing_overlay;
+            let mut before_capture = reuse && !drawing_overlay && !allow_before_capture;
             let batches = if drawing_overlay {
                 &overlay_batches
             } else {
@@ -2080,7 +2159,7 @@ impl WgpuRendererCore {
                     if !reuse {
                         drop(pass);
                         let retained = retained.as_mut().unwrap();
-                        retained.capture(&mut encoder, &mut key);
+                        retained.capture(&mut encoder, &mut key, atlas_removal_gen);
                         if is_scroll {
                             retained.reset_scroll(&self.atlas);
                         }
@@ -2258,6 +2337,87 @@ impl WgpuRendererCore {
             let _ = self.resources.device.poll(wgpu::PollType::Poll);
         }
         Ok(submission)
+    }
+
+    fn write_compacted_instances(
+        &mut self,
+        scene: &Scene,
+        base_batches: &mut [SceneBatch],
+        repaint_bounds: &[Option<Bounds<ScaledPixels>>],
+        scissors: &[(Option<[u32; 4]>, bool)],
+        instance_offset: &mut u64,
+    ) -> Result<InstanceBindings> {
+        let mut compacted = std::mem::take(&mut self.resources.compacted_instances);
+        compacted.clear();
+        let mut after_capture = false;
+        for (index, batch) in base_batches.iter_mut().enumerate() {
+            if matches!(batch, SceneBatch::Capture) {
+                after_capture = true;
+                continue;
+            }
+            let SceneBatch::Draw(primitive_batch) = batch else {
+                continue;
+            };
+            let survived = scissors.iter().any(|(scissor, allow_before)| {
+                if !*allow_before && !after_capture {
+                    return false;
+                }
+                let Some(dirty) = scissor.map(device_rect) else {
+                    return true;
+                };
+                match repaint_bounds.get(index) {
+                    Some(Some(bounds)) => bounds.dilate(ScaledPixels(1.)).intersects(&dirty),
+                    _ => true,
+                }
+            });
+            if !survived {
+                continue;
+            }
+            macro_rules! compact {
+                ($field:ident, $range:expr) => {{
+                    let start = compacted.$field.len();
+                    compacted.$field.extend_from_slice(&scene.$field[$range.clone()]);
+                    *$range = start..compacted.$field.len();
+                }};
+            }
+            match primitive_batch {
+                PrimitiveBatch::Quads(range) => compact!(quads, range),
+                PrimitiveBatch::Shadows(range) => compact!(shadows, range),
+                PrimitiveBatch::Underlines(range) => compact!(underlines, range),
+                PrimitiveBatch::MonochromeSprites { range, .. } => {
+                    compact!(monochrome_sprites, range)
+                }
+                PrimitiveBatch::SubpixelSprites { range, .. } => compact!(subpixel_sprites, range),
+                PrimitiveBatch::PolychromeSprites { range, .. } => {
+                    compact!(polychrome_sprites, range)
+                }
+                PrimitiveBatch::Paths(_) | PrimitiveBatch::Surfaces(_) => {}
+            }
+        }
+        let result = (|| -> Result<InstanceBindings> {
+            macro_rules! upload {
+                ($field:ident) => {{
+                    self.write_instance_binding(
+                        concat!(stringify!($field), "_bind_group"),
+                        instance_offset,
+                        &compacted.$field,
+                    )
+                    .with_context(|| {
+                        format!("上传 {} 个 {} 图元失败", compacted.$field.len(), stringify!($field))
+                    })?
+                }};
+            }
+            Ok(InstanceBindings {
+                quads: upload!(quads),
+                shadows: upload!(shadows),
+                underlines: upload!(underlines),
+                monochrome_sprites: upload!(monochrome_sprites),
+                subpixel_sprites: upload!(subpixel_sprites),
+                polychrome_sprites: upload!(polychrome_sprites),
+            })
+        })();
+        self.resources.compacted_instances = compacted;
+        result
     }
 
     fn write_instances(
@@ -3581,5 +3741,118 @@ mod tests {
                 33.0_f32.to_bits(),
             ]
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn atlas_removal_generation_tracks_removals_and_clears() -> anyhow::Result<()> {
+        use gpui::{AtlasKey, AtlasTextureKind, RenderImageParams};
+        use std::borrow::Cow;
+
+        let renderer = WgpuHeadlessRenderer::new()?;
+        let atlas = renderer.sprite_atlas();
+        let wgpu_atlas = renderer.core.atlas.as_ref();
+        let initial = wgpu_atlas.removal_generation();
+
+        let key1 = AtlasKey::Image(RenderImageParams {
+            image_id: gpui::ImageId(101),
+            frame_index: 0,
+        });
+        let key2 = AtlasKey::Image(RenderImageParams {
+            image_id: gpui::ImageId(102),
+            frame_index: 0,
+        });
+        let pixel = [255u8; 4];
+        atlas.get_or_insert_with(key1.clone(), &mut || {
+            Ok(Some((device_size(1, 1), Cow::Borrowed(&pixel[..]))))
+        })?;
+        atlas.get_or_insert_with(key2, &mut || {
+            Ok(Some((device_size(1, 1), Cow::Borrowed(&pixel[..]))))
+        })?;
+        assert_eq!(
+            wgpu_atlas.removal_generation(),
+            initial,
+            "fresh non-overlapping inserts must not bump removal_generation"
+        );
+
+        atlas.remove(&key1);
+        let after_remove = wgpu_atlas.removal_generation();
+        assert!(
+            after_remove > initial,
+            "removing a tile must bump removal_generation"
+        );
+
+        wgpu_atlas.clear();
+        assert!(
+            wgpu_atlas.removal_generation() > after_remove,
+            "clearing the atlas must bump removal_generation"
+        );
+        let _ = AtlasTextureKind::Polychrome;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn overlay_only_retained_base_and_compacted_multi_region_match_full_repaint()
+    -> anyhow::Result<()> {
+        use gpui::{BackdropBlur, PartialFrame, point, size};
+
+        let viewport = device_size(320, 200);
+        let make_modal_scene = |card_x: f32| {
+            let mut scene = Scene::default();
+            let full = Bounds::new(
+                point(ScaledPixels(0.), ScaledPixels(0.)),
+                size(ScaledPixels(320.), ScaledPixels(200.)),
+            );
+            scene.insert_primitive(solid_quad(0., 0., 320., 200., gpui::rgb(0x1f2430).into()));
+            scene.insert_primitive(solid_quad(20., 20., 120., 160., gpui::rgb(0x3b82f6).into()));
+            scene.insert_primitive(solid_quad(180., 20., 120., 160., gpui::rgb(0x22c55e).into()));
+            let card = Bounds::new(
+                point(ScaledPixels(card_x), ScaledPixels(40.)),
+                size(ScaledPixels(120.), ScaledPixels(80.)),
+            );
+            scene.insert_backdrop_blur(BackdropBlur {
+                order: 0,
+                bounds: card,
+                content_mask: ContentMask { bounds: full },
+                corner_radii: Corners::default(),
+                radius: ScaledPixels(10.),
+                saturation: 1.2,
+                opacity: 0.75,
+            });
+            scene.insert_primitive(solid_quad(
+                card_x + 12.,
+                52.,
+                96.,
+                18.,
+                gpui::rgb(0xf8fafc).into(),
+            ));
+            scene.finish();
+            scene
+        };
+
+        let mut retained = WgpuHeadlessRenderer::new()?;
+        let mut full = WgpuHeadlessRenderer::new()?;
+        let mut prev = PartialFrame::default();
+        let s1 = make_modal_scene(60.);
+        let (_, _, o1) = s1.partial_frame_with_previous(None, &mut prev).unwrap();
+        assert!(o1.is_some());
+        assert!(prev.overlay_only());
+        let img1 = retained.render_scene_to_image(&s1, viewport)?;
+        let exp1 = full.render_scene_to_image(&s1, viewport)?;
+        assert_eq!(img1.as_raw(), exp1.as_raw(), "initial overlay-only frame");
+
+        let s2 = make_modal_scene(110.);
+        let mut curr = PartialFrame::default();
+        let (_, _, o2) = s2
+            .partial_frame_with_previous(Some(&prev), &mut curr)
+            .unwrap();
+        assert!(o2.is_some());
+        assert!(curr.overlay_only());
+        assert!(curr.outside_reused());
+        let img2 = retained.render_scene_to_image(&s2, viewport)?;
+        let exp2 = full.render_scene_to_image(&s2, viewport)?;
+        assert_eq!(img2.as_raw(), exp2.as_raw(), "moved modal overlay-only frame");
+        Ok(())
     }
 }

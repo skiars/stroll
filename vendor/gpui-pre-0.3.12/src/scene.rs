@@ -8,13 +8,14 @@ use crate::{
     AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, Edges, Hsla, Pixels,
     Point, Radians, ScaledPixels, Size, bounds_tree::BoundsTree, point,
 };
+use collections::FxHasher;
 use std::{
-    collections::hash_map::DefaultHasher,
     fmt::Debug,
     hash::{Hash, Hasher},
     iter::Peekable,
     ops::{Add, Range, Sub},
     slice,
+    sync::Arc,
 };
 
 #[allow(non_camel_case_types, unused)]
@@ -55,8 +56,15 @@ pub struct Scene {
     pub surfaces: Vec<PaintSurface>,
     pub backdrop_blurs: Vec<BackdropBlur>,
     partial_regions: Vec<PartialRegion>,
+    open_partial_regions: usize,
     partial_order_offset: DrawOrder,
     max_order: DrawOrder,
+    cached_spans: Vec<CachedSpan>,
+    cached_span_depth: usize,
+    cached_span_bounds: Bounds<ScaledPixels>,
+    cached_span_blurs_start: usize,
+    cached_span_max_order: DrawOrder,
+    cached_span_logical_len: usize,
 }
 
 #[expect(missing_docs)]
@@ -76,8 +84,15 @@ impl Scene {
         self.surfaces.clear();
         self.backdrop_blurs.clear();
         self.partial_regions.clear();
+        self.open_partial_regions = 0;
         self.partial_order_offset = 0;
         self.max_order = 0;
+        self.cached_spans.clear();
+        self.cached_span_depth = 0;
+        self.cached_span_bounds = Bounds::default();
+        self.cached_span_blurs_start = 0;
+        self.cached_span_max_order = 0;
+        self.cached_span_logical_len = 0;
     }
 
     pub fn len(&self) -> usize {
@@ -88,12 +103,18 @@ impl Scene {
         let order = self.primitive_bounds.insert(bounds) + self.partial_order_offset;
         self.max_order = self.max_order.max(order);
         self.layer_stack.push((bounds, order));
+        if self.cached_span_depth > 0 {
+            self.cached_span_logical_len += 1;
+        }
         self.paint_operations
             .push(PaintOperation::StartLayer(bounds));
     }
 
     pub fn pop_layer(&mut self) {
         self.layer_stack.pop();
+        if self.cached_span_depth > 0 {
+            self.cached_span_logical_len += 1;
+        }
         self.paint_operations.push(PaintOperation::EndLayer);
     }
 
@@ -107,15 +128,31 @@ impl Scene {
             return;
         }
 
+        let order_bounds = match &primitive {
+            Primitive::Shadow(shadow) => shadow
+                .bounds
+                .dilate(ScaledPixels(shadow.blur_radius.0 * 3.))
+                .intersect(&shadow.content_mask.bounds),
+            _ => clipped_bounds,
+        };
         let order = self
             .layer_stack
             .last()
             .map(|&(_, order)| order)
             .unwrap_or_else(|| {
-                self.primitive_bounds.insert(clipped_bounds) + self.partial_order_offset
+                self.primitive_bounds.insert(order_bounds) + self.partial_order_offset
             });
         let order = order.max(self.partial_order_offset + 1);
         self.max_order = self.max_order.max(order);
+        if self.cached_span_depth > 0 {
+            self.cached_span_bounds = if self.cached_span_bounds.is_empty() {
+                clipped_bounds
+            } else {
+                self.cached_span_bounds.union(&clipped_bounds)
+            };
+            self.cached_span_max_order = self.cached_span_max_order.max(order);
+            self.cached_span_logical_len += 1;
+        }
         match &mut primitive {
             Primitive::Shadow(shadow) => {
                 shadow.order = order;
@@ -169,26 +206,483 @@ impl Scene {
             self.max_order = self.max_order.max(*order);
         }
         self.backdrop_blurs.push(blur);
+        if self.cached_span_depth > 0 {
+            self.cached_span_logical_len += 1;
+        }
         self.paint_operations
             .push(PaintOperation::BackdropBlur(blur));
     }
 
+    pub(crate) fn enter_cached_span(&mut self) -> usize {
+        let start = self.paint_operations.len();
+        if self.cached_span_depth == 0 {
+            self.cached_span_bounds = Bounds::default();
+            self.cached_span_blurs_start = self.backdrop_blurs.len();
+            self.cached_span_max_order = 0;
+            self.cached_span_logical_len = 0;
+        }
+        self.cached_span_depth += 1;
+        start
+    }
+
+    pub(crate) fn exit_cached_span(&mut self, start: usize, content_id: u64) {
+        self.cached_span_depth = self.cached_span_depth.saturating_sub(1);
+        if self.cached_span_depth == 0 && content_id != 0 {
+            let end = self.paint_operations.len();
+            if end > start {
+                self.cached_spans.push(CachedSpan {
+                    range: start..end,
+                    content_id,
+                    max_order: self.cached_span_max_order,
+                    bounds: self.cached_span_bounds,
+                    contains_blur: self.backdrop_blurs.len() > self.cached_span_blurs_start,
+                    logical_len: self.cached_span_logical_len,
+                });
+            }
+        }
+    }
+
+    fn enclosing_cached_span(&self, range: Range<usize>) -> Option<(u64, usize, usize)> {
+        if range.is_empty() {
+            return None;
+        }
+        let idx = self
+            .cached_spans
+            .partition_point(|span| span.range.end <= range.start);
+        let span = self.cached_spans.get(idx)?;
+        if span.range.start <= range.start && range.end <= span.range.end {
+            if span.range.len() == span.logical_len {
+                Some((span.content_id, range.start - span.range.start, range.len()))
+            } else {
+                let rel_start = self.paint_operations[span.range.start..range.start]
+                    .iter()
+                    .map(op_logical_len)
+                    .sum();
+                let logical_len = self.paint_operations[range]
+                    .iter()
+                    .map(op_logical_len)
+                    .sum();
+                Some((span.content_id, rel_start, logical_len))
+            }
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn try_build_cached_chunk(&self, range: Range<usize>) -> Option<Arc<CachedSceneChunk>> {
+        if range.len() < 16 {
+            return None;
+        }
+        let first_highlight = self
+            .text_highlights
+            .partition_point(|&index| index < range.start);
+        if self
+            .text_highlights
+            .get(first_highlight)
+            .is_some_and(|&index| index < range.end)
+        {
+            return None;
+        }
+
+        let mut layer_depth = 0usize;
+        let mut open_partials: Vec<usize> = Vec::new();
+        let mut partial_regions: Vec<CachedChunkPartialRegion> = Vec::new();
+        let mut min_order = DrawOrder::MAX;
+        let mut max_order = 0 as DrawOrder;
+        let mut chunk_bounds = Bounds::<ScaledPixels>::default();
+        let mut partial_lookup_start = 0usize;
+
+        for (offset, op) in self.paint_operations[range.clone()].iter().enumerate() {
+            let scene_idx = range.start + offset;
+            match op {
+                PaintOperation::Primitive(primitive) => {
+                    let Some(order) = primitive_order(primitive) else {
+                        return None;
+                    };
+                    if order == 0 {
+                        return None;
+                    }
+                    min_order = min_order.min(order);
+                    max_order = max_order.max(order);
+                    let clipped = primitive
+                        .bounds()
+                        .intersect(&primitive.content_mask().bounds);
+                    chunk_bounds = union_non_empty(chunk_bounds, clipped);
+                }
+                PaintOperation::BackdropBlur(_) | PaintOperation::CachedSegment { .. } => {
+                    return None;
+                }
+                PaintOperation::StartLayer(_) => {
+                    layer_depth += 1;
+                }
+                PaintOperation::EndLayer => {
+                    if layer_depth == 0 {
+                        return None;
+                    }
+                    layer_depth -= 1;
+                }
+                PaintOperation::BeginPartial { bounds, scroll } => {
+                    let rel_pos = self.partial_regions[partial_lookup_start..]
+                        .iter()
+                        .position(|r| r.start == scene_idx)?;
+                    let reg = &self.partial_regions[partial_lookup_start + rel_pos];
+                    partial_lookup_start += rel_pos + 1;
+                    let end = reg.end?;
+                    if end >= range.end || reg.order == 0 || reg.end_order < reg.order {
+                        return None;
+                    }
+                    min_order = min_order.min(reg.order);
+                    max_order = max_order.max(reg.end_order);
+                    let reg_idx = partial_regions.len();
+                    open_partials.push(reg_idx);
+                    partial_regions.push(CachedChunkPartialRegion {
+                        bounds: *bounds,
+                        scroll: *scroll,
+                        rel_order: reg.order,
+                        rel_end_order: reg.end_order,
+                    });
+                }
+                PaintOperation::EndPartial => {
+                    open_partials.pop()?;
+                }
+            }
+        }
+        if layer_depth != 0 || !open_partials.is_empty() || min_order == 0 || min_order > max_order {
+            return None;
+        }
+
+        let mut shadows = Vec::new();
+        let mut quads = Vec::new();
+        let mut paths = Vec::new();
+        let mut underlines = Vec::new();
+        let mut monochrome_sprites = Vec::new();
+        let mut subpixel_sprites = Vec::new();
+        let mut polychrome_sprites = Vec::new();
+        let mut segments: Vec<CachedChunkSegment> = Vec::new();
+        let mut op_layout: Vec<CachedChunkEntry> = Vec::new();
+        let mut cur_ops: Vec<PaintOperation> = Vec::new();
+        let mut cur_bounds = Bounds::<ScaledPixels>::default();
+        let mut cur_scroll_bounds = Bounds::<ScaledPixels>::default();
+        let mut cur_clip_union = Bounds::<ScaledPixels>::default();
+        let mut cur_atlas_tiles: Vec<AtlasTile> = Vec::new();
+        let mut cur_min_rel_order = DrawOrder::MAX;
+        let mut cur_max_rel_order = 0 as DrawOrder;
+        let mut next_reg_idx = 0usize;
+        let mut active_regs: Vec<usize> = Vec::new();
+
+        let flush_segment = |cur_ops: &mut Vec<PaintOperation>,
+                             cur_bounds: &mut Bounds<ScaledPixels>,
+                             cur_scroll_bounds: &mut Bounds<ScaledPixels>,
+                             cur_clip_union: &mut Bounds<ScaledPixels>,
+                             cur_atlas_tiles: &mut Vec<AtlasTile>,
+                             cur_min_rel_order: &mut DrawOrder,
+                             cur_max_rel_order: &mut DrawOrder,
+                             segments: &mut Vec<CachedChunkSegment>,
+                             op_layout: &mut Vec<CachedChunkEntry>| {
+            if !cur_ops.is_empty() {
+                let raw_op_len = cur_ops.len();
+                let seg_idx = segments.len();
+                segments.push(CachedChunkSegment {
+                    ops: std::mem::take(cur_ops),
+                    raw_op_len,
+                    bounds: std::mem::take(cur_bounds),
+                    scroll_bounds: std::mem::take(cur_scroll_bounds),
+                    clip_union: std::mem::take(cur_clip_union),
+                    atlas_tiles: std::mem::take(cur_atlas_tiles),
+                    min_rel_order: if *cur_min_rel_order == DrawOrder::MAX {
+                        0
+                    } else {
+                        *cur_min_rel_order
+                    },
+                    max_rel_order: *cur_max_rel_order,
+                });
+                *cur_min_rel_order = DrawOrder::MAX;
+                *cur_max_rel_order = 0;
+                op_layout.push(CachedChunkEntry::Segment(seg_idx));
+            }
+        };
+
+        for op in &self.paint_operations[range.clone()] {
+            match op {
+                PaintOperation::Primitive(primitive) => {
+                    let mut rel = primitive.clone();
+                    shift_primitive_order_sub(&mut rel, min_order);
+                    if let Some(rel_order) = primitive_order(&rel) {
+                        cur_min_rel_order = cur_min_rel_order.min(rel_order);
+                        cur_max_rel_order = cur_max_rel_order.max(rel_order);
+                    }
+                    let clipped = rel.bounds().intersect(&rel.content_mask().bounds);
+                    cur_bounds = union_non_empty(cur_bounds, clipped);
+                    cur_scroll_bounds =
+                        union_non_empty(cur_scroll_bounds, rel.scroll_bounds(ScaledPixels(0.)));
+                    cur_clip_union = union_non_empty(cur_clip_union, rel.content_mask().bounds);
+                    match &rel {
+                        Primitive::Shadow(s) => shadows.push(*s),
+                        Primitive::Quad(q) => quads.push(*q),
+                        Primitive::Path(p) => paths.push(p.clone()),
+                        Primitive::Underline(u) => underlines.push(*u),
+                        Primitive::MonochromeSprite(s) => {
+                            cur_atlas_tiles.push(s.tile);
+                            monochrome_sprites.push(*s);
+                        }
+                        Primitive::SubpixelSprite(s) => {
+                            cur_atlas_tiles.push(s.tile);
+                            subpixel_sprites.push(*s);
+                        }
+                        Primitive::PolychromeSprite(s) => {
+                            cur_atlas_tiles.push(s.tile);
+                            polychrome_sprites.push(*s);
+                        }
+                        Primitive::Surface(_) => return None,
+                    }
+                    cur_ops.push(PaintOperation::Primitive(rel));
+                }
+                PaintOperation::StartLayer(_) | PaintOperation::EndLayer => {
+                    cur_ops.push(op.clone());
+                }
+                PaintOperation::BeginPartial { .. } => {
+                    flush_segment(
+                        &mut cur_ops,
+                        &mut cur_bounds,
+                        &mut cur_scroll_bounds,
+                        &mut cur_clip_union,
+                        &mut cur_atlas_tiles,
+                        &mut cur_min_rel_order,
+                        &mut cur_max_rel_order,
+                        &mut segments,
+                        &mut op_layout,
+                    );
+                    let reg_idx = next_reg_idx;
+                    next_reg_idx += 1;
+                    active_regs.push(reg_idx);
+                    op_layout.push(CachedChunkEntry::BeginPartial(reg_idx));
+                }
+                PaintOperation::EndPartial => {
+                    flush_segment(
+                        &mut cur_ops,
+                        &mut cur_bounds,
+                        &mut cur_scroll_bounds,
+                        &mut cur_clip_union,
+                        &mut cur_atlas_tiles,
+                        &mut cur_min_rel_order,
+                        &mut cur_max_rel_order,
+                        &mut segments,
+                        &mut op_layout,
+                    );
+                    active_regs.pop()?;
+                    op_layout.push(CachedChunkEntry::EndPartial);
+                }
+                PaintOperation::BackdropBlur(_) | PaintOperation::CachedSegment { .. } => {
+                    return None;
+                }
+            }
+        }
+        flush_segment(
+            &mut cur_ops,
+            &mut cur_bounds,
+            &mut cur_scroll_bounds,
+            &mut cur_clip_union,
+            &mut cur_atlas_tiles,
+            &mut cur_min_rel_order,
+            &mut cur_max_rel_order,
+            &mut segments,
+            &mut op_layout,
+        );
+
+        for reg in &mut partial_regions {
+            reg.rel_order -= min_order;
+            reg.rel_end_order -= min_order;
+        }
+
+        shadows.sort_by_key(|s| s.order);
+        quads.sort_by_key(|q| q.order);
+        paths.sort_by_key(|p| p.order);
+        underlines.sort_by_key(|u| u.order);
+        monochrome_sprites.sort_by_key(|s| (s.order, s.tile.texture_id.index));
+        subpixel_sprites.sort_by_key(|s| (s.order, s.tile.texture_id.index));
+        polychrome_sprites.sort_by_key(|s| (s.order, s.tile.texture_id.index));
+
+        Some(Arc::new(CachedSceneChunk {
+            bounds: chunk_bounds,
+            order_span: max_order - min_order,
+            contains_partial: !partial_regions.is_empty(),
+            raw_op_len: range.len(),
+            shadows,
+            quads,
+            paths,
+            underlines,
+            monochrome_sprites,
+            subpixel_sprites,
+            polychrome_sprites,
+            segments,
+            partial_regions,
+            op_layout,
+        }))
+    }
+
+    pub(crate) fn replay_cached_chunk(&mut self, chunk: &Arc<CachedSceneChunk>) {
+        if !self.layer_stack.is_empty() {
+            for entry in &chunk.op_layout {
+                match *entry {
+                    CachedChunkEntry::Segment(seg_idx) => {
+                        for op in &chunk.segments[seg_idx].ops {
+                            match op {
+                                PaintOperation::Primitive(p) => self.insert_primitive(p.clone()),
+                                PaintOperation::StartLayer(b) => self.push_layer(*b),
+                                PaintOperation::EndLayer => self.pop_layer(),
+                                _ => {}
+                            }
+                        }
+                    }
+                    CachedChunkEntry::BeginPartial(reg_idx) => {
+                        let r = &chunk.partial_regions[reg_idx];
+                        self.begin_scroll_region(r.bounds, r.scroll);
+                    }
+                    CachedChunkEntry::EndPartial => self.end_partial_region(),
+                }
+            }
+            return;
+        }
+
+        let min_new_order = if chunk.contains_partial || self.open_partial_regions == 0 {
+            self.max_order.max(self.partial_order_offset) + 1
+        } else {
+            let base_below = if chunk.bounds.is_empty() {
+                0
+            } else {
+                self.primitive_bounds.find_max_ordering(&chunk.bounds)
+            };
+            (base_below + self.partial_order_offset + 1).max(self.partial_order_offset + 1)
+        };
+        let new_max_order = min_new_order + chunk.order_span;
+
+        if !chunk.shadows.is_empty() {
+            self.shadows.reserve(chunk.shadows.len());
+            for mut s in chunk.shadows.iter().copied() {
+                s.order += min_new_order;
+                self.shadows.push(s);
+            }
+        }
+        if !chunk.quads.is_empty() {
+            self.quads.reserve(chunk.quads.len());
+            for mut q in chunk.quads.iter().copied() {
+                q.order += min_new_order;
+                self.quads.push(q);
+            }
+        }
+        if !chunk.paths.is_empty() {
+            self.paths.reserve(chunk.paths.len());
+            for mut p in chunk.paths.iter().cloned() {
+                p.order += min_new_order;
+                p.id = PathId(self.paths.len());
+                self.paths.push(p);
+            }
+        }
+        if !chunk.underlines.is_empty() {
+            self.underlines.reserve(chunk.underlines.len());
+            for mut u in chunk.underlines.iter().copied() {
+                u.order += min_new_order;
+                self.underlines.push(u);
+            }
+        }
+        if !chunk.monochrome_sprites.is_empty() {
+            self.monochrome_sprites
+                .reserve(chunk.monochrome_sprites.len());
+            for mut s in chunk.monochrome_sprites.iter().copied() {
+                s.order += min_new_order;
+                self.monochrome_sprites.push(s);
+            }
+        }
+        if !chunk.subpixel_sprites.is_empty() {
+            self.subpixel_sprites.reserve(chunk.subpixel_sprites.len());
+            for mut s in chunk.subpixel_sprites.iter().copied() {
+                s.order += min_new_order;
+                self.subpixel_sprites.push(s);
+            }
+        }
+        if !chunk.polychrome_sprites.is_empty() {
+            self.polychrome_sprites
+                .reserve(chunk.polychrome_sprites.len());
+            for mut s in chunk.polychrome_sprites.iter().copied() {
+                s.order += min_new_order;
+                self.polychrome_sprites.push(s);
+            }
+        }
+
+        self.max_order = self.max_order.max(new_max_order);
+        if self.cached_span_depth > 0 {
+            self.cached_span_bounds = union_non_empty(self.cached_span_bounds, chunk.bounds);
+            self.cached_span_max_order = self.cached_span_max_order.max(new_max_order);
+            self.cached_span_logical_len += chunk.raw_op_len;
+        }
+
+        let mut region_stack: Vec<usize> = Vec::new();
+        for entry in &chunk.op_layout {
+            match *entry {
+                CachedChunkEntry::Segment(seg_idx) => {
+                    self.paint_operations.push(PaintOperation::CachedSegment {
+                        chunk: Arc::clone(chunk),
+                        segment: seg_idx,
+                        order_shift: min_new_order,
+                    });
+                }
+                CachedChunkEntry::BeginPartial(reg_idx) => {
+                    let r = &chunk.partial_regions[reg_idx];
+                    let scene_reg_idx = self.partial_regions.len();
+                    region_stack.push(scene_reg_idx);
+                    self.partial_regions.push(PartialRegion {
+                        bounds: r.bounds,
+                        scroll: r.scroll,
+                        order: min_new_order + r.rel_order,
+                        end_order: min_new_order + r.rel_end_order,
+                        start: self.paint_operations.len(),
+                        end: None,
+                    });
+                    self.paint_operations.push(PaintOperation::BeginPartial {
+                        bounds: r.bounds,
+                        scroll: r.scroll,
+                    });
+                }
+                CachedChunkEntry::EndPartial => {
+                    if let Some(scene_reg_idx) = region_stack.pop() {
+                        self.partial_regions[scene_reg_idx].end =
+                            Some(self.paint_operations.len());
+                    }
+                    self.paint_operations.push(PaintOperation::EndPartial);
+                }
+            }
+        }
+
+        if chunk.contains_partial {
+            self.partial_order_offset = self.max_order;
+        } else if !chunk.bounds.is_empty() {
+            self.primitive_bounds
+                .insert_with_order(chunk.bounds, new_max_order.saturating_sub(self.partial_order_offset));
+        }
+    }
+
     pub(crate) fn has_untranslatable_in_range(&self, range: Range<usize>) -> bool {
-        self.paint_operations[range].iter().any(|op| match op {
-            PaintOperation::BackdropBlur(_)
-            | PaintOperation::BeginPartial { .. }
-            | PaintOperation::EndPartial => true,
-            PaintOperation::Primitive(Primitive::Surface(_)) => true,
-            PaintOperation::Primitive(Primitive::MonochromeSprite(sprite)) => {
-                sprite.transformation != TransformationMatrix::unit()
+        fn op_untranslatable(op: &PaintOperation) -> bool {
+            match op {
+                PaintOperation::BackdropBlur(_)
+                | PaintOperation::BeginPartial { .. }
+                | PaintOperation::EndPartial => true,
+                PaintOperation::Primitive(Primitive::Surface(_)) => true,
+                PaintOperation::Primitive(Primitive::MonochromeSprite(sprite)) => {
+                    sprite.transformation != TransformationMatrix::unit()
+                }
+                PaintOperation::Primitive(Primitive::SubpixelSprite(sprite)) => {
+                    sprite.transformation != TransformationMatrix::unit()
+                }
+                PaintOperation::CachedSegment { chunk, segment, .. } => {
+                    chunk.segments[*segment].ops.iter().any(op_untranslatable)
+                }
+                PaintOperation::Primitive(_)
+                | PaintOperation::StartLayer(_)
+                | PaintOperation::EndLayer => false,
             }
-            PaintOperation::Primitive(Primitive::SubpixelSprite(sprite)) => {
-                sprite.transformation != TransformationMatrix::unit()
-            }
-            PaintOperation::Primitive(_)
-            | PaintOperation::StartLayer(_)
-            | PaintOperation::EndLayer => false,
-        })
+        }
+        self.paint_operations[range].iter().any(op_untranslatable)
     }
 
     pub fn replay(&mut self, range: Range<usize>, prev_scene: &Scene) {
@@ -246,6 +740,33 @@ impl Scene {
                     self.begin_scroll_region(*bounds, *scroll)
                 }
                 PaintOperation::EndPartial => self.end_partial_region(),
+                PaintOperation::CachedSegment { chunk, segment, .. } => {
+                    if translation.is_none() && self.layer_stack.is_empty() && !chunk.contains_partial && chunk.segments.len() == 1 {
+                        self.replay_cached_chunk(chunk);
+                    } else {
+                        for inner in &chunk.segments[*segment].ops {
+                            match inner {
+                                PaintOperation::Primitive(primitive) => {
+                                    let mut primitive = primitive.clone();
+                                    if let Some((delta, clip)) = translation {
+                                        translate_primitive(&mut primitive, delta, clip);
+                                    }
+                                    self.insert_primitive(primitive);
+                                }
+                                PaintOperation::StartLayer(bounds) => {
+                                    let mut bounds = *bounds;
+                                    if let Some((delta, clip)) = translation {
+                                        bounds.origin += delta;
+                                        bounds = bounds.intersect(&clip.bounds);
+                                    }
+                                    self.push_layer(bounds);
+                                }
+                                PaintOperation::EndLayer => self.pop_layer(),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -278,6 +799,10 @@ impl Scene {
             start: self.paint_operations.len(),
             end: None,
         });
+        self.open_partial_regions += 1;
+        if self.cached_span_depth > 0 {
+            self.cached_span_logical_len += 1;
+        }
         self.paint_operations
             .push(PaintOperation::BeginPartial { bounds, scroll });
     }
@@ -292,10 +817,14 @@ impl Scene {
         {
             region.end = Some(self.paint_operations.len());
             region.end_order = self.max_order + 1;
+            self.open_partial_regions = self.open_partial_regions.saturating_sub(1);
         }
         self.partial_order_offset = self.max_order;
         for (_, order) in &mut self.layer_stack {
             *order = self.partial_order_offset + 1;
+        }
+        if self.cached_span_depth > 0 {
+            self.cached_span_logical_len += 1;
         }
         self.paint_operations.push(PaintOperation::EndPartial);
     }
@@ -319,8 +848,84 @@ impl Scene {
         key: &mut PartialFrame,
     ) -> Option<(Bounds<ScaledPixels>, DrawOrder, Option<DrawOrder>)> {
         key.outside_reused = false;
-        if self.partial_regions.is_empty() || !self.surfaces.is_empty() {
+        key.overlay_only = false;
+        key.extra_dirty_regions.clear();
+        if !self.surfaces.is_empty() {
             return None;
+        }
+        // Overlay-only retained base when there are no partial_scroll regions
+        // but a backdrop blur sits over a static base (e.g. a modal over an editor).
+        if self.partial_regions.is_empty() {
+            let first_blur_order = self.backdrop_blurs.iter().map(|b| b.order).min()?;
+            if first_blur_order == 0 {
+                return None;
+            }
+            key.active_region_index = 0;
+            key.bounds = Bounds::default();
+            key.scroll = None;
+            key.moving.clear();
+            key.after.clear();
+            key.prefix_len = 0;
+            key.separate_overlay = true;
+            key.overlay_only = true;
+            key.region_summaries.clear();
+            let can_compare_outside = previous.is_some_and(|prev| {
+                prev.overlay_only && prev.separate_overlay && prev.region_summaries.is_empty()
+            });
+            let mut new_spans = smallvec::SmallVec::<[OutsideCachedSpan; 16]>::new();
+            let keep = |op: &PaintOperation, _idx: usize| match op {
+                PaintOperation::Primitive(p) => {
+                    PartialFrame::scroll_paint_order(p).0 < first_blur_order
+                }
+                PaintOperation::BackdropBlur(_) => false,
+                _ => true,
+            };
+            let keep_seg = |chunk: &CachedSceneChunk, seg_idx: usize, order_shift: DrawOrder, _idx: usize| {
+                let seg = &chunk.segments[seg_idx];
+                if order_shift.saturating_add(seg.max_rel_order) < first_blur_order {
+                    SegmentKeep::Keep
+                } else if order_shift.saturating_add(seg.min_rel_order) >= first_blur_order {
+                    SegmentKeep::Skip
+                } else {
+                    SegmentKeep::Expand
+                }
+            };
+            let span_safe = |span: &CachedSpan, _start: usize, _end: usize| {
+                !span.contains_blur && span.max_order < first_blur_order
+            };
+            let outside_matches = can_compare_outside
+                && previous.is_some_and(|prev| {
+                    match_outside_ops(
+                        &self.paint_operations,
+                        &self.cached_spans,
+                        &[],
+                        self.paint_operations.len(),
+                        &keep,
+                        &keep_seg,
+                        &span_safe,
+                        prev,
+                        &mut new_spans,
+                    )
+                });
+            if outside_matches {
+                key.outside_reused = true;
+                key.outside_cached_spans.clear();
+                key.outside_cached_spans.extend_from_slice(&new_spans);
+            } else {
+                key.outside_reused = false;
+                fill_outside_ops(
+                    &self.paint_operations,
+                    &self.cached_spans,
+                    &[],
+                    self.paint_operations.len(),
+                    &keep,
+                    &keep_seg,
+                    &span_safe,
+                    &mut key.outside,
+                    &mut key.outside_cached_spans,
+                );
+            }
+            return Some((Bounds::default(), 0, Some(first_blur_order)));
         }
         for region in &self.partial_regions {
             region.end?;
@@ -364,83 +969,287 @@ impl Scene {
             }
         }
 
+        let last_base_end = base_regions.last()?.end?;
+        let first_blur_entry = self.paint_operations[last_base_end + 1..]
+            .iter()
+            .enumerate()
+            .filter_map(|(offset, operation)| match operation {
+                PaintOperation::BackdropBlur(blur) => Some((last_base_end + 1 + offset, blur.order)),
+                _ => None,
+            })
+            .min_by_key(|&(_, order)| order);
+        let first_blur = first_blur_entry.map(|(_, order)| order);
+        let first_blur_idx = first_blur_entry.map(|(idx, _)| idx).unwrap_or(self.paint_operations.len());
+
+        let region_is_opaque: smallvec::SmallVec<[bool; 4]> = base_regions
+            .iter()
+            .map(|r| {
+                let end = r.end.unwrap_or(r.start + 1);
+                is_opaque_region_ops(r.bounds, &self.paint_operations[r.start + 1..end])
+            })
+            .collect();
+
+        let excluded_ranges: smallvec::SmallVec<[Range<usize>; 8]> = base_regions
+            .iter()
+            .map(|r| r.start..r.end.unwrap_or(r.start) + 1)
+            .collect();
+
+        let prev_bounds_match = previous.is_some_and(|prev| {
+            prev.region_summaries.len() == base_regions.len()
+                && prev
+                    .region_summaries
+                    .iter()
+                    .zip(base_regions)
+                    .all(|(prev_summary, region)| prev_summary.bounds == region.bounds)
+        });
+
+        // Fold suffix primitives strictly inside each opaque base region into that
+        // region's fingerprint when multiple base regions exist so switching active
+        // regions or concurrent updates remain sound without polluting `outside`.
+        let mut suffix_after_hashes: smallvec::SmallVec<[Option<FxHasher>; 4]> =
+            smallvec::SmallVec::new();
+        if base_regions.len() > 1 && first_blur.is_none() {
+            suffix_after_hashes.resize_with(base_regions.len(), || None);
+            let mut scene_idx = base_regions[0].end? + 1;
+            let mut excl_idx = 1;
+            let mut curr_span_idx = 0;
+            while scene_idx < self.paint_operations.len() {
+                if excl_idx < excluded_ranges.len() && scene_idx == excluded_ranges[excl_idx].start
+                {
+                    scene_idx = excluded_ranges[excl_idx].end;
+                    excl_idx += 1;
+                    continue;
+                }
+                let seg_end = excluded_ranges
+                    .get(excl_idx)
+                    .map_or(self.paint_operations.len(), |r| r.start);
+                while curr_span_idx < self.cached_spans.len()
+                    && self.cached_spans[curr_span_idx].range.end <= scene_idx
+                {
+                    curr_span_idx += 1;
+                }
+                if let Some(span) = self.cached_spans.get(curr_span_idx)
+                    && span.range.start <= scene_idx
+                {
+                    let hi = span.range.end.min(seg_end);
+                    let touches_opaque = base_regions.iter().enumerate().any(|(i, r)| {
+                        region_is_opaque[i]
+                            && r.end.is_some_and(|e| scene_idx > e)
+                            && span.bounds.intersects(&r.bounds)
+                    });
+                    if !touches_opaque {
+                        scene_idx = hi;
+                        continue;
+                    }
+                }
+                let op = &self.paint_operations[scene_idx];
+                match op {
+                    PaintOperation::Primitive(p) => {
+                        let b = p.scroll_bounds(ScaledPixels(0.));
+                        for (i, r) in base_regions.iter().enumerate() {
+                            if region_is_opaque[i]
+                                && r.end.is_some_and(|e| scene_idx > e)
+                                && b.intersect(&r.bounds) == b
+                            {
+                                let hasher =
+                                    suffix_after_hashes[i].get_or_insert_with(FxHasher::default);
+                                hash_paint_operation_without_order(hasher, op);
+                                break;
+                            }
+                        }
+                    }
+                    PaintOperation::CachedSegment { chunk, segment, .. } => {
+                        let seg = &chunk.segments[*segment];
+                        let may_touch = base_regions.iter().enumerate().any(|(i, r)| {
+                            region_is_opaque[i]
+                                && r.end.is_some_and(|e| scene_idx > e)
+                                && seg.scroll_bounds.intersects(&r.bounds)
+                        });
+                        if may_touch {
+                            for inner in &seg.ops {
+                                if let PaintOperation::Primitive(p) = inner {
+                                    let b = p.scroll_bounds(ScaledPixels(0.));
+                                    for (i, r) in base_regions.iter().enumerate() {
+                                        if region_is_opaque[i]
+                                            && r.end.is_some_and(|e| scene_idx > e)
+                                            && b.intersect(&r.bounds) == b
+                                        {
+                                            let hasher = suffix_after_hashes[i]
+                                                .get_or_insert_with(FxHasher::default);
+                                            hash_paint_operation_without_order(hasher, inner);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                scene_idx += 1;
+            }
+        }
+
         key.region_summaries.clear();
-        for region in base_regions {
+        for (index, region) in base_regions.iter().enumerate() {
             let end = region.end?;
-            let fingerprint =
-                region_fingerprint(region, &self.paint_operations[region.start + 1..end]);
+            let inner = region.start + 1..end;
+            let span_info = self.enclosing_cached_span(inner.clone());
+            let after_hash = suffix_after_hashes
+                .get(index)
+                .and_then(|h| h.as_ref().map(Hasher::finish))
+                .unwrap_or(0);
+            let reused_fp = if let Some((span_id, rel_start, span_len)) = span_info
+                && after_hash == 0
+                && prev_bounds_match
+                && let Some(prev_summary) = previous.and_then(|p| p.region_summaries.get(index))
+                && prev_summary.cached_span_id == span_id
+                && prev_summary.cached_span_rel_start == rel_start
+                && prev_summary.cached_span_len == span_len
+                && prev_summary.scroll == region.scroll
+                && prev_summary.bounds == region.bounds
+                && prev_summary.after_hash == 0
+            {
+                Some(prev_summary.fingerprint)
+            } else {
+                None
+            };
+            let fingerprint = reused_fp.unwrap_or_else(|| {
+                let base_fp = region_fingerprint(region, &self.paint_operations[inner]);
+                if after_hash == 0 {
+                    base_fp
+                } else {
+                    let mut h = FxHasher::default();
+                    base_fp.hash(&mut h);
+                    after_hash.hash(&mut h);
+                    h.finish()
+                }
+            });
+            let (cached_span_id, cached_span_rel_start, cached_span_len) =
+                span_info.unwrap_or((0, 0, 0));
             key.region_summaries.push(PartialRegionSummary {
                 bounds: region.bounds,
                 scroll: region.scroll,
                 fingerprint,
+                after_hash,
+                cached_span_id,
+                cached_span_rel_start,
+                cached_span_len,
             });
         }
 
+        let base_stationary = prev_bounds_match
+            && previous.is_some_and(|prev| {
+                prev.region_summaries
+                    .iter()
+                    .zip(&key.region_summaries)
+                    .all(|(p, c)| p.same_content(c))
+            });
+
         let selected_idx = if base_regions.len() == 1 {
             0
-        } else if let Some(prev) = previous
-            && prev.region_summaries.len() == key.region_summaries.len()
-            && prev
-                .region_summaries
-                .iter()
-                .zip(&key.region_summaries)
-                .all(|(prev_summary, curr_summary)| prev_summary.bounds == curr_summary.bounds)
-        {
-            let mut changed = None;
+        } else if prev_bounds_match && let Some(prev) = previous {
+            let mut changed = smallvec::SmallVec::<[usize; 4]>::new();
+            let mut scroll_changed = None;
             for (index, (prev_summary, curr_summary)) in prev
                 .region_summaries
                 .iter()
                 .zip(&key.region_summaries)
                 .enumerate()
             {
-                if prev_summary != curr_summary {
-                    if changed.is_some() {
+                if !prev_summary.same_content(curr_summary) {
+                    if changed.len() >= 4 {
                         return None;
                     }
-                    changed = Some(index);
+                    if prev_summary.scroll != curr_summary.scroll && scroll_changed.is_none() {
+                        scroll_changed = Some(index);
+                    }
+                    changed.push(index);
                 }
             }
-            changed.unwrap_or_else(|| prev.active_region_index.min(base_regions.len() - 1))
+            if changed.is_empty() {
+                prev.active_region_index.min(base_regions.len() - 1)
+            } else if changed.len() == 1 {
+                changed[0]
+            } else {
+                if first_blur.is_some() {
+                    return None;
+                }
+                for &idx in &changed {
+                    if !region_is_opaque[idx]
+                        || !region_clip_safe(&base_regions[idx], &self.paint_operations)
+                    {
+                        return None;
+                    }
+                }
+                let primary = if changed.contains(&prev.active_region_index)
+                    && prev.region_summaries[prev.active_region_index].scroll
+                        != key.region_summaries[prev.active_region_index].scroll
+                {
+                    prev.active_region_index
+                } else if let Some(idx) = scroll_changed {
+                    idx
+                } else if changed.contains(&prev.active_region_index) {
+                    prev.active_region_index
+                } else {
+                    changed[0]
+                };
+                for &idx in &changed {
+                    if idx != primary {
+                        key.extra_dirty_regions.push(base_regions[idx].bounds);
+                    }
+                }
+                primary
+            }
         } else {
             0
         };
 
         let region = &base_regions[selected_idx];
         let end = region.end?;
-        let suffix = &self.paint_operations[end + 1..];
-        let first_blur = suffix
-            .iter()
-            .filter_map(|operation| match operation {
-                PaintOperation::BackdropBlur(blur) => Some(blur.order),
-                _ => None,
-            })
-            .min();
-        // 正文后的固定栏若完全位于滚动区外，可以和正文留在同一纹理中。
-        // 这样第一道模糊就能直接读取已合成的底图。
+        // Use the first blur order when the base is stationary so the entire
+        // pre-blur base (including scrollbars) stays in `target` and enables
+        // `direct_blur`. When the base is actively scrolling and a suffix op
+        // intersects the scroll region, split at `region.end_order`.
         let overlay = first_blur.map(|order| {
-            let hits_scroll = suffix.iter().any(|operation| {
-                matches!(operation, PaintOperation::Primitive(p)
-                    if PartialFrame::scroll_paint_order(p).0 < order
-                        && p.scroll_bounds(ScaledPixels(0.)).intersects(&region.bounds.dilate(ScaledPixels(1.))))
+            if base_stationary {
+                return order;
+            }
+            let suffix = &self.paint_operations[end + 1..];
+            let dilated = region.bounds.dilate(ScaledPixels(1.));
+            let hits_scroll = suffix.iter().any(|operation| match operation {
+                PaintOperation::Primitive(p) => {
+                    PartialFrame::scroll_paint_order(p).0 < order
+                        && p.scroll_bounds(ScaledPixels(0.)).intersects(&dilated)
+                }
+                PaintOperation::CachedSegment {
+                    chunk,
+                    segment,
+                    order_shift,
+                } => {
+                    let seg = &chunk.segments[*segment];
+                    if order_shift.saturating_add(seg.min_rel_order) >= order
+                        || !seg.scroll_bounds.intersects(&dilated)
+                    {
+                        return false;
+                    }
+                    seg.ops.iter().any(|inner| {
+                        matches!(inner, PaintOperation::Primitive(p)
+                            if order_shift.saturating_add(PartialFrame::scroll_paint_order(p).0) < order
+                                && p.scroll_bounds(ScaledPixels(0.)).intersects(&dilated))
+                    })
+                }
+                _ => false,
             });
             if hits_scroll { region.end_order } else { order }
         });
-        if overlay.is_some() && region.scroll.is_none() {
+        let overlay_only = overlay.is_some() && base_stationary;
+        if overlay.is_some() && !overlay_only && region.scroll.is_none() {
             return None;
         }
         // A custom element that bypasses the viewport clip can affect pixels
         // retained outside the scissor, so fall back to a full frame.
-        if self.paint_operations[region.start + 1..end]
-            .iter()
-            .any(|operation| {
-                if let PaintOperation::Primitive(primitive) = operation {
-                    let clip = primitive.content_mask().bounds;
-                    clip.intersect(&region.bounds) != clip
-                } else {
-                    matches!(operation, PaintOperation::BackdropBlur(_))
-                }
-            })
-        {
+        if !region_clip_safe(region, &self.paint_operations) {
             return None;
         }
         key.active_region_index = selected_idx;
@@ -449,86 +1258,183 @@ impl Scene {
         key.moving.clear();
         key.after.clear();
         if region.scroll.is_some() {
-            key.moving.extend(
-                self.paint_operations[region.start + 1..end]
-                    .iter()
-                    .filter_map(|operation| {
-                        if let PaintOperation::Primitive(primitive) = operation {
-                            Some(primitive.clone())
-                        } else {
-                            None
-                        }
-                    }),
-            );
-        }
-        if region.scroll.is_some() && overlay.is_none() {
-            key.after.extend(
-                self.paint_operations[end + 1..]
-                    .iter()
-                    .filter_map(|operation| match operation {
-                        PaintOperation::Primitive(primitive)
-                            if primitive
-                                .scroll_bounds(ScaledPixels(0.))
-                                .intersects(&region.bounds) =>
-                        {
-                            Some(primitive.clone())
-                        }
-                        _ => None,
-                    }),
-            );
-        }
-        let opaque = key.opaque_scroll_background(region.bounds);
-        key.prefix_len = region.start;
-        key.separate_overlay = overlay.is_some();
-
-        let prefix_ops = self.paint_operations[..region.start].iter();
-        let suffix_ops = suffix.iter().filter(move |operation| {
-            if let Some(order) = overlay {
-                matches!(operation, PaintOperation::Primitive(p)
-                    if PartialFrame::scroll_paint_order(p).0 < order)
-            } else {
-                // Suffix draws fully inside an opaque scroll region are compared
-                // with its moving paints. They cannot invalidate retained pixels outside.
-                !opaque
-                    || !matches!(operation, PaintOperation::Primitive(p)
-                        if p.scroll_bounds(ScaledPixels(0.)).intersect(&region.bounds)
-                            == p.scroll_bounds(ScaledPixels(0.)))
-            }
-        });
-
-        let can_compare_outside = previous.is_some_and(|prev| {
-            prev.active_region_index == key.active_region_index
-                && prev.bounds == key.bounds
-                && prev.prefix_len == key.prefix_len
-                && prev.separate_overlay == key.separate_overlay
-                && prev.scroll.is_some() == key.scroll.is_some()
-        });
-        let outside_matches = can_compare_outside
-            && previous.is_some_and(|prev| {
-                let mut actual = prefix_ops.clone().chain(suffix_ops.clone());
-                let mut expected = prev.outside.iter();
-                loop {
-                    match (actual.next(), expected.next()) {
-                        (Some(left), Some(right)) => {
-                            if !left.eq_without_order(right) {
-                                return false;
+            for operation in &self.paint_operations[region.start + 1..end] {
+                match operation {
+                    PaintOperation::Primitive(primitive) => key.moving.push(primitive.clone()),
+                    PaintOperation::CachedSegment {
+                        chunk,
+                        segment,
+                        order_shift,
+                    } => {
+                        for inner in &chunk.segments[*segment].ops {
+                            if let PaintOperation::Primitive(primitive) = inner {
+                                let mut shifted = primitive.clone();
+                                shift_primitive_order_add(&mut shifted, *order_shift);
+                                key.moving.push(shifted);
                             }
                         }
-                        (None, None) => return true,
-                        _ => return false,
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if region.scroll.is_some() && overlay.is_none() {
+            for operation in &self.paint_operations[end + 1..] {
+                match operation {
+                    PaintOperation::Primitive(primitive)
+                        if primitive
+                            .scroll_bounds(ScaledPixels(0.))
+                            .intersects(&region.bounds) =>
+                    {
+                        key.after.push(primitive.clone());
+                    }
+                    PaintOperation::CachedSegment {
+                        chunk,
+                        segment,
+                        order_shift,
+                    } => {
+                        let seg = &chunk.segments[*segment];
+                        if seg.scroll_bounds.intersects(&region.bounds) {
+                            for inner in &seg.ops {
+                                if let PaintOperation::Primitive(primitive) = inner
+                                    && primitive
+                                        .scroll_bounds(ScaledPixels(0.))
+                                        .intersects(&region.bounds)
+                                {
+                                    let mut shifted = primitive.clone();
+                                    shift_primitive_order_add(&mut shifted, *order_shift);
+                                    key.after.push(shifted);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        key.prefix_len = self.paint_operations[..base_regions[0].start]
+            .iter()
+            .map(op_logical_len)
+            .sum();
+        key.separate_overlay = overlay.is_some();
+        key.overlay_only = overlay_only;
+
+        let keep = |operation: &PaintOperation, scene_idx: usize| {
+            if let Some(order) = overlay {
+                if scene_idx < base_regions[0].start {
+                    true
+                } else {
+                    match operation {
+                        PaintOperation::Primitive(p) => {
+                            PartialFrame::scroll_paint_order(p).0 < order
+                        }
+                        PaintOperation::StartLayer(_) | PaintOperation::EndLayer => {
+                            scene_idx < first_blur_idx
+                        }
+                        _ => false,
                     }
                 }
+            } else {
+                // Suffix draws fully inside an opaque scroll region are compared
+                // with its moving/after fingerprint. They cannot invalidate retained pixels outside.
+                !matches!(operation, PaintOperation::Primitive(p)
+                    if base_regions.iter().enumerate().any(|(i, r)| {
+                        region_is_opaque[i]
+                            && r.end.is_some_and(|e| scene_idx > e)
+                            && p.scroll_bounds(ScaledPixels(0.)).intersect(&r.bounds)
+                                == p.scroll_bounds(ScaledPixels(0.))
+                    }))
+            }
+        };
+        let keep_seg = |chunk: &CachedSceneChunk,
+                        seg_idx: usize,
+                        order_shift: DrawOrder,
+                        scene_idx: usize| {
+            let seg = &chunk.segments[seg_idx];
+            if let Some(order) = overlay {
+                if scene_idx < base_regions[0].start {
+                    SegmentKeep::Keep
+                } else if order_shift.saturating_add(seg.max_rel_order) < order
+                    && scene_idx < first_blur_idx
+                {
+                    SegmentKeep::Keep
+                } else if order_shift.saturating_add(seg.min_rel_order) >= order {
+                    SegmentKeep::Skip
+                } else {
+                    SegmentKeep::Expand
+                }
+            } else {
+                let touches_opaque = base_regions.iter().enumerate().any(|(i, r)| {
+                    region_is_opaque[i]
+                        && r.end.is_some_and(|e| scene_idx > e)
+                        && seg.scroll_bounds.intersects(&r.bounds)
+                });
+                if touches_opaque {
+                    SegmentKeep::Expand
+                } else {
+                    SegmentKeep::Keep
+                }
+            }
+        };
+        let span_safe = |span: &CachedSpan, start: usize, end: usize| {
+            if let Some(order) = overlay {
+                if start < base_regions[0].start {
+                    true
+                } else {
+                    end <= first_blur_idx && !span.contains_blur && span.max_order < order
+                }
+            } else {
+                !base_regions.iter().enumerate().any(|(i, r)| {
+                    region_is_opaque[i]
+                        && r.end.is_some_and(|e| start > e)
+                        && span.bounds.intersects(&r.bounds)
+                })
+            }
+        };
+
+        let can_compare_outside = previous.is_some_and(|prev| {
+            prev.prefix_len == key.prefix_len
+                && prev.separate_overlay == key.separate_overlay
+                && prev.overlay_only == key.overlay_only
+                && prev.region_summaries.len() == key.region_summaries.len()
+                && prev
+                    .region_summaries
+                    .iter()
+                    .zip(&key.region_summaries)
+                    .all(|(p, c)| p.bounds == c.bounds)
+        });
+        let mut new_spans = smallvec::SmallVec::<[OutsideCachedSpan; 16]>::new();
+        let outside_matches = can_compare_outside
+            && previous.is_some_and(|prev| {
+                match_outside_ops(
+                    &self.paint_operations,
+                    &self.cached_spans,
+                    &excluded_ranges,
+                    self.paint_operations.len(),
+                    &keep,
+                    &keep_seg,
+                    &span_safe,
+                    prev,
+                    &mut new_spans,
+                )
             });
 
         if outside_matches {
             key.outside_reused = true;
+            key.outside_cached_spans.clear();
+            key.outside_cached_spans.extend_from_slice(&new_spans);
         } else {
             key.outside_reused = false;
-            key.outside.clear();
-            key.outside.extend(
-                prefix_ops
-                    .chain(suffix_ops)
-                    .map(PaintOperation::without_order),
+            fill_outside_ops(
+                &self.paint_operations,
+                &self.cached_spans,
+                &excluded_ranges,
+                self.paint_operations.len(),
+                &keep,
+                &keep_seg,
+                &span_safe,
+                &mut key.outside,
+                &mut key.outside_cached_spans,
             );
         }
         Some((region.bounds, region.order, overlay))
@@ -753,7 +1659,49 @@ pub(crate) enum PrimitiveKind {
     Surface,
 }
 
-#[derive(Clone, PartialEq)]
+pub(crate) struct CachedSceneChunk {
+    bounds: Bounds<ScaledPixels>,
+    order_span: DrawOrder,
+    contains_partial: bool,
+    raw_op_len: usize,
+    shadows: Vec<Shadow>,
+    quads: Vec<Quad>,
+    paths: Vec<Path<ScaledPixels>>,
+    underlines: Vec<Underline>,
+    monochrome_sprites: Vec<MonochromeSprite>,
+    subpixel_sprites: Vec<SubpixelSprite>,
+    polychrome_sprites: Vec<PolychromeSprite>,
+    pub(crate) segments: Vec<CachedChunkSegment>,
+    partial_regions: Vec<CachedChunkPartialRegion>,
+    op_layout: Vec<CachedChunkEntry>,
+}
+
+pub(crate) struct CachedChunkSegment {
+    ops: Vec<PaintOperation>,
+    raw_op_len: usize,
+    pub(crate) bounds: Bounds<ScaledPixels>,
+    scroll_bounds: Bounds<ScaledPixels>,
+    clip_union: Bounds<ScaledPixels>,
+    atlas_tiles: Vec<AtlasTile>,
+    min_rel_order: DrawOrder,
+    max_rel_order: DrawOrder,
+}
+
+struct CachedChunkPartialRegion {
+    bounds: Bounds<ScaledPixels>,
+    scroll: Option<ScaledPixels>,
+    rel_order: DrawOrder,
+    rel_end_order: DrawOrder,
+}
+
+#[derive(Clone, Copy)]
+enum CachedChunkEntry {
+    Segment(usize),
+    BeginPartial(usize),
+    EndPartial,
+}
+
+#[derive(Clone)]
 pub(crate) enum PaintOperation {
     Primitive(Primitive),
     BackdropBlur(BackdropBlur),
@@ -764,6 +1712,124 @@ pub(crate) enum PaintOperation {
         scroll: Option<ScaledPixels>,
     },
     EndPartial,
+    CachedSegment {
+        chunk: Arc<CachedSceneChunk>,
+        segment: usize,
+        order_shift: DrawOrder,
+    },
+}
+
+impl PartialEq for PaintOperation {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Primitive(a), Self::Primitive(b)) => a == b,
+            (Self::BackdropBlur(a), Self::BackdropBlur(b)) => a == b,
+            (Self::StartLayer(a), Self::StartLayer(b)) => a == b,
+            (Self::EndLayer, Self::EndLayer) => true,
+            (
+                Self::BeginPartial {
+                    bounds: ab,
+                    scroll: asc,
+                },
+                Self::BeginPartial {
+                    bounds: bb,
+                    scroll: bsc,
+                },
+            ) => ab == bb && asc == bsc,
+            (Self::EndPartial, Self::EndPartial) => true,
+            (
+                Self::CachedSegment {
+                    chunk: a,
+                    segment: as_,
+                    order_shift: ao,
+                },
+                Self::CachedSegment {
+                    chunk: b,
+                    segment: bs,
+                    order_shift: bo,
+                },
+            ) => {
+                ao == bo
+                    && ((Arc::ptr_eq(a, b) && as_ == bs)
+                        || a.segments[*as_].ops == b.segments[*bs].ops)
+            }
+            _ => false,
+        }
+    }
+}
+
+fn op_logical_len(op: &PaintOperation) -> usize {
+    match op {
+        PaintOperation::CachedSegment { chunk, segment, .. } => chunk.segments[*segment].raw_op_len,
+        _ => 1,
+    }
+}
+
+fn union_non_empty(a: Bounds<ScaledPixels>, b: Bounds<ScaledPixels>) -> Bounds<ScaledPixels> {
+    if a.is_empty() {
+        b
+    } else if b.is_empty() {
+        a
+    } else {
+        a.union(&b)
+    }
+}
+
+fn primitive_order(primitive: &Primitive) -> Option<DrawOrder> {
+    match primitive {
+        Primitive::Shadow(p) => Some(p.order),
+        Primitive::Quad(p) => Some(p.order),
+        Primitive::Path(p) => Some(p.order),
+        Primitive::Underline(p) => Some(p.order),
+        Primitive::MonochromeSprite(p) => Some(p.order),
+        Primitive::SubpixelSprite(p) => Some(p.order),
+        Primitive::PolychromeSprite(p) => Some(p.order),
+        Primitive::Surface(_) => None,
+    }
+}
+
+fn shift_primitive_order_add(primitive: &mut Primitive, delta: DrawOrder) {
+    match primitive {
+        Primitive::Shadow(p) => p.order = p.order.saturating_add(delta),
+        Primitive::Quad(p) => p.order = p.order.saturating_add(delta),
+        Primitive::Path(p) => p.order = p.order.saturating_add(delta),
+        Primitive::Underline(p) => p.order = p.order.saturating_add(delta),
+        Primitive::MonochromeSprite(p) => p.order = p.order.saturating_add(delta),
+        Primitive::SubpixelSprite(p) => p.order = p.order.saturating_add(delta),
+        Primitive::PolychromeSprite(p) => p.order = p.order.saturating_add(delta),
+        Primitive::Surface(_) => {}
+    }
+}
+
+fn shift_primitive_order_sub(primitive: &mut Primitive, delta: DrawOrder) {
+    match primitive {
+        Primitive::Shadow(p) => p.order = p.order.saturating_sub(delta),
+        Primitive::Quad(p) => p.order = p.order.saturating_sub(delta),
+        Primitive::Path(p) => p.order = p.order.saturating_sub(delta),
+        Primitive::Underline(p) => p.order = p.order.saturating_sub(delta),
+        Primitive::MonochromeSprite(p) => p.order = p.order.saturating_sub(delta),
+        Primitive::SubpixelSprite(p) => p.order = p.order.saturating_sub(delta),
+        Primitive::PolychromeSprite(p) => p.order = p.order.saturating_sub(delta),
+        Primitive::Surface(_) => {}
+    }
+}
+
+enum EitherTiles<'a> {
+    Empty,
+    One(Option<AtlasTile>),
+    Slice(slice::Iter<'a, AtlasTile>),
+}
+
+impl Iterator for EitherTiles<'_> {
+    type Item = AtlasTile;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Empty => None,
+            Self::One(tile) => tile.take(),
+            Self::Slice(iter) => iter.next().copied(),
+        }
+    }
 }
 
 struct PartialRegion {
@@ -775,11 +1841,41 @@ struct PartialRegion {
     end: Option<usize>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct CachedSpan {
+    range: Range<usize>,
+    content_id: u64,
+    max_order: DrawOrder,
+    bounds: Bounds<ScaledPixels>,
+    contains_blur: bool,
+    logical_len: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OutsideCachedSpan {
+    outside_range: Range<usize>,
+    content_id: u64,
+    rel_logical_start: usize,
+    logical_len: usize,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct PartialRegionSummary {
     bounds: Bounds<ScaledPixels>,
     scroll: Option<ScaledPixels>,
     fingerprint: u64,
+    after_hash: u64,
+    cached_span_id: u64,
+    cached_span_rel_start: usize,
+    cached_span_len: usize,
+}
+
+impl PartialRegionSummary {
+    fn same_content(&self, other: &Self) -> bool {
+        self.bounds == other.bounds
+            && self.scroll == other.scroll
+            && self.fingerprint == other.fingerprint
+    }
 }
 
 #[doc(hidden)]
@@ -792,8 +1888,11 @@ pub struct PartialFrame {
     after: Vec<Primitive>,
     prefix_len: usize,
     separate_overlay: bool,
+    overlay_only: bool,
     outside_reused: bool,
+    extra_dirty_regions: smallvec::SmallVec<[Bounds<ScaledPixels>; 3]>,
     region_summaries: Vec<PartialRegionSummary>,
+    outside_cached_spans: Vec<OutsideCachedSpan>,
     outside: Vec<PaintOperation>,
 }
 
@@ -803,7 +1902,14 @@ impl PartialEq for PartialFrame {
             && self.bounds == other.bounds
             && self.prefix_len == other.prefix_len
             && self.separate_overlay == other.separate_overlay
+            && self.overlay_only == other.overlay_only
             && self.scroll.is_some() == other.scroll.is_some()
+            && self.region_summaries.len() == other.region_summaries.len()
+            && self
+                .region_summaries
+                .iter()
+                .zip(&other.region_summaries)
+                .all(|(a, b)| a.bounds == b.bounds)
             && (other.outside_reused || self.outside_reused || self.outside == other.outside)
     }
 }
@@ -817,6 +1923,16 @@ impl PartialFrame {
     #[doc(hidden)]
     pub fn outside_reused(&self) -> bool {
         self.outside_reused
+    }
+
+    #[doc(hidden)]
+    pub fn overlay_only(&self) -> bool {
+        self.overlay_only
+    }
+
+    #[doc(hidden)]
+    pub fn extra_dirty_regions(&self) -> &[Bounds<ScaledPixels>] {
+        &self.extra_dirty_regions
     }
 
     #[doc(hidden)]
@@ -872,11 +1988,20 @@ impl PartialFrame {
     /// Atlas tiles referenced by the pixels retained outside the region.
     #[doc(hidden)]
     pub fn atlas_tiles(&self) -> impl Iterator<Item = AtlasTile> + '_ {
-        self.outside.iter().filter_map(|operation| match operation {
-            PaintOperation::Primitive(Primitive::MonochromeSprite(item)) => Some(item.tile),
-            PaintOperation::Primitive(Primitive::SubpixelSprite(item)) => Some(item.tile),
-            PaintOperation::Primitive(Primitive::PolychromeSprite(item)) => Some(item.tile),
-            _ => None,
+        self.outside.iter().flat_map(|operation| match operation {
+            PaintOperation::Primitive(Primitive::MonochromeSprite(item)) => {
+                EitherTiles::One(Some(item.tile))
+            }
+            PaintOperation::Primitive(Primitive::SubpixelSprite(item)) => {
+                EitherTiles::One(Some(item.tile))
+            }
+            PaintOperation::Primitive(Primitive::PolychromeSprite(item)) => {
+                EitherTiles::One(Some(item.tile))
+            }
+            PaintOperation::CachedSegment { chunk, segment, .. } => {
+                EitherTiles::Slice(chunk.segments[*segment].atlas_tiles.iter())
+            }
+            _ => EitherTiles::Empty,
         })
     }
 }
@@ -1078,17 +2203,363 @@ fn hash_paint_operation_without_order(state: &mut impl Hasher, operation: &Paint
         PaintOperation::EndPartial => {
             5u8.hash(state);
         }
+        PaintOperation::CachedSegment { chunk, segment, .. } => {
+            for inner in &chunk.segments[*segment].ops {
+                hash_paint_operation_without_order(state, inner);
+            }
+        }
+    }
+}
+
+fn is_opaque_region_ops(region: Bounds<ScaledPixels>, ops: &[PaintOperation]) -> bool {
+    let first = ops.iter().find_map(|op| match op {
+        PaintOperation::Primitive(p) => Some(p),
+        PaintOperation::CachedSegment { chunk, segment, .. } => {
+            chunk.segments[*segment].ops.iter().find_map(|inner| match inner {
+                PaintOperation::Primitive(p) => Some(p),
+                _ => None,
+            })
+        }
+        _ => None,
+    });
+    first.is_some_and(|p| {
+        matches!(p, Primitive::Quad(quad)
+            if quad.bounds.intersect(&region) == region
+                && quad.content_mask.bounds.intersect(&region) == region
+                && quad.background.as_solid().is_some_and(|color| color.is_opaque())
+                && quad.corner_radii == Corners::default()
+                && quad.border_widths == Edges::default())
+    })
+}
+
+fn region_clip_safe(region: &PartialRegion, paint_operations: &[PaintOperation]) -> bool {
+    let Some(end) = region.end else {
+        return false;
+    };
+    !paint_operations[region.start + 1..end]
+        .iter()
+        .any(|operation| match operation {
+            PaintOperation::Primitive(primitive) => {
+                let clip = primitive.content_mask().bounds;
+                clip.intersect(&region.bounds) != clip
+            }
+            PaintOperation::CachedSegment { chunk, segment, .. } => {
+                let clip = chunk.segments[*segment].clip_union;
+                !clip.is_empty() && clip.intersect(&region.bounds) != clip
+            }
+            PaintOperation::BackdropBlur(_) => true,
+            _ => false,
+        })
+}
+
+enum SegmentKeep {
+    Keep,
+    Skip,
+    Expand,
+}
+
+fn match_op_against_outside(
+    op: &PaintOperation,
+    outside: &[PaintOperation],
+    out_cursor: &mut usize,
+) -> bool {
+    match op {
+        PaintOperation::CachedSegment { chunk, segment, .. } => {
+            let Some(expected) = outside.get(*out_cursor) else {
+                return false;
+            };
+            if matches!(expected, PaintOperation::CachedSegment { .. }) {
+                if !op.eq_without_order(expected) {
+                    return false;
+                }
+                *out_cursor += 1;
+                true
+            } else {
+                for inner in &chunk.segments[*segment].ops {
+                    let Some(expected) = outside.get(*out_cursor) else {
+                        return false;
+                    };
+                    if !inner.eq_without_order(expected) {
+                        return false;
+                    }
+                    *out_cursor += 1;
+                }
+                true
+            }
+        }
+        _ => {
+            let Some(expected) = outside.get(*out_cursor) else {
+                return false;
+            };
+            if !op.eq_without_order(expected) {
+                return false;
+            }
+            *out_cursor += 1;
+            true
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn match_outside_ops(
+    paint_operations: &[PaintOperation],
+    cached_spans: &[CachedSpan],
+    excluded_ranges: &[Range<usize>],
+    max_idx: usize,
+    keep: &impl Fn(&PaintOperation, usize) -> bool,
+    keep_seg: &impl Fn(&CachedSceneChunk, usize, DrawOrder, usize) -> SegmentKeep,
+    span_safe: &impl Fn(&CachedSpan, usize, usize) -> bool,
+    prev: &PartialFrame,
+    new_spans: &mut smallvec::SmallVec<[OutsideCachedSpan; 16]>,
+) -> bool {
+    new_spans.clear();
+    let mut scene_idx = 0;
+    let mut excl_idx = 0;
+    let mut curr_span_idx = 0;
+    let mut prev_span_idx = 0;
+    let mut out_cursor = 0;
+
+    while scene_idx < max_idx {
+        if excl_idx < excluded_ranges.len() && scene_idx == excluded_ranges[excl_idx].start {
+            scene_idx = excluded_ranges[excl_idx].end;
+            excl_idx += 1;
+            continue;
+        }
+        let seg_end = excluded_ranges
+            .get(excl_idx)
+            .map_or(max_idx, |r| r.start.min(max_idx));
+        while curr_span_idx < cached_spans.len()
+            && cached_spans[curr_span_idx].range.end <= scene_idx
+        {
+            curr_span_idx += 1;
+        }
+        if let Some(span) = cached_spans.get(curr_span_idx)
+            && span.range.start <= scene_idx
+        {
+            let hi = span.range.end.min(seg_end);
+            if span_safe(span, scene_idx, hi) {
+                let (rel_logical_start, logical_len) = if span.range.len() == span.logical_len {
+                    (scene_idx - span.range.start, hi - scene_idx)
+                } else {
+                    (
+                        paint_operations[span.range.start..scene_idx]
+                            .iter()
+                            .map(op_logical_len)
+                            .sum(),
+                        paint_operations[scene_idx..hi]
+                            .iter()
+                            .map(op_logical_len)
+                            .sum(),
+                    )
+                };
+                while prev_span_idx < prev.outside_cached_spans.len()
+                    && prev.outside_cached_spans[prev_span_idx].outside_range.end <= out_cursor
+                {
+                    prev_span_idx += 1;
+                }
+                if let Some(prev_span) = prev.outside_cached_spans.get(prev_span_idx)
+                    && prev_span.outside_range.start <= out_cursor
+                    && prev_span.content_id == span.content_id
+                {
+                    if prev_span.outside_range.start == out_cursor
+                        && prev_span.rel_logical_start == rel_logical_start
+                        && prev_span.logical_len == logical_len
+                    {
+                        let range_len = prev_span.outside_range.len();
+                        new_spans.push(OutsideCachedSpan {
+                            outside_range: out_cursor..out_cursor + range_len,
+                            content_id: span.content_id,
+                            rel_logical_start,
+                            logical_len,
+                        });
+                        out_cursor += range_len;
+                        scene_idx = hi;
+                        continue;
+                    }
+                    if prev_span.outside_range.len() == prev_span.logical_len {
+                        let prev_offset = out_cursor - prev_span.outside_range.start;
+                        let prev_remaining = prev_span.outside_range.end - out_cursor;
+                        if prev_span.rel_logical_start + prev_offset == rel_logical_start
+                            && prev_remaining >= logical_len
+                        {
+                            new_spans.push(OutsideCachedSpan {
+                                outside_range: out_cursor..out_cursor + logical_len,
+                                content_id: span.content_id,
+                                rel_logical_start,
+                                logical_len,
+                            });
+                            out_cursor += logical_len;
+                            scene_idx = hi;
+                            continue;
+                        }
+                    }
+                }
+                // Content ID didn't match previous frame: compare ops one by one,
+                // still recording this span if everything matches so the next frame hits O(1).
+                let span_out_start = out_cursor;
+                for op in &paint_operations[scene_idx..hi] {
+                    if !match_op_against_outside(op, &prev.outside, &mut out_cursor) {
+                        return false;
+                    }
+                }
+                new_spans.push(OutsideCachedSpan {
+                    outside_range: span_out_start..out_cursor,
+                    content_id: span.content_id,
+                    rel_logical_start,
+                    logical_len,
+                });
+                scene_idx = hi;
+                continue;
+            }
+        }
+        let op = &paint_operations[scene_idx];
+        match op {
+            PaintOperation::CachedSegment {
+                chunk,
+                segment,
+                order_shift,
+            } => match keep_seg(chunk, *segment, *order_shift, scene_idx) {
+                SegmentKeep::Keep => {
+                    if !match_op_against_outside(op, &prev.outside, &mut out_cursor) {
+                        return false;
+                    }
+                }
+                SegmentKeep::Skip => {}
+                SegmentKeep::Expand => {
+                    for inner in &chunk.segments[*segment].ops {
+                        let mut shifted = inner.clone();
+                        if let PaintOperation::Primitive(p) = &mut shifted {
+                            shift_primitive_order_add(p, *order_shift);
+                        }
+                        if keep(&shifted, scene_idx)
+                            && !match_op_against_outside(inner, &prev.outside, &mut out_cursor)
+                        {
+                            return false;
+                        }
+                    }
+                }
+            },
+            _ => {
+                if keep(op, scene_idx)
+                    && !match_op_against_outside(op, &prev.outside, &mut out_cursor)
+                {
+                    return false;
+                }
+            }
+        }
+        scene_idx += 1;
+    }
+    out_cursor == prev.outside.len()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_outside_ops(
+    paint_operations: &[PaintOperation],
+    cached_spans: &[CachedSpan],
+    excluded_ranges: &[Range<usize>],
+    max_idx: usize,
+    keep: &impl Fn(&PaintOperation, usize) -> bool,
+    keep_seg: &impl Fn(&CachedSceneChunk, usize, DrawOrder, usize) -> SegmentKeep,
+    span_safe: &impl Fn(&CachedSpan, usize, usize) -> bool,
+    outside: &mut Vec<PaintOperation>,
+    outside_cached_spans: &mut Vec<OutsideCachedSpan>,
+) {
+    outside.clear();
+    outside_cached_spans.clear();
+    let mut scene_idx = 0;
+    let mut excl_idx = 0;
+    let mut curr_span_idx = 0;
+    while scene_idx < max_idx {
+        if excl_idx < excluded_ranges.len() && scene_idx == excluded_ranges[excl_idx].start {
+            scene_idx = excluded_ranges[excl_idx].end;
+            excl_idx += 1;
+            continue;
+        }
+        let seg_end = excluded_ranges
+            .get(excl_idx)
+            .map_or(max_idx, |r| r.start.min(max_idx));
+        while curr_span_idx < cached_spans.len()
+            && cached_spans[curr_span_idx].range.end <= scene_idx
+        {
+            curr_span_idx += 1;
+        }
+        if let Some(span) = cached_spans.get(curr_span_idx)
+            && span.range.start <= scene_idx
+        {
+            let hi = span.range.end.min(seg_end);
+            if span_safe(span, scene_idx, hi) {
+                let (rel_logical_start, logical_len) = if span.range.len() == span.logical_len {
+                    (scene_idx - span.range.start, hi - scene_idx)
+                } else {
+                    (
+                        paint_operations[span.range.start..scene_idx]
+                            .iter()
+                            .map(op_logical_len)
+                            .sum(),
+                        paint_operations[scene_idx..hi]
+                            .iter()
+                            .map(op_logical_len)
+                            .sum(),
+                    )
+                };
+                let out_start = outside.len();
+                outside.extend(
+                    paint_operations[scene_idx..hi]
+                        .iter()
+                        .map(PaintOperation::without_order),
+                );
+                outside_cached_spans.push(OutsideCachedSpan {
+                    outside_range: out_start..outside.len(),
+                    content_id: span.content_id,
+                    rel_logical_start,
+                    logical_len,
+                });
+                scene_idx = hi;
+                continue;
+            }
+        }
+        let op = &paint_operations[scene_idx];
+        match op {
+            PaintOperation::CachedSegment {
+                chunk,
+                segment,
+                order_shift,
+            } => match keep_seg(chunk, *segment, *order_shift, scene_idx) {
+                SegmentKeep::Keep => {
+                    outside.push(op.without_order());
+                }
+                SegmentKeep::Skip => {}
+                SegmentKeep::Expand => {
+                    for inner in &chunk.segments[*segment].ops {
+                        let mut shifted = inner.clone();
+                        if let PaintOperation::Primitive(p) = &mut shifted {
+                            shift_primitive_order_add(p, *order_shift);
+                        }
+                        if keep(&shifted, scene_idx) {
+                            outside.push(inner.without_order());
+                        }
+                    }
+                }
+            },
+            _ => {
+                if keep(op, scene_idx) {
+                    outside.push(op.without_order());
+                }
+            }
+        }
+        scene_idx += 1;
     }
 }
 
 fn region_fingerprint(region: &PartialRegion, operations: &[PaintOperation]) -> u64 {
-    let mut hasher = DefaultHasher::new();
+    let mut hasher = FxHasher::default();
     hash_bounds_scaled(&mut hasher, region.bounds);
     region.scroll.is_some().hash(&mut hasher);
     if let Some(scroll) = region.scroll {
         hash_scaled_pixels(&mut hasher, scroll);
     }
-    operations.len().hash(&mut hasher);
+    let logical_len: usize = operations.iter().map(op_logical_len).sum();
+    logical_len.hash(&mut hasher);
     for operation in operations {
         hash_paint_operation_without_order(&mut hasher, operation);
     }
@@ -1113,6 +2584,7 @@ impl PaintOperation {
                 Primitive::Surface(_) => unreachable!("surface frames cannot be reused"),
             },
             Self::BackdropBlur(blur) => blur.order = 0,
+            Self::CachedSegment { order_shift, .. } => *order_shift = 0,
             _ => {}
         }
         operation
@@ -1142,6 +2614,29 @@ impl PaintOperation {
                 },
             ) => left_bounds == right_bounds && left_scroll == right_scroll,
             (Self::EndPartial, Self::EndPartial) => true,
+            (
+                Self::CachedSegment {
+                    chunk: left_chunk,
+                    segment: left_seg,
+                    ..
+                },
+                Self::CachedSegment {
+                    chunk: right_chunk,
+                    segment: right_seg,
+                    ..
+                },
+            ) => {
+                if Arc::ptr_eq(left_chunk, right_chunk) && left_seg == right_seg {
+                    return true;
+                }
+                let lops = &left_chunk.segments[*left_seg].ops;
+                let rops = &right_chunk.segments[*right_seg].ops;
+                lops.len() == rops.len()
+                    && lops
+                        .iter()
+                        .zip(rops)
+                        .all(|(l, r)| l.eq_without_order(r))
+            }
             _ => false,
         }
     }
@@ -2224,5 +3719,221 @@ impl PathVertex<Pixels> {
             st_position: self.st_position,
             content_mask: self.content_mask.scale(factor),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BorderStyle, Quad, Size, rgb, size};
+
+    fn test_bounds(x: f32, y: f32, w: f32, h: f32) -> Bounds<ScaledPixels> {
+        Bounds::new(
+            point(ScaledPixels(x), ScaledPixels(y)),
+            size(ScaledPixels(w), ScaledPixels(h)),
+        )
+    }
+
+    fn solid_quad(bounds: Bounds<ScaledPixels>, hex: u32) -> Quad {
+        let color: Hsla = rgb(hex).into();
+        Quad {
+            order: 0,
+            border_style: BorderStyle::Solid,
+            bounds,
+            content_mask: ContentMask { bounds },
+            background: color.into(),
+            border_color: color,
+            corner_radii: Corners::default(),
+            border_widths: Edges::default(),
+        }
+    }
+
+    #[test]
+    fn cached_span_tracks_top_level_and_skips_chained_outside_comparisons() {
+        let screen = test_bounds(0., 0., 400., 300.);
+        let region = test_bounds(10., 40., 180., 220.);
+        let make_scene = |offset: f32, chrome_id: u64, region_id: u64| {
+            let mut scene = Scene::default();
+            let s0 = scene.enter_cached_span();
+            scene.insert_primitive(solid_quad(screen, 0x10141c));
+            scene.insert_primitive(solid_quad(test_bounds(0., 0., 400., 30.), 0x202634));
+            scene.exit_cached_span(s0, chrome_id);
+
+            let s1 = scene.enter_cached_span();
+            scene.begin_scroll_region(region, Some(ScaledPixels(offset)));
+            scene.insert_primitive(solid_quad(region, 0x181c26));
+            let mut row = solid_quad(test_bounds(20., 50. + offset, 120., 16.), 0x3b82f6);
+            row.content_mask = ContentMask { bounds: region };
+            scene.insert_primitive(row);
+            scene.end_partial_region();
+            scene.exit_cached_span(s1, region_id);
+            scene.finish();
+            scene
+        };
+
+        let mut prev = PartialFrame::default();
+        let s1 = make_scene(0., 11, 21);
+        assert!(s1.partial_frame_with_previous(None, &mut prev).is_some());
+        assert_eq!(prev.outside_cached_spans.len(), 1);
+        assert_eq!(prev.outside_cached_spans[0].content_id, 11);
+        assert_eq!(prev.region_summaries[0].cached_span_id, 21);
+
+        // Chained frames with identical chrome content_id reuse outside and region span metadata.
+        let s2 = make_scene(0., 11, 21);
+        let mut c2 = PartialFrame::default();
+        assert!(
+            s2.partial_frame_with_previous(Some(&prev), &mut c2)
+                .is_some()
+        );
+        assert!(c2.outside_reused());
+        assert_eq!(c2.outside_cached_spans[0].content_id, 11);
+        assert_eq!(
+            c2.region_summaries[0].fingerprint,
+            prev.region_summaries[0].fingerprint
+        );
+        c2.restore_reused_outside(&mut prev);
+        prev = c2;
+
+        // Changing chrome content_id with identical ops still matches and updates content_id.
+        let s3 = make_scene(0., 12, 22);
+        let mut c3 = PartialFrame::default();
+        assert!(
+            s3.partial_frame_with_previous(Some(&prev), &mut c3)
+                .is_some()
+        );
+        assert!(c3.outside_reused());
+        assert_eq!(c3.outside_cached_spans[0].content_id, 12);
+        assert_eq!(c3.region_summaries[0].cached_span_id, 22);
+    }
+
+    #[test]
+    fn stationary_base_with_blur_uses_direct_overlay_only() {
+        let screen = test_bounds(0., 0., 400., 300.);
+        let region = test_bounds(10., 40., 200., 220.);
+        let make_scene = |offset: f32, card_x: f32| {
+            let mut scene = Scene::default();
+            scene.insert_primitive(solid_quad(screen, 0x10141c));
+            scene.begin_scroll_region(region, Some(ScaledPixels(offset)));
+            scene.insert_primitive(solid_quad(region, 0x181c26));
+            let mut row = solid_quad(test_bounds(20., 50. + offset, 120., 16.), 0x3b82f6);
+            row.content_mask = ContentMask { bounds: region };
+            scene.insert_primitive(row);
+            scene.end_partial_region();
+            // Scrollbar intersecting the scroll region after EndPartial.
+            scene.insert_primitive(solid_quad(test_bounds(204., 60., 4., 40.), 0x94a3b8));
+            let card = test_bounds(card_x, 50., 120., 80.);
+            scene.insert_backdrop_blur(BackdropBlur {
+                order: 0,
+                bounds: card,
+                content_mask: ContentMask { bounds: screen },
+                corner_radii: Corners::default(),
+                radius: ScaledPixels(10.),
+                saturation: 1.1,
+                opacity: 0.8,
+            });
+            scene.insert_primitive(solid_quad(card, 0xffffff));
+            scene.finish();
+            scene
+        };
+
+        // First frame (no previous): hits_scroll splits at region.end_order.
+        let s1 = make_scene(0., 80.);
+        let mut p1 = PartialFrame::default();
+        let (_, _, o1) = s1.partial_frame_with_previous(None, &mut p1).unwrap();
+        let blur_order = s1.backdrop_blurs[0].order;
+        assert!(o1.unwrap() < blur_order);
+        assert!(!p1.overlay_only());
+
+        // Stationary base with previous frame: upgrades to overlay_only at first blur order.
+        let s2 = make_scene(0., 120.);
+        let mut p2 = PartialFrame::default();
+        let (_, _, o2) = s2.partial_frame_with_previous(Some(&p1), &mut p2).unwrap();
+        assert_eq!(o2, Some(blur_order));
+        assert!(p2.overlay_only());
+
+        // Subsequent stationary drag reuses outside completely.
+        let s3 = make_scene(0., 150.);
+        let mut p3 = PartialFrame::default();
+        let (_, _, o3) = s3.partial_frame_with_previous(Some(&p2), &mut p3).unwrap();
+        assert_eq!(o3, Some(blur_order));
+        assert!(p3.overlay_only());
+        assert!(p3.outside_reused());
+
+        // Actively scrolling base reverts to splitting at region.end_order.
+        let s4 = make_scene(-16., 150.);
+        let mut p4 = PartialFrame::default();
+        let (_, _, o4) = s4.partial_frame_with_previous(Some(&p3), &mut p4).unwrap();
+        assert!(o4.unwrap() < blur_order);
+        assert!(!p4.overlay_only());
+    }
+
+    #[test]
+    fn multi_region_concurrent_rejects_blur_and_tracks_extra_dirty_regions() {
+        let screen = test_bounds(0., 0., 500., 300.);
+        let left = test_bounds(10., 20., 200., 240.);
+        let right = test_bounds(240., 20., 240., 240.);
+        let make_scene = |lo: f32, ro: f32, with_blur: bool| {
+            let mut scene = Scene::default();
+            scene.insert_primitive(solid_quad(screen, 0x10141c));
+            scene.begin_scroll_region(left, Some(ScaledPixels(lo)));
+            scene.insert_primitive(solid_quad(left, 0x181c26));
+            let mut lrow = solid_quad(test_bounds(20., 40. + lo, 120., 16.), 0x3b82f6);
+            lrow.content_mask = ContentMask { bounds: left };
+            scene.insert_primitive(lrow);
+            scene.end_partial_region();
+
+            scene.begin_scroll_region(right, Some(ScaledPixels(ro)));
+            scene.insert_primitive(solid_quad(right, 0x141923));
+            let mut rrow = solid_quad(test_bounds(250., 40. + ro, 120., 16.), 0x22c55e);
+            rrow.content_mask = ContentMask { bounds: right };
+            scene.insert_primitive(rrow);
+            scene.end_partial_region();
+
+            if with_blur {
+                let card = test_bounds(100., 60., 180., 80.);
+                scene.insert_backdrop_blur(BackdropBlur {
+                    order: 0,
+                    bounds: card,
+                    content_mask: ContentMask { bounds: screen },
+                    corner_radii: Corners::default(),
+                    radius: ScaledPixels(8.),
+                    saturation: 1.,
+                    opacity: 0.8,
+                });
+            }
+            scene.finish();
+            scene
+        };
+
+        let mut prev = PartialFrame::default();
+        assert!(
+            make_scene(0., 0., false)
+                .partial_frame_with_previous(None, &mut prev)
+                .is_some()
+        );
+
+        let mut curr = PartialFrame::default();
+        let (primary, _, overlay) = make_scene(-12., -20., false)
+            .partial_frame_with_previous(Some(&prev), &mut curr)
+            .expect("concurrent opaque updates should stay partial");
+        assert_eq!(primary, left);
+        assert!(overlay.is_none());
+        assert!(curr.outside_reused());
+        assert_eq!(curr.extra_dirty_regions(), &[right]);
+
+        let mut blur_prev = PartialFrame::default();
+        assert!(
+            make_scene(0., 0., true)
+                .partial_frame_with_previous(None, &mut blur_prev)
+                .is_some()
+        );
+        let mut blur_curr = PartialFrame::default();
+        assert!(
+            make_scene(-12., -20., true)
+                .partial_frame_with_previous(Some(&blur_prev), &mut blur_curr)
+                .is_none(),
+            "concurrent updates with backdrop blur must fall back to full repaint"
+        );
+        let _ = Size::<ScaledPixels>::default();
     }
 }

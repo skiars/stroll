@@ -360,6 +360,8 @@ struct PendingPrepaint {
 struct ViewElementState {
     prepaint_range: Range<PrepaintStateIndex>,
     paint_range: Range<PaintIndex>,
+    paint_content_id: u64,
+    cached_chunk: Option<std::sync::Arc<crate::scene::CachedSceneChunk>>,
     last_painted_frame: Option<u64>,
     cache_key: ViewElementCacheKey,
     was_fully_unclipped: bool,
@@ -369,6 +371,16 @@ struct ViewElementState {
     /// The entities the view accessed while it was last drawn, in any phase,
     /// restored when its prepaint is reused so the window stays subscribed.
     accessed_entities: FxHashSet<EntityId>,
+    /// Element states accessed during `request_layout` (which runs before
+    /// `prepaint_range` begins) so cached views do not lose keyed state to GC.
+    layout_accessed_element_states: Vec<(GlobalElementId, TypeId)>,
+}
+
+#[doc(hidden)]
+pub struct RequestLayoutResult {
+    element: AnyElement,
+    accessed_entities: FxHashSet<EntityId>,
+    accessed_element_states: Vec<(GlobalElementId, TypeId)>,
 }
 
 struct ViewElementCacheKey {
@@ -401,7 +413,7 @@ fn render_view<V: View>(view: V, window: &mut Window, cx: &mut App) -> AnyElemen
 }
 
 impl<V: View> Element for ViewElement<V> {
-    type RequestLayoutState = Option<(AnyElement, FxHashSet<EntityId>)>;
+    type RequestLayoutState = Option<RequestLayoutResult>;
     type PrepaintState = Option<AnyElement>;
 
     fn id(&self) -> Option<ElementId> {
@@ -485,7 +497,7 @@ impl<V: View> Element for ViewElement<V> {
             prepainted
         } else {
             // Stateless path: just prepaint the element.
-            let mut element = element.take().map(|(element, _)| element);
+            let mut element = element.take().map(|res| res.element);
             prepaint_component(type_name::<V>(), &mut element, window, cx)
         }
     }
@@ -543,7 +555,7 @@ fn request_layout_view(
     window: &mut Window,
     cx: &mut App,
     render: &mut dyn FnMut(&mut Window, &mut App) -> AnyElement,
-) -> (LayoutId, Option<(AnyElement, FxHashSet<EntityId>)>) {
+) -> (LayoutId, Option<RequestLayoutResult>) {
     window.with_rendered_view(entity_id, |window| {
         let caching_disabled = window.is_inspector_picking(cx);
         match cached_style {
@@ -570,7 +582,6 @@ fn request_layout_view(
                             .last_painted_frame
                             .is_some_and(|frame| frame.wrapping_add(1) == window.frame_generation)
                         && !window.any_entity_notified(&prev.accessed_entities)
-                        && !prev.contains_untranslatable
                         && style_width == prev.cache_key.bounds.size.width
                         && prev.cache_key.text_style == window.text_style()
                         && prev.cache_key.scale_factor.to_bits() == window.scale_factor().to_bits()
@@ -580,15 +591,25 @@ fn request_layout_view(
                     {
                         root_style.size.height = prev.cache_key.bounds.size.height.into();
                     } else {
+                        let states_start = window.accessed_element_states_len();
                         let ((element, element_layout_id), accessed_entities) = cx
                             .detect_accessed_entities(|cx| {
                                 let mut element = render(window, cx);
                                 let layout_id = element.request_layout(window, cx);
                                 (element, layout_id)
                             });
+                        let accessed_element_states =
+                            window.snapshot_accessed_element_states(states_start);
                         let layout_id =
                             window.request_layout(root_style, Some(element_layout_id), cx);
-                        return (layout_id, Some((element, accessed_entities)));
+                        return (
+                            layout_id,
+                            Some(RequestLayoutResult {
+                                element,
+                                accessed_entities,
+                                accessed_element_states,
+                            }),
+                        );
                     }
                 }
                 let layout_id = window.request_layout(root_style, None, cx);
@@ -597,7 +618,14 @@ fn request_layout_view(
             _ => {
                 let mut element = render(window, cx);
                 let layout_id = element.request_layout(window, cx);
-                (layout_id, Some((element, FxHashSet::default())))
+                (
+                    layout_id,
+                    Some(RequestLayoutResult {
+                        element,
+                        accessed_entities: FxHashSet::default(),
+                        accessed_element_states: Vec::new(),
+                    }),
+                )
             }
         }
     })
@@ -609,11 +637,18 @@ fn request_layout_component(
     window: &mut Window,
     cx: &mut App,
     render: &mut dyn FnMut(&mut Window, &mut App) -> AnyElement,
-) -> (LayoutId, Option<(AnyElement, FxHashSet<EntityId>)>) {
+) -> (LayoutId, Option<RequestLayoutResult>) {
     window.with_id(ElementId::from(name), |window| {
         let mut element = render(window, cx);
         let layout_id = element.request_layout(window, cx);
-        (layout_id, Some((element, FxHashSet::default())))
+        (
+            layout_id,
+            Some(RequestLayoutResult {
+                element,
+                accessed_entities: FxHashSet::default(),
+                accessed_element_states: Vec::new(),
+            }),
+        )
     })
 }
 
@@ -624,7 +659,7 @@ fn prepaint_view(
     cached_movable: bool,
     global_id: Option<&GlobalElementId>,
     bounds: Bounds<Pixels>,
-    request_layout: &mut Option<(AnyElement, FxHashSet<EntityId>)>,
+    request_layout: &mut Option<RequestLayoutResult>,
     window: &mut Window,
     cx: &mut App,
     render: &mut dyn FnMut(&mut Window, &mut App) -> AnyElement,
@@ -633,9 +668,9 @@ fn prepaint_view(
     window.with_rendered_view(entity_id, |window| {
         let caching_disabled = window.is_inspector_picking(cx);
         if !cached || caching_disabled {
-            if let Some((mut element, _)) = request_layout.take() {
-                element.prepaint(window, cx);
-                return Some(element);
+            if let Some(mut res) = request_layout.take() {
+                res.element.prepaint(window, cx);
+                return Some(res.element);
             }
             return None;
         }
@@ -652,7 +687,12 @@ fn prepaint_view(
                 let prepaint_priority = window.prepaint_priority();
                 let is_unclipped = bounds.intersect(&content_mask.bounds) == bounds;
 
-                if let Some((mut element, mut accessed_entities)) = request_layout.take() {
+                if let Some(RequestLayoutResult {
+                    mut element,
+                    mut accessed_entities,
+                    accessed_element_states,
+                }) = request_layout.take()
+                {
                     let prepaint_start = window.prepaint_index();
                     let (_, prepaint_accessed) =
                         cx.detect_accessed_entities(|cx| element.prepaint(window, cx));
@@ -663,8 +703,11 @@ fn prepaint_view(
                         Some(element),
                         ViewElementState {
                             accessed_entities,
+                            layout_accessed_element_states: accessed_element_states,
                             prepaint_range: prepaint_start..prepaint_end,
                             paint_range: PaintIndex::default()..PaintIndex::default(),
+                            paint_content_id: 0,
+                            cached_chunk: None,
                             last_painted_frame: None,
                             was_fully_unclipped: is_unclipped,
                             contains_untranslatable: false,
@@ -705,6 +748,9 @@ fn prepaint_view(
                         && element_state.cache_key.content_mask == content_mask
                     {
                         let prepaint_start = window.prepaint_index();
+                        window.extend_accessed_element_states(
+                            &element_state.layout_accessed_element_states,
+                        );
                         window.reuse_prepaint(element_state.prepaint_range.clone());
                         cx.entities
                             .extend_accessed(element_state.accessed_entities.iter().copied());
@@ -737,6 +783,9 @@ fn prepaint_view(
                                     && new_visible.intersect(&prev_visible_shifted) == new_visible);
                             if clip_safe {
                                 let prepaint_start = window.prepaint_index();
+                                window.extend_accessed_element_states(
+                                    &element_state.layout_accessed_element_states,
+                                );
                                 window.reuse_prepaint_translated(
                                     element_state.prepaint_range.clone(),
                                     delta,
@@ -776,8 +825,11 @@ fn prepaint_view(
                     Some(element),
                     ViewElementState {
                         accessed_entities,
+                        layout_accessed_element_states: Vec::new(),
                         prepaint_range: prepaint_start..prepaint_end,
                         paint_range: PaintIndex::default()..PaintIndex::default(),
+                        paint_content_id: 0,
+                        cached_chunk: None,
                         last_painted_frame: None,
                         was_fully_unclipped: is_unclipped,
                         contains_untranslatable: false,
@@ -832,6 +884,8 @@ fn paint_view(
 
                     let paint_start = window.paint_index();
                     let opacity = window.element_opacity();
+                    let span_start = window.next_frame.scene.enter_cached_span();
+                    let content_id;
 
                     // Prepaint can only predict the opacity paint applies: an ancestor's
                     // hover or drag-over style depends on this frame's hit test, which
@@ -839,6 +893,7 @@ fn paint_view(
                     // actually painted, and output replayed under a different opacity is
                     // redrawn on the next frame.
                     if let Some(element) = element {
+                        content_id = window.allocate_paint_content_id();
                         let ((), accessed_entities) =
                             cx.detect_accessed_entities(|cx| element.paint(window, cx));
                         element_state.accessed_entities.extend(accessed_entities);
@@ -853,18 +908,39 @@ fn paint_view(
                                 &paint_range,
                             );
                         element_state.paint_range = paint_range;
+                        element_state.paint_content_id = content_id;
+                        element_state.cached_chunk = None;
                         element_state.last_painted_frame = Some(window.frame_generation);
                     } else {
                         if let Some((delta, content_mask)) =
                             element_state.pending_translation.take()
                         {
+                            content_id = window.allocate_paint_content_id();
+                            element_state.cached_chunk = None;
                             window.reuse_paint_translated(
                                 element_state.paint_range.clone(),
                                 delta,
                                 content_mask,
                             );
                         } else {
-                            window.reuse_paint(element_state.paint_range.clone());
+                            content_id = if element_state.paint_content_id != 0 {
+                                element_state.paint_content_id
+                            } else {
+                                window.allocate_paint_content_id()
+                            };
+                            if element_state.cached_chunk.is_none() {
+                                element_state.cached_chunk = window.try_build_cached_scene_chunk(
+                                    element_state.paint_range.clone(),
+                                );
+                            }
+                            if let Some(chunk) = element_state.cached_chunk.as_ref() {
+                                window.reuse_paint_with_chunk(
+                                    element_state.paint_range.clone(),
+                                    chunk,
+                                );
+                            } else {
+                                window.reuse_paint(element_state.paint_range.clone());
+                            }
                         }
                         if let Some(pending) = element_state.pending_prepaint.take() {
                             element_state.prepaint_range = pending.range;
@@ -881,8 +957,13 @@ fn paint_view(
                         }
                         let paint_end = window.paint_index();
                         element_state.paint_range = paint_start..paint_end;
+                        element_state.paint_content_id = content_id;
                         element_state.last_painted_frame = Some(window.frame_generation);
                     }
+                    window
+                        .next_frame
+                        .scene
+                        .exit_cached_span(span_start, content_id);
 
                     ((), element_state)
                 },
@@ -903,4 +984,184 @@ fn paint_component(
     window.with_id(ElementId::Name(name.into()), |window| {
         element.as_mut().unwrap().paint(window, cx);
     });
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod tests {
+    use super::*;
+    use crate::{AppContext, Context, ParentElement, Styled, TestAppContext, div, px};
+    use std::{cell::Cell, rc::Rc};
+
+    struct InputChild {
+        renders: Rc<Cell<usize>>,
+        height: Pixels,
+        focus: crate::FocusHandle,
+    }
+
+    impl Render for InputChild {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            let focus = self.focus.clone();
+            let entity = cx.entity();
+            div().w_full().h(self.height).child(crate::canvas(
+                |_, _, _| {},
+                move |bounds, _, window, cx| {
+                    window.handle_input(&focus, crate::ElementInputHandler::new(bounds, entity), cx);
+                },
+            ))
+        }
+    }
+
+    impl crate::EntityInputHandler for InputChild {
+        fn text_for_range(
+            &mut self,
+            _range: Range<usize>,
+            _adjusted_range: &mut Option<Range<usize>>,
+            _window: &mut Window,
+            _cx: &mut Context<Self>,
+        ) -> Option<String> {
+            None
+        }
+        fn selected_text_range(
+            &mut self,
+            _ignore_disabled_input: bool,
+            _window: &mut Window,
+            _cx: &mut Context<Self>,
+        ) -> Option<crate::UTF16Selection> {
+            None
+        }
+        fn marked_text_range(
+            &self,
+            _window: &mut Window,
+            _cx: &mut Context<Self>,
+        ) -> Option<Range<usize>> {
+            None
+        }
+        fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
+        fn replace_text_in_range(
+            &mut self,
+            _range: Option<Range<usize>>,
+            _text: &str,
+            _window: &mut Window,
+            _cx: &mut Context<Self>,
+        ) {
+        }
+        fn replace_and_mark_text_in_range(
+            &mut self,
+            _range: Option<Range<usize>>,
+            _new_text: &str,
+            _new_selected_range: Option<Range<usize>>,
+            _window: &mut Window,
+            _cx: &mut Context<Self>,
+        ) {
+        }
+        fn bounds_for_range(
+            &mut self,
+            _range_utf16: Range<usize>,
+            _bounds: Bounds<Pixels>,
+            _window: &mut Window,
+            _cx: &mut Context<Self>,
+        ) -> Option<Bounds<Pixels>> {
+            None
+        }
+        fn character_index_for_point(
+            &mut self,
+            _point: Point<Pixels>,
+            _window: &mut Window,
+            _cx: &mut Context<Self>,
+        ) -> Option<usize> {
+            None
+        }
+    }
+
+    struct Host {
+        top_height: Pixels,
+        child: Entity<InputChild>,
+        last_child_bounds: Rc<Cell<Bounds<Pixels>>>,
+    }
+
+    impl Render for Host {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let mut style = StyleRefinement::default();
+            style.size.width = Some(px(240.).into());
+            let bounds_out = self.last_child_bounds.clone();
+            div()
+                .flex()
+                .flex_col()
+                .w(px(240.))
+                .h(px(400.))
+                .child(div().w_full().h(self.top_height))
+                .child(self.child.clone().cached_movable(style))
+                .child(crate::canvas(
+                    move |bounds, _, _| {
+                        bounds_out.set(bounds);
+                    },
+                    |_, _, _, _| {},
+                ))
+        }
+    }
+
+    #[test]
+    fn stationary_auto_height_cached_movable_with_input_handler_skips_rerender() {
+        let mut cx = TestAppContext::single();
+        let renders = Rc::new(Cell::new(0usize));
+        let last_bounds = Rc::new(Cell::new(Bounds::default()));
+        let child = cx.new(|cx| InputChild {
+            renders: renders.clone(),
+            height: px(42.),
+            focus: cx.focus_handle(),
+        });
+        let window = cx.add_window(|_, _| Host {
+            top_height: px(10.),
+            child: child.clone(),
+            last_child_bounds: last_bounds.clone(),
+        });
+
+        // Frame 1: initial render.
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        assert_eq!(renders.get(), 1);
+        assert_eq!(last_bounds.get().origin.y, px(52.));
+
+        // Frame 2: parent notifies without shifting child -> reuses cached height and skips render.
+        window
+            .update(&mut cx, |_, _, cx| cx.notify())
+            .unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        assert_eq!(renders.get(), 1, "stationary untranslatable child must skip re-render");
+        assert_eq!(last_bounds.get().origin.y, px(52.));
+
+        // Frame 3: origin shifts -> bails out of translation and re-renders cleanly.
+        window
+            .update(&mut cx, |host, _, cx| {
+                host.top_height = px(28.);
+                cx.notify();
+            })
+            .unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        assert_eq!(renders.get(), 2, "shifted untranslatable child must re-render cleanly");
+        assert_eq!(last_bounds.get().origin.y, px(70.));
+
+        // Frame 4: child notifies while stationary -> re-renders with new height.
+        child
+            .update(&mut cx, |c, cx| {
+                c.height = px(60.);
+                cx.notify();
+            })
+            .unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        assert_eq!(renders.get(), 3, "notified child must re-render");
+        assert_eq!(last_bounds.get().origin.y, px(88.));
+    }
 }

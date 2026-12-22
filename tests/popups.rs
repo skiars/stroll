@@ -2368,26 +2368,20 @@ fn multi_region_partial_repaint_switches_active_region_and_falls_back_cleanly() 
     }
 
     // 3. Switch to scrolling right_region only (leaving left_region stationary) for 3 frames.
-    for (step, right_offset) in [-18., -36., -54.].into_iter().enumerate() {
+    // Because `outside` excludes all base regions, even the switch frame reuses `outside`.
+    for right_offset in [-18., -36., -54.] {
         let scene = make_scene(true, -48., right_offset);
         let mut current = PartialFrame::default();
         let (active_bounds, _, _) = scene
             .partial_frame_with_previous(Some(&previous), &mut current)
             .unwrap();
         assert_eq!(active_bounds, right_region);
-        if step == 0 {
-            assert!(
-                !current.outside_reused(),
-                "switching active region should rebuild outside"
-            );
-            previous = current;
-        } else {
-            assert!(
-                current.outside_reused(),
-                "outside should be reused while scrolling right_region at {right_offset}"
-            );
-            previous.replace_scroll(&mut current);
-        }
+        assert!(
+            current.outside_reused(),
+            "outside should be reused while switching to or scrolling right_region at {right_offset}"
+        );
+        assert!(current.extra_dirty_regions().is_empty());
+        previous.replace_scroll(&mut current);
 
         let actual = retained.render_scene_to_image(&scene, viewport)?;
         let expected =
@@ -2400,18 +2394,82 @@ fn multi_region_partial_repaint_switches_active_region_and_falls_back_cleanly() 
         }
     }
 
-    // 4. Scroll both regions in the same frame -> clean fallback to full repaint.
+    // 4. Scroll both disjoint opaque regions in the same frame -> concurrent multi-region repaint
+    // keeping right_region primary and left_region (painted earlier!) in extra_dirty_regions.
     let scene = make_scene(true, -64., -72.);
-    let mut fallback = PartialFrame::default();
-    assert!(
-        scene
-            .partial_frame_with_previous(Some(&previous), &mut fallback)
-            .is_none()
-    );
+    let mut concurrent = PartialFrame::default();
+    let (active_bounds, _, overlay) = scene
+        .partial_frame_with_previous(Some(&previous), &mut concurrent)
+        .expect("disjoint opaque concurrent scroll should stay partial");
+    assert_eq!(active_bounds, right_region);
+    assert!(overlay.is_none());
+    assert!(concurrent.outside_reused());
+    assert_eq!(concurrent.extra_dirty_regions(), &[left_region]);
     let actual = retained.render_scene_to_image(&scene, viewport)?;
     let expected = full.render_scene_to_image(&make_scene(false, -64., -72.), viewport)?;
     for (position, (a, b)) in actual.pixels().zip(expected.pixels()).enumerate() {
-        assert_eq!(a, b, "pixel {position} on simultaneous scroll fallback");
+        assert_eq!(a, b, "pixel {position} on simultaneous opaque scroll");
+    }
+    previous.replace_scroll(&mut concurrent);
+
+    // 5. Scroll both regions when left_region is non-opaque -> clean fallback to full repaint.
+    let make_non_opaque_scene = |partial, left_offset, right_offset| {
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid(screen, 0x202430));
+        scene.insert_primitive(solid(bounds(0., 0., 520., 28.), 0x2c3240));
+        scene.insert_primitive(solid(bounds(202., 32., 2., 300.), 0x444b5c));
+        if partial {
+            scene.begin_scroll_region(left_region, Some(ScaledPixels(left_offset)));
+        }
+        let mut bg = solid(left_region, 0x181b24);
+        bg.background = gpui::Hsla {
+            h: 0.6,
+            s: 0.2,
+            l: 0.15,
+            a: 0.5,
+        }
+        .into();
+        scene.insert_primitive(bg);
+        let mut item = solid(bounds(24., 40. + left_offset, 150., 14.), 0x3b82f6);
+        item.content_mask = ContentMask {
+            bounds: left_region,
+        };
+        scene.insert_primitive(item);
+        if partial {
+            scene.end_partial_region();
+            scene.begin_scroll_region(right_region, Some(ScaledPixels(right_offset)));
+        }
+        scene.insert_primitive(solid(right_region, 0x141720));
+        let mut ritem = solid(bounds(224., 40. + right_offset, 250., 16.), 0x22c55e);
+        ritem.content_mask = ContentMask {
+            bounds: right_region,
+        };
+        scene.insert_primitive(ritem);
+        if partial {
+            scene.end_partial_region();
+        }
+        scene.insert_primitive(solid(bounds(0., 336., 520., 24.), 0x2c3240));
+        scene.finish();
+        scene
+    };
+    let mut base_non_opaque = PartialFrame::default();
+    let s1 = make_non_opaque_scene(true, 0., 0.);
+    assert!(
+        s1.partial_frame_with_previous(None, &mut base_non_opaque)
+            .is_some()
+    );
+    let s2 = make_non_opaque_scene(true, -12., -12.);
+    let mut fallback = PartialFrame::default();
+    assert!(
+        s2.partial_frame_with_previous(Some(&base_non_opaque), &mut fallback)
+            .is_none(),
+        "concurrent change with non-opaque region must fall back to full repaint"
+    );
+    let actual = retained.render_scene_to_image(&s2, viewport)?;
+    let expected =
+        full.render_scene_to_image(&make_non_opaque_scene(false, -12., -12.), viewport)?;
+    for (position, (a, b)) in actual.pixels().zip(expected.pixels()).enumerate() {
+        assert_eq!(a, b, "pixel {position} on non-opaque fallback");
     }
 
     Ok(())
@@ -3904,4 +3962,315 @@ fn shared_select_scrolls_below_when_one_row_fits_and_falls_back_above(
     assert_eq!(filtered.bottom(), popup.bottom());
     assert!(filtered.size.height < popup.size.height);
     assert!(visual.debug_bounds("revision-39").is_some());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cached_scene_chunk_reuses_outside_without_cold_frame_and_matches_full_render()
+-> anyhow::Result<()> {
+    use gpui::{
+        AppContext as _, Context, Entity, HeadlessAppContext, IntoElement, ParentElement as _,
+        PartialFrame, PlatformHeadlessRenderer, Render, Styled as _, Window, div, px, rgb, size,
+    };
+    use gpui_wgpu::WgpuHeadlessRenderer;
+
+    struct StaticSidebar {
+        rows: usize,
+    }
+    impl Render for StaticSidebar {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .bg(rgb(0x1f2430))
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .p(px(4.))
+                .children((0..self.rows).map(|i| {
+                    div()
+                        .w_full()
+                        .h(px(10.))
+                        .bg(rgb(if i % 2 == 0 { 0x3b82f6 } else { 0x64748b }))
+                }))
+        }
+    }
+
+    struct ScrollableMain {
+        offset: f32,
+        partial: bool,
+    }
+    impl Render for ScrollableMain {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let offset = self.offset;
+            let content = div()
+                .relative()
+                .size_full()
+                .bg(rgb(0x141720))
+                .overflow_hidden()
+                .children((0..24).map(|i| {
+                    div()
+                        .absolute()
+                        .left(px(8.))
+                        .top(px(8. + i as f32 * 16. + offset))
+                        .w(px(180.))
+                        .h(px(10.))
+                        .bg(rgb(if i % 3 == 0 { 0x22c55e } else { 0xeab308 }))
+                }));
+            if self.partial {
+                div()
+                    .size_full()
+                    .partial_scroll(move |_| px(offset))
+                    .child(content)
+                    .into_any_element()
+            } else {
+                content.into_any_element()
+            }
+        }
+    }
+
+    struct Shell {
+        sidebar: Entity<StaticSidebar>,
+        main: Entity<ScrollableMain>,
+        cached: bool,
+    }
+    impl Render for Shell {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let sidebar = if self.cached {
+                self.sidebar
+                    .clone()
+                    .cached(div().w(px(120.)).h_full().flex_shrink_0().style().clone())
+                    .into_any_element()
+            } else {
+                div()
+                    .w(px(120.))
+                    .h_full()
+                    .flex_shrink_0()
+                    .child(self.sidebar.clone())
+                    .into_any_element()
+            };
+            let main = if self.cached {
+                self.main
+                    .clone()
+                    .cached(div().flex_1().h_full().style().clone())
+                    .into_any_element()
+            } else {
+                div()
+                    .flex_1()
+                    .h_full()
+                    .child(self.main.clone())
+                    .into_any_element()
+            };
+            div()
+                .flex()
+                .size_full()
+                .bg(rgb(0x10131a))
+                .child(sidebar)
+                .child(main)
+        }
+    }
+
+    let make_app = |cached: bool, partial: bool| -> anyhow::Result<_> {
+        let mut app = HeadlessAppContext::with_platform(
+            gpui_platform::current_platform(true).text_system(),
+            std::sync::Arc::new(gpui_kit_assets::AllAssets),
+            || Ok(Some(Box::new(WgpuHeadlessRenderer::new()?))),
+        );
+        let sidebar = app.new(|_| StaticSidebar { rows: 22 });
+        let main = app.new(|_| ScrollableMain {
+            offset: 0.,
+            partial,
+        });
+        let handle = app.open_window(size(px(360.), px(280.)), |_, cx| {
+            cx.new(|_| Shell {
+                sidebar: sidebar.clone(),
+                main: main.clone(),
+                cached,
+            })
+        })?;
+        Ok((app, handle, main))
+    };
+
+    let (mut app_cached, h_cached, main_cached) = make_app(true, true)?;
+    let (mut app_full, h_full, main_full) = make_app(false, false)?;
+    let mut prev = PartialFrame::default();
+
+    // Frame 1: live paint captures baseline partial frame.
+    app_cached.update_window(h_cached.into(), |_, window, cx| window.draw(cx).clear(cx))?;
+    app_full.update_window(h_full.into(), |_, window, cx| window.draw(cx).clear(cx))?;
+    let has_f1 = app_cached.update_window(h_cached.into(), |_, window, _| {
+        window
+            .rendered_scene()
+            .partial_frame_with_previous(None, &mut prev)
+            .is_some()
+    })?;
+    assert!(has_f1, "baseline frame must produce a partial region");
+    let img_cached = app_cached.capture_screenshot(h_cached.into())?;
+    let img_full = app_full.capture_screenshot(h_full.into())?;
+    assert_eq!(img_cached.as_raw(), img_full.as_raw(), "frame 1 pixels");
+
+    // Frames 2..=4: Frame 2 builds CachedSceneChunk for StaticSidebar, Frames 3+ reuse it.
+    // Every single frame must keep `outside_reused == true` (zero cold frames).
+    for (step, offset) in [-12.0f32, -24.0, -36.0].into_iter().enumerate() {
+        app_cached.update(|cx| {
+            main_cached.update(cx, |m, cx| {
+                m.offset = offset;
+                cx.notify();
+            });
+        });
+        app_full.update(|cx| {
+            main_full.update(cx, |m, cx| {
+                m.offset = offset;
+                cx.notify();
+            });
+        });
+        app_cached.update_window(h_cached.into(), |_, window, cx| window.draw(cx).clear(cx))?;
+        app_full.update_window(h_full.into(), |_, window, cx| window.draw(cx).clear(cx))?;
+        let mut curr = PartialFrame::default();
+        let reused = app_cached.update_window(h_cached.into(), |_, window, _| {
+            let scene = window.rendered_scene();
+            let res = scene.partial_frame_with_previous(Some(&prev), &mut curr);
+            assert!(res.is_some(), "frame {} must stay partial", step + 2);
+            let r = curr.outside_reused();
+            if r {
+                curr.restore_reused_outside(&mut prev);
+            }
+            r
+        })?;
+        assert!(
+            reused,
+            "frame {} must reuse outside across live->chunk transition",
+            step + 2
+        );
+        prev = curr;
+        let img_cached = app_cached.capture_screenshot(h_cached.into())?;
+        let img_full = app_full.capture_screenshot(h_full.into())?;
+        assert_eq!(
+            img_cached.as_raw(),
+            img_full.as_raw(),
+            "frame {} pixels at offset {offset}",
+            step + 2
+        );
+    }
+
+    // Separate check: verify CachedSceneChunk works for a cached view without an inner partial region
+    // and with a full-viewport reference render after a fresh non-partial frame.
+    let mut reference = WgpuHeadlessRenderer::new()?;
+    let viewport = app_cached.update_window(h_cached.into(), |_, window, _| {
+        window
+            .viewport_size()
+            .to_device_pixels(window.scale_factor())
+    })?;
+    let ref_img = app_full.update_window(h_full.into(), |_, window, _| {
+        reference.render_scene_to_image(window.rendered_scene(), viewport)
+    })??;
+    let cached_img = app_cached.capture_screenshot(h_cached.into())?;
+    assert_eq!(cached_img.as_raw(), ref_img.as_raw());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cached_movable_chunk_remains_pixel_identical_across_stationary_and_translated_frames()
+-> anyhow::Result<()> {
+    use gpui::{
+        AppContext as _, Context, Entity, HeadlessAppContext, IntoElement, ParentElement as _,
+        Render, Styled as _, Window, div, px, rgb, size,
+    };
+    use gpui_wgpu::WgpuHeadlessRenderer;
+
+    struct MovableCard;
+    impl Render for MovableCard {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .w(px(200.))
+                .h(px(140.))
+                .bg(rgb(0x1f2937))
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .p(px(4.))
+                .children((0..18).map(|i| {
+                    div()
+                        .w_full()
+                        .h(px(5.))
+                        .bg(rgb(if i % 2 == 0 { 0x60a5fa } else { 0xf472b6 }))
+                }))
+        }
+    }
+
+    struct Host {
+        card: Entity<MovableCard>,
+        top_spacer: f32,
+        cached: bool,
+    }
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let card = if self.cached {
+                self.card
+                    .clone()
+                    .cached_movable(div().w(px(200.)).h(px(140.)).style().clone())
+                    .into_any_element()
+            } else {
+                self.card.clone().into_any_element()
+            };
+            div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .bg(rgb(0x0f172a))
+                .child(div().w_full().h(px(self.top_spacer)).flex_shrink_0())
+                .child(card)
+        }
+    }
+
+    let make = |cached: bool| -> anyhow::Result<_> {
+        let mut app = HeadlessAppContext::with_platform(
+            gpui_platform::current_platform(true).text_system(),
+            std::sync::Arc::new(gpui_kit_assets::AllAssets),
+            || Ok(Some(Box::new(WgpuHeadlessRenderer::new()?))),
+        );
+        let card = app.new(|_| MovableCard);
+        let handle = app.open_window(size(px(280.), px(260.)), |_, cx| {
+            cx.new(|_| Host {
+                card: card.clone(),
+                top_spacer: 10.,
+                cached,
+            })
+        })?;
+        Ok((app, handle))
+    };
+
+    let (mut app_c, h_c) = make(true)?;
+    let (mut app_f, h_f) = make(false)?;
+
+    // Frame 1 (live), Frame 2 (chunk build), Frame 3 (chunk hit), Frame 4 (translated), Frame 5 (stationary after translate).
+    for (step, spacer) in [10.0f32, 10.0, 10.0, 42.0, 42.0].into_iter().enumerate() {
+        app_c.update_window(h_c.into(), |root, window, cx| {
+            let _ = root.downcast::<Host>().map(|h| {
+                h.update(cx, |host, cx| {
+                    host.top_spacer = spacer;
+                    cx.notify();
+                });
+            });
+            window.draw(cx).clear(cx);
+        })?;
+        app_f.update_window(h_f.into(), |root, window, cx| {
+            let _ = root.downcast::<Host>().map(|h| {
+                h.update(cx, |host, cx| {
+                    host.top_spacer = spacer;
+                    cx.notify();
+                });
+            });
+            window.draw(cx).clear(cx);
+        })?;
+        let img_c = app_c.capture_screenshot(h_c.into())?;
+        let img_f = app_f.capture_screenshot(h_f.into())?;
+        assert_eq!(
+            img_c.as_raw(),
+            img_f.as_raw(),
+            "movable card mismatch on step {} (spacer={spacer})",
+            step + 1
+        );
+    }
+    Ok(())
 }

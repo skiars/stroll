@@ -150,6 +150,11 @@ impl LocatorGeometry {
     }
 }
 
+fn snap_position_to_device_pixels(position: Point<Pixels>, scale_factor: f32) -> Point<Pixels> {
+    let snap = |coord: Pixels| px((f32::from(coord) * scale_factor).round() / scale_factor);
+    point(snap(position.x), snap(position.y))
+}
+
 #[derive(Clone, Copy)]
 enum ResizeTarget {
     Panel(Bounds<Pixels>),
@@ -558,15 +563,6 @@ struct LocatorProjectsRepoView(WeakEntity<Workspace>);
 struct LocatorProjectsWorktreeView(WeakEntity<Workspace>);
 
 struct LocatorFooterView(WeakEntity<Workspace>);
-
-#[derive(Clone, Copy)]
-struct LocatorDrag;
-
-impl Render for LocatorDrag {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        Empty
-    }
-}
 
 #[derive(Clone, Copy)]
 struct LocatorResizeDrag;
@@ -1011,6 +1007,12 @@ impl Workspace {
             App::notify(cx, inputs.footer.entity_id());
         }
         cx.notify();
+    }
+
+    fn notify_locator_position(&self, cx: &mut App) {
+        if let Some(inputs) = &self.locator.inputs {
+            App::notify(cx, inputs.popup.entity_id());
+        }
     }
 
     fn notify_locator_footer(&self, cx: &mut App) {
@@ -3891,16 +3893,12 @@ impl Workspace {
                         .min_h_0()
                         .relative()
                         .overflow_hidden()
-                        .child(
-                            inputs.projects_repo.clone().cached(
-                                div().flex_1().h_full().min_w_0().min_h_0().style().clone(),
-                            ),
-                        )
-                        .child(
-                            inputs.projects_worktree.clone().cached(
-                                div().flex_1().h_full().min_w_0().min_h_0().style().clone(),
-                            ),
-                        )
+                        .child(inputs.projects_repo.clone().cached_movable(
+                            div().flex_1().h_full().min_w_0().min_h_0().style().clone(),
+                        ))
+                        .child(inputs.projects_worktree.clone().cached_movable(
+                            div().flex_1().h_full().min_w_0().min_h_0().style().clone(),
+                        ))
                         .child(
                             div()
                                 .debug_selector(|| "locator-project-divider".into())
@@ -3923,29 +3921,35 @@ impl Workspace {
                         .overflow_hidden()
                         .when(narrow, |body| body.flex_col())
                         .child(
-                            inputs.results.clone().cached(
-                                div()
-                                    .min_h_0()
-                                    .min_w_0()
-                                    .when(narrow, |list| list.w_full().flex_1())
-                                    .when_some(geometry.split, |list, split| {
-                                        list.w(split).h_full().flex_shrink_0()
-                                    })
-                                    .style()
-                                    .clone(),
-                            ),
+                            div()
+                                .partial_repaint()
+                                .min_h_0()
+                                .min_w_0()
+                                .when(narrow, |list| list.w_full().flex_1())
+                                .when_some(geometry.split, |list, split| {
+                                    list.w(split).h_full().flex_shrink_0()
+                                })
+                                .child(
+                                    inputs
+                                        .results
+                                        .clone()
+                                        .cached_movable(div().size_full().style().clone()),
+                                ),
                         )
                         .child(
-                            inputs.preview.clone().cached(
-                                div()
-                                    .flex_1()
-                                    .min_h_0()
-                                    .min_w_0()
-                                    .when(narrow, |panel| panel.w_full())
-                                    .when(!narrow, |panel| panel.h_full())
-                                    .style()
-                                    .clone(),
-                            ),
+                            div()
+                                .partial_repaint()
+                                .flex_1()
+                                .min_h_0()
+                                .min_w_0()
+                                .when(narrow, |panel| panel.w_full())
+                                .when(!narrow, |panel| panel.h_full())
+                                .child(
+                                    inputs
+                                        .preview
+                                        .clone()
+                                        .cached_movable(div().size_full().style().clone()),
+                                ),
                         )
                         .when_some(geometry.split, |body, split| {
                             let start_resize = start_resize.clone();
@@ -3984,7 +3988,7 @@ impl Workspace {
                 inputs
                     .footer
                     .clone()
-                    .cached(div().w_full().h(px(34.)).flex_shrink_0().style().clone()),
+                    .cached_movable(div().w_full().h(px(34.)).flex_shrink_0().style().clone()),
             )
             .when(!line_only, |popup| {
                 popup.child(
@@ -4017,15 +4021,49 @@ impl Workspace {
                     let workspace = workspace.clone();
                     move |_, (), window, _| {
                         let moved = workspace.clone();
-                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
-                            if phase.capture() && !event.dragging() {
-                                let _ = moved.update(cx, |this, _| this.finish_locator_resize());
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                            if !phase.capture() {
+                                return;
                             }
+                            if !event.dragging() {
+                                let _ = moved.update(cx, |this, _| {
+                                    this.finish_locator_resize();
+                                    this.locator.drag_anchor = None;
+                                });
+                                return;
+                            }
+                            let _ = moved.update(cx, |this, cx| {
+                                if let Some(anchor) = this.locator.drag_anchor {
+                                    let viewport = window.viewport_size();
+                                    let bounds_size = LocatorGeometry::new(
+                                        viewport,
+                                        this.locator.layout,
+                                        this.locator.position,
+                                    )
+                                    .bounds
+                                    .size;
+                                    let position = snap_position_to_device_pixels(
+                                        LocatorGeometry::clamp_position(
+                                            event.position - anchor,
+                                            viewport,
+                                            bounds_size,
+                                        ),
+                                        window.scale_factor(),
+                                    );
+                                    if this.locator.position != Some(position) {
+                                        this.locator.position = Some(position);
+                                        this.notify_locator_position(cx);
+                                    }
+                                    cx.stop_propagation();
+                                }
+                            });
                         });
                         window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
                             if phase.capture() && event.button == MouseButton::Left {
-                                let _ =
-                                    workspace.update(cx, |this, _| this.finish_locator_resize());
+                                let _ = workspace.update(cx, |this, _| {
+                                    this.finish_locator_resize();
+                                    this.locator.drag_anchor = None;
+                                });
                             }
                         });
                     }
@@ -4054,13 +4092,9 @@ impl Workspace {
         let references = mode == Mode::References;
         let projects = mode == Mode::Projects;
         let modes = self.locator_modes();
-        let viewport = window.viewport_size();
         let bounds = geometry.bounds;
-        let origin = bounds.origin;
         let Size { width, height } = bounds.size;
         let stacked_tabs = width < px(480.);
-        let clamp_position =
-            move |position| LocatorGeometry::clamp_position(position, viewport, bounds.size);
         let tab_button = |value: Mode| {
             let click_workspace = workspace.clone();
             let key_workspace = workspace.clone();
@@ -4143,37 +4177,18 @@ impl Workspace {
                     .cursor(CursorStyle::OpenHand)
                     .on_mouse_down(MouseButton::Left, {
                         let workspace = workspace.clone();
-                        move |event: &MouseDownEvent, _, cx| {
+                        move |event: &MouseDownEvent, window, cx| {
                             _ = workspace.update(cx, |this, _| {
+                                let origin = LocatorGeometry::new(
+                                    window.viewport_size(),
+                                    this.locator.layout,
+                                    this.locator.position,
+                                )
+                                .bounds
+                                .origin;
                                 this.locator.drag_anchor = Some(event.position - origin);
                             });
-                        }
-                    })
-                    .on_drag(LocatorDrag, {
-                        let workspace = workspace.clone();
-                        move |drag, _, window, cx| {
-                            let _ = workspace.update(cx, |this, cx| {
-                                if let Some(anchor) = this.locator.drag_anchor {
-                                    this.locator.position =
-                                        Some(clamp_position(window.mouse_position() - anchor));
-                                    this.notify_locator(cx);
-                                }
-                            });
-                            cx.new(|_| *drag)
-                        }
-                    })
-                    .on_drag_move({
-                        let workspace = workspace.clone();
-                        move |event: &DragMoveEvent<LocatorDrag>, _, cx| {
-                            _ = workspace.update(cx, |this, cx| {
-                                if let Some(anchor) = this.locator.drag_anchor {
-                                    let position = clamp_position(event.event.position - anchor);
-                                    if this.locator.position != Some(position) {
-                                        this.locator.position = Some(position);
-                                        this.notify_locator(cx);
-                                    }
-                                }
-                            });
+                            cx.stop_propagation();
                         }
                     }),
             )
@@ -4639,7 +4654,6 @@ impl Workspace {
 
         v_flex()
             .id("locator-results")
-            .partial_repaint()
             .role(Role::ListBox)
             .track_focus(&focus)
             .size_full()
@@ -4961,7 +4975,6 @@ impl Workspace {
         let preview_is_dir = matches!(locator.preview.as_ref(), Some(Preview::Directory(_)));
         v_flex()
             .id("locator-preview")
-            .partial_repaint()
             .size_full()
             .min_h_0()
             .min_w_0()

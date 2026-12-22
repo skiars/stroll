@@ -215,6 +215,12 @@ impl TooltipRequest {
         self.positioner = next.positioner;
         self.paint_only = next.paint_only;
         self.interactive = next.interactive;
+        if matches!(
+            (&self.view, &next.view),
+            (TooltipContent::Build(_), TooltipContent::Build(_))
+        ) {
+            self.view = next.view;
+        }
     }
 
     /// Waits out a full show delay on every trigger entry.

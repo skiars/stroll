@@ -50,10 +50,62 @@ impl Render for AgentHeaderView {
     }
 }
 
+pub(in crate::workspace) struct AgentBottomChromeView(pub(super) WeakEntity<Workspace>);
+
+impl Render for AgentBottomChromeView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = Palette::for_mode(cx.theme().mode);
+        self.0
+            .update(cx, |this, cx| {
+                this.render_agent_bottom_chrome(window, cx, colors)
+            })
+            .unwrap_or_else(|_| div().into_any_element())
+    }
+}
+
 impl Workspace {
+    fn render_agent_bottom_chrome(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
+        colors: Palette,
+    ) -> AnyElement {
+        let composer = self.render_agent_composer(window, cx, colors);
+        let error_banner = self.render_agent_error_banner(cx, colors);
+        let readonly_banner = self
+            .render_agent_subagent_readonly_banner(cx, colors)
+            .or_else(|| self.render_agent_read_only_banner(cx, colors));
+        let subagents_strip = self.render_agent_subagents_strip(cx, colors);
+        let plan_strip = self.render_agent_plan_strip(cx, colors);
+        let interaction = self.render_agent_interaction_bar(window, cx, colors);
+        let queue_strip = self.render_agent_queue_strip(cx, colors);
+        let status_strip = self.render_agent_extension_statuses(cx, colors);
+        let run_status_banner = self.render_agent_status_banner(cx, colors);
+        let above_widgets = self.render_agent_widgets(WidgetPlacement::AboveEditor, cx, colors);
+        let below_widgets = self.render_agent_widgets(WidgetPlacement::BelowEditor, cx, colors);
+
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .when_some(status_strip, |panel, strip| panel.child(strip))
+            .when_some(above_widgets, |panel, w| panel.child(w))
+            .when_some(error_banner, |panel, banner| panel.child(banner))
+            .when_some(readonly_banner, |panel, banner| panel.child(banner))
+            .when_some(run_status_banner, |panel, banner| panel.child(banner))
+            .when_some(subagents_strip, |panel, strip| panel.child(strip))
+            .when_some(plan_strip, |panel, strip| panel.child(strip))
+            .when_some(interaction, |panel, bar| panel.child(bar))
+            .when_some(queue_strip, |panel, strip| panel.child(strip))
+            .child(composer)
+            .when_some(below_widgets, |panel, w| panel.child(w))
+            .into_any_element()
+    }
+
     pub(super) fn render_agent_panel(
         &self,
         _lean_coexisting: bool,
+        rail_width: Pixels,
         window: &Window,
         cx: &Context<Self>,
         colors: Palette,
@@ -109,20 +161,12 @@ impl Workspace {
                         .bg(colors.accent.opacity(0.45)),
                 )
             });
-        let composer = self.render_agent_composer(window, cx, colors);
         let subagent_breadcrumb = self.render_agent_subagent_breadcrumb(cx, colors);
-        let error_banner = self.render_agent_error_banner(cx, colors);
-        let readonly_banner = self
-            .render_agent_subagent_readonly_banner(cx, colors)
-            .or_else(|| self.render_agent_read_only_banner(cx, colors));
-        let subagents_strip = self.render_agent_subagents_strip(cx, colors);
-        let plan_strip = self.render_agent_plan_strip(cx, colors);
-        let interaction = self.render_agent_interaction_bar(window, cx, colors);
-        let queue_strip = self.render_agent_queue_strip(cx, colors);
-        let status_strip = self.render_agent_extension_statuses(cx, colors);
-        let run_status_banner = self.render_agent_status_banner(cx, colors);
-        let above_widgets = self.render_agent_widgets(WidgetPlacement::AboveEditor, cx, colors);
-        let below_widgets = self.render_agent_widgets(WidgetPlacement::BelowEditor, cx, colors);
+        let bottom_chrome = self
+            .agent_panel
+            .bottom_chrome_view
+            .clone()
+            .cached_movable(div().w(rail_width).flex_shrink_0().style().clone());
 
         let drop_workspace = cx.weak_entity();
         let accepts_drop = self.accepts_agent_drop();
@@ -215,17 +259,7 @@ impl Workspace {
             .child(header)
             .when_some(subagent_breadcrumb, |panel, bar| panel.child(bar))
             .child(body)
-            .when_some(status_strip, |panel, strip| panel.child(strip))
-            .when_some(above_widgets, |panel, w| panel.child(w))
-            .when_some(error_banner, |panel, banner| panel.child(banner))
-            .when_some(readonly_banner, |panel, banner| panel.child(banner))
-            .when_some(run_status_banner, |panel, banner| panel.child(banner))
-            .when_some(subagents_strip, |panel, strip| panel.child(strip))
-            .when_some(plan_strip, |panel, strip| panel.child(strip))
-            .when_some(interaction, |panel, bar| panel.child(bar))
-            .when_some(queue_strip, |panel, strip| panel.child(strip))
-            .child(composer)
-            .when_some(below_widgets, |panel, w| panel.child(w))
+            .child(bottom_chrome)
             .into_any_element()
     }
 

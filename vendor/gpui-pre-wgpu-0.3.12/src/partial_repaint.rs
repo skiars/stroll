@@ -20,15 +20,39 @@ pub(crate) struct RetainedFrame {
     scroll_atlas: Vec<Option<u64>>,
     scroll_tiles: ScrollTiles,
     scroll_opaque: bool,
+    atlas_removal_generation: u64,
+    has_all_tiles: bool,
     shift_scratch: Option<wgpu::Texture>,
     target: wgpu::Texture,
 }
 
 impl RetainedFrame {
     pub fn new(device: &wgpu::Device, target: &wgpu::Texture, rect: [u32; 4]) -> Self {
+        Self::create(device, target, rect, Self::extent(rect))
+    }
+
+    pub fn new_overlay_only(device: &wgpu::Device, target: &wgpu::Texture, rect: [u32; 4]) -> Self {
+        Self::create(
+            device,
+            target,
+            rect,
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        )
+    }
+
+    fn create(
+        device: &wgpu::Device,
+        target: &wgpu::Texture,
+        rect: [u32; 4],
+        base_size: wgpu::Extent3d,
+    ) -> Self {
         let base = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("composed viewport background"),
-            size: Self::extent(rect),
+            size: base_size,
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -43,6 +67,8 @@ impl RetainedFrame {
             scroll_atlas: Vec::new(),
             scroll_tiles: ScrollTiles::default(),
             scroll_opaque: false,
+            atlas_removal_generation: 0,
+            has_all_tiles: false,
             shift_scratch: None,
             target: target.clone(),
         }
@@ -91,8 +117,29 @@ impl RetainedFrame {
         dst.restore_reused_outside(&mut self.key.scene);
     }
 
+    pub fn atlas_removal_generation(&self) -> u64 {
+        self.atlas_removal_generation
+    }
+
+    pub fn has_all_tiles(&self) -> bool {
+        self.has_all_tiles
+    }
+
+    pub fn set_atlas_removal_generation(&mut self, generation: u64, has_all_tiles: bool) {
+        self.atlas_removal_generation = generation;
+        self.has_all_tiles = has_all_tiles;
+    }
+
     pub fn reuse(&self, key: &RetainedFrameKey) -> bool {
         &self.key == key
+            && self.scroll_opaque == key.scene.opaque_scroll_background(device_rect(self.rect))
+    }
+
+    pub fn reuse_with_unchanged_tiles(&self, key: &RetainedFrameKey) -> bool {
+        self.key.scene == key.scene
+            && self.key.clear == key.clear
+            && self.key.premultiplied_alpha == key.premultiplied_alpha
+            && self.key.is_bgr == key.is_bgr
             && self.scroll_opaque == key.scene.opaque_scroll_background(device_rect(self.rect))
     }
 
@@ -218,14 +265,26 @@ impl RetainedFrame {
         );
     }
 
-    pub fn capture(&mut self, encoder: &mut wgpu::CommandEncoder, key: &mut RetainedFrameKey) {
+    pub fn capture(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        key: &mut RetainedFrameKey,
+        atlas_removal_generation: u64,
+    ) {
         encoder.copy_texture_to_texture(
             self.target_region(),
             self.base.as_image_copy(),
             Self::extent(self.rect),
         );
+        self.commit_key(key, atlas_removal_generation);
+    }
+
+    pub fn commit_key(&mut self, key: &mut RetainedFrameKey, atlas_removal_generation: u64) {
         let outside_reused = key.scene.outside_reused();
+        let has_all_tiles = key.tiles.iter().all(Option::is_some);
         std::mem::swap(&mut self.key, key);
+        self.atlas_removal_generation = atlas_removal_generation;
+        self.has_all_tiles = has_all_tiles;
         if outside_reused {
             self.key.scene.restore_reused_outside(&mut key.scene);
         }

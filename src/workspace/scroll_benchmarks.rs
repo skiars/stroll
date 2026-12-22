@@ -5,8 +5,9 @@ use crate::{
     session::EditorPreviewMode,
 };
 use gpui::{
-    HeadlessAppContext, Modifiers, PlatformAtlas, PlatformHeadlessRenderer, PlatformInput, Scene,
-    ScrollDelta, ScrollEvent, ScrollSource, TouchPhase,
+    HeadlessAppContext, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    PartialFrame, PlatformAtlas, PlatformHeadlessRenderer, PlatformInput, Scene, ScrollDelta,
+    ScrollEvent, ScrollSource, TouchPhase,
 };
 use gpui_component::Root;
 use gpui_wgpu::WgpuHeadlessRenderer;
@@ -189,29 +190,39 @@ impl BenchApp {
         Ok(())
     }
 
-    fn measure_scroll(
+    fn measure_frames(
         &mut self,
         label: &str,
         frames: usize,
-        mut pos_and_delta: impl FnMut(usize) -> (Point<Pixels>, f32),
+        mut dispatch: impl FnMut(usize, &mut Window, &mut App),
     ) -> Result<()> {
         let mut cpu = Vec::with_capacity(frames);
         let mut total = Vec::with_capacity(frames);
+        let mut prev_partial: Option<PartialFrame> = None;
+        let mut curr_partial = PartialFrame::default();
+        let mut partial_some = 0usize;
+        let mut separate_overlay = 0usize;
+        let mut outside_reused = 0usize;
+
+        let baseline_partial = self.app.update_window(self.handle, |_, window, _| {
+            let scene = window.rendered_scene();
+            let result = scene.partial_frame_with_previous(None, &mut curr_partial);
+            result.is_some()
+        })?;
+        if baseline_partial {
+            prev_partial = Some(std::mem::take(&mut curr_partial));
+        }
+
+        let (agent_renders_before, agent_row_renders_before) = self.app.update(|cx| {
+            let tv = self.workspace.read(cx).agent_panel.transcript_view.read(cx);
+            (tv.render_count.get(), tv.row_render_count.get())
+        });
+
         for frame in 0..frames {
             self.app.advance_clock(Duration::from_millis(17));
-            let (position, distance) = pos_and_delta(frame);
             let start = Instant::now();
             self.app.update_window(self.handle, |_, window, cx| {
-                window.dispatch_event(
-                    PlatformInput::Scroll(ScrollEvent {
-                        position,
-                        delta: ScrollDelta::Pixels(point(px(0.), px(distance))),
-                        source: ScrollSource::Pointer,
-                        touch_phase: TouchPhase::Moved,
-                        modifiers: Modifiers::default(),
-                    }),
-                    cx,
-                );
+                dispatch(frame, window, cx);
                 window.simulate_next_frame(cx);
             })?;
             let cpu_ms = start.elapsed().as_secs_f64() * 1000.;
@@ -220,18 +231,104 @@ impl BenchApp {
                     window.render_to_image().unwrap();
                 })?;
             }
+            let (is_some, is_overlay, is_reused) =
+                self.app.update_window(self.handle, |_, window, _| {
+                    let scene = window.rendered_scene();
+                    let result =
+                        scene.partial_frame_with_previous(prev_partial.as_ref(), &mut curr_partial);
+                    let reused = curr_partial.outside_reused();
+                    if reused && let Some(prev) = prev_partial.as_mut() {
+                        curr_partial.restore_reused_outside(prev);
+                    }
+                    (
+                        result.is_some(),
+                        result.is_some_and(|(_, _, overlay)| overlay.is_some()),
+                        reused,
+                    )
+                })?;
+            if is_some {
+                partial_some += 1;
+                if is_overlay {
+                    separate_overlay += 1;
+                }
+                if is_reused {
+                    outside_reused += 1;
+                }
+                prev_partial = Some(std::mem::take(&mut curr_partial));
+            } else {
+                prev_partial = None;
+            }
             cpu.push(cpu_ms);
             total.push(cpu_ms + self.submit_ms.get());
             self.app.run_until_parked();
         }
+        let (agent_renders_after, agent_row_renders_after) = self.app.update(|cx| {
+            let tv = self.workspace.read(cx).agent_panel.transcript_view.read(cx);
+            (tv.render_count.get(), tv.row_render_count.get())
+        });
+        let agent_renders = agent_renders_after.saturating_sub(agent_renders_before);
+        let agent_row_renders = agent_row_renders_after.saturating_sub(agent_row_renders_before);
         let max_cpu = cpu.iter().copied().fold(0.0_f64, f64::max);
         let p50_cpu = percentile(&mut cpu, 0.50);
         let p95_cpu = percentile(&mut cpu, 0.95);
         let p95_total = percentile(&mut total, 0.95);
         eprintln!(
-            "BENCH {label}: cpu_p50_ms={p50_cpu:.2} cpu_p95_ms={p95_cpu:.2} cpu_max_ms={max_cpu:.2} cpu_submit_p95_ms={p95_total:.2}"
+            "BENCH {label}: cpu_p50_ms={p50_cpu:.2} cpu_p95_ms={p95_cpu:.2} cpu_max_ms={max_cpu:.2} cpu_submit_p95_ms={p95_total:.2} partial_some={partial_some}/{frames} separate_overlay={separate_overlay}/{frames} outside_reused={outside_reused}/{frames} agent_transcript_renders={agent_renders} agent_row_renders={agent_row_renders}"
         );
         Ok(())
+    }
+
+    fn measure_scroll(
+        &mut self,
+        label: &str,
+        frames: usize,
+        mut pos_and_delta: impl FnMut(usize) -> (Point<Pixels>, f32),
+    ) -> Result<()> {
+        self.measure_frames(label, frames, |frame, window, cx| {
+            let (position, distance) = pos_and_delta(frame);
+            window.dispatch_event(
+                PlatformInput::Scroll(ScrollEvent {
+                    position,
+                    delta: ScrollDelta::Pixels(point(px(0.), px(distance))),
+                    source: ScrollSource::Pointer,
+                    touch_phase: TouchPhase::Moved,
+                    modifiers: Modifiers::default(),
+                }),
+                cx,
+            );
+        })
+    }
+
+    fn main_pane_point(&mut self) -> Result<Point<Pixels>> {
+        self.app.update_window(self.handle, |_, window, cx| {
+            let ws = self.workspace.read(cx);
+            let agent_w = ws.agent_rail_width(window);
+            let tree_w = match ws.view {
+                WorkspaceView::Docs => ws.docs_tree_width,
+                WorkspaceView::Editor => ws.editor_tree_width,
+                WorkspaceView::Git => px(240.),
+            };
+            let main_right = WINDOW_SIZE.width - agent_w;
+            point((tree_w + main_right) * 0.5, WINDOW_SIZE.height * 0.5)
+        })
+    }
+
+    fn wait_for_git_review(&mut self) -> Result<()> {
+        for _ in 0..120 {
+            self.app.run_until_parked();
+            self.draw()?;
+            let ready = self.app.update(|cx| {
+                self.workspace.read(cx).git.as_ref().is_some_and(|panel| {
+                    let p = panel.read(cx);
+                    p.review_ready() && !p.active_diff_paths(cx).is_empty()
+                })
+            });
+            if ready {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        anyhow::bail!("timed out waiting for git review diff to load");
     }
 }
 
@@ -562,5 +659,452 @@ fn split_pane_and_idle_scroll_budget() -> Result<()> {
         "BENCH idle_2s_wakeups: active_frames={idle_frames_drawn}/40 wall_ms={:.2}",
         start.elapsed().as_secs_f64() * 1000.
     );
+    Ok(())
+}
+
+fn mutate_repo_for_diff(root: &Path, files: usize) -> Result<()> {
+    for i in 0..files {
+        let path = root.join(format!("src/mod_{i}.rs"));
+        let original = std::fs::read_to_string(&path)?;
+        let mut updated = String::with_capacity(original.len() + 2048);
+        for (line_idx, line) in original.lines().enumerate() {
+            if line_idx % 12 == 1 {
+                updated.push_str(&format!(
+                    "    // Modified in benchmark diff for file {i}, line {line_idx}\n"
+                ));
+                updated.push_str(&line.replace("saturating_add", "wrapping_add"));
+                updated.push('\n');
+            } else {
+                updated.push_str(line);
+                updated.push('\n');
+            }
+        }
+        updated.push_str(&format!(
+            "\n// Added benchmark tail for src/mod_{i}.rs\n{}",
+            synthetic_rust_file(20)
+        ));
+        std::fs::write(&path, updated)?;
+    }
+    Ok(())
+}
+
+#[::core::prelude::v1::test]
+#[ignore = "manual release-mode scroll benchmark"]
+fn cross_pane_scroll_with_dense_agent_idle() -> Result<()> {
+    let mut bench = BenchApp::new(
+        |root| {
+            std::fs::create_dir_all(root.join("src"))?;
+            std::fs::write(root.join("README.md"), synthetic_markdown_doc(40))?;
+            std::fs::write(root.join("src/main.rs"), synthetic_rust_file(400))?;
+            for i in 0..6 {
+                std::fs::write(
+                    root.join(format!("src/mod_{i}.rs")),
+                    synthetic_rust_file(120),
+                )?;
+            }
+            Ok(())
+        },
+        Some("src/main.rs"),
+    )?;
+    mutate_repo_for_diff(&bench._temp.path().join("repo"), 6)?;
+
+    let items = build_dense_agent_items(60);
+    bench.app.update_window(bench.handle, |_, window, cx| {
+        window.activate_window();
+        bench.workspace.update(cx, |this, cx| {
+            this.session.agent_open = Some(true);
+            this.apply_agent_event(AgentEvent::TranscriptReplaced(items), window, cx);
+            cx.notify();
+        });
+    })?;
+    bench.settle(8)?;
+
+    // 1. Docs scroll with dense idle Agent panel
+    bench.app.update_window(bench.handle, |_, window, cx| {
+        bench.workspace.update(cx, |this, cx| {
+            this.switch_view(WorkspaceView::Docs, window, cx);
+            this.open_doc(PathBuf::from("README.md"), None, window, cx);
+        });
+    })?;
+    bench.settle(10)?;
+    let docs_pt = bench.main_pane_point()?;
+    let docs_before = bench.app.update(|cx| {
+        bench
+            .workspace
+            .read(cx)
+            .doc
+            .as_ref()
+            .expect("docs reader open")
+            .read(cx)
+            .editor_scroll_pixels(cx)
+    });
+    bench.measure_scroll("docs_scroll_with_dense_agent_idle", 90, |f| {
+        (docs_pt, if f < 60 { -32. } else { 32. })
+    })?;
+    let docs_after = bench.app.update(|cx| {
+        bench
+            .workspace
+            .read(cx)
+            .doc
+            .as_ref()
+            .expect("docs reader open")
+            .read(cx)
+            .editor_scroll_pixels(cx)
+    });
+    assert_ne!(
+        docs_before, docs_after,
+        "docs scroll benchmark must move viewport (pt={docs_pt:?})"
+    );
+
+    // 2. Editor scroll with dense idle Agent panel
+    bench.app.update_window(bench.handle, |_, window, cx| {
+        bench.workspace.update(cx, |this, cx| {
+            this.switch_view(WorkspaceView::Editor, window, cx);
+            this.open_file(PathBuf::from("src/main.rs"), false, window, cx);
+        });
+    })?;
+    bench.settle(8)?;
+    let editor_pt = bench.main_pane_point()?;
+    let editor_before = bench.app.update(|cx| {
+        bench
+            .workspace
+            .read(cx)
+            .files
+            .get(Path::new("src/main.rs"))
+            .expect("src/main.rs open")
+            .editor
+            .read(cx)
+            .scroll_offset()
+            .y
+    });
+    bench.measure_scroll("editor_scroll_with_dense_agent_idle", 90, |f| {
+        (editor_pt, if f < 60 { -32. } else { 32. })
+    })?;
+    let editor_after = bench.app.update(|cx| {
+        bench
+            .workspace
+            .read(cx)
+            .files
+            .get(Path::new("src/main.rs"))
+            .expect("src/main.rs open")
+            .editor
+            .read(cx)
+            .scroll_offset()
+            .y
+    });
+    assert_ne!(
+        editor_before, editor_after,
+        "editor scroll benchmark must move viewport (pt={editor_pt:?})"
+    );
+
+    // 3. Git review diff scroll with dense idle Agent panel
+    bench.app.update_window(bench.handle, |_, window, cx| {
+        bench.workspace.update(cx, |this, cx| {
+            this.switch_view(WorkspaceView::Git, window, cx);
+        });
+    })?;
+    bench.wait_for_git_review()?;
+    bench.settle(6)?;
+    let git_pt = bench.main_pane_point()?;
+    let git_before = bench.app.update(|cx| {
+        bench
+            .workspace
+            .read(cx)
+            .git
+            .as_ref()
+            .expect("git panel open")
+            .read(cx)
+            .session(cx)
+            .and_then(|s| s.diff)
+            .map(|d| (d.path, d.line, d.inset.to_bits()))
+    });
+    bench.measure_scroll("git_scroll_with_dense_agent_idle", 90, |f| {
+        (git_pt, if f < 60 { -36. } else { 36. })
+    })?;
+    let git_after = bench.app.update(|cx| {
+        bench
+            .workspace
+            .read(cx)
+            .git
+            .as_ref()
+            .expect("git panel open")
+            .read(cx)
+            .session(cx)
+            .and_then(|s| s.diff)
+            .map(|d| (d.path, d.line, d.inset.to_bits()))
+    });
+    assert_ne!(
+        git_before, git_after,
+        "git scroll benchmark must move diff viewport (pt={git_pt:?}, before={git_before:?}, after={git_after:?})"
+    );
+
+    // 4. Locator drag with dense idle Agent panel
+    bench.app.update_window(bench.handle, |_, window, cx| {
+        bench.workspace.update(cx, |this, cx| {
+            this.switch_view(WorkspaceView::Editor, window, cx);
+            this.open_text_locator(window, cx);
+            this.locator_seed_text_results_for_bench(500, window, cx);
+            this.locator_show_file_preview_for_bench(
+                PathBuf::from("src/main.rs"),
+                synthetic_rust_file(160),
+                window,
+                cx,
+            );
+        });
+    })?;
+    bench.settle(6)?;
+    let before_bounds = bench.app.update_window(bench.handle, |_, window, cx| {
+        bench
+            .workspace
+            .read(cx)
+            .locator_geometry_for_bench(window.viewport_size())
+            .0
+    })?;
+    // `locator-drag-handle` is 36px tall in the header between the tabs and the two right-hand 16px icon buttons.
+    let start_pt = point(
+        before_bounds.right() - px(80.),
+        before_bounds.top() + px(18.),
+    );
+    let dx = if before_bounds.left() > px(150.) {
+        -2.0
+    } else {
+        2.0
+    };
+    let dy = if before_bounds.top() > px(120.) {
+        -1.5
+    } else {
+        1.5
+    };
+    bench.app.update_window(bench.handle, |_, window, cx| {
+        window.dispatch_event(
+            PlatformInput::MouseDown(MouseDownEvent {
+                position: start_pt,
+                modifiers: Modifiers::none(),
+                button: MouseButton::Left,
+                click_count: 1,
+                first_mouse: false,
+            }),
+            cx,
+        );
+    })?;
+    let mut final_pt = start_pt;
+    bench.measure_frames(
+        "locator_drag_with_dense_agent_idle",
+        60,
+        |frame, window, cx| {
+            let step = (frame + 1) as f32;
+            final_pt = point(start_pt.x + px(dx * step), start_pt.y + px(dy * step));
+            window.dispatch_event(
+                PlatformInput::MouseMove(MouseMoveEvent {
+                    position: final_pt,
+                    pressed_button: Some(MouseButton::Left),
+                    modifiers: Modifiers::none(),
+                }),
+                cx,
+            );
+        },
+    )?;
+    bench.app.update_window(bench.handle, |_, window, cx| {
+        window.dispatch_event(
+            PlatformInput::MouseUp(MouseUpEvent {
+                position: final_pt,
+                modifiers: Modifiers::none(),
+                button: MouseButton::Left,
+                click_count: 1,
+            }),
+            cx,
+        );
+    })?;
+    let after_bounds = bench.app.update_window(bench.handle, |_, window, cx| {
+        bench
+            .workspace
+            .read(cx)
+            .locator_geometry_for_bench(window.viewport_size())
+            .0
+    })?;
+    assert_ne!(
+        before_bounds.origin, after_bounds.origin,
+        "locator drag benchmark must move locator origin (start_pt={start_pt:?}, before={before_bounds:?}, after={after_bounds:?})"
+    );
+
+    Ok(())
+}
+
+#[::core::prelude::v1::test]
+#[ignore = "manual release-mode scroll benchmark"]
+fn cross_pane_scroll_with_dense_agent_streaming() -> Result<()> {
+    let mut bench = BenchApp::new(
+        |root| {
+            std::fs::create_dir_all(root.join("src"))?;
+            std::fs::write(root.join("README.md"), synthetic_markdown_doc(40))?;
+            std::fs::write(root.join("src/main.rs"), synthetic_rust_file(400))?;
+            Ok(())
+        },
+        Some("src/main.rs"),
+    )?;
+
+    let items = build_dense_agent_items(60);
+    let mut stream_text = String::from("Streaming incremental benchmark output:\n\n");
+    let stream_id = "stream-bench-1".to_owned();
+    let stream_item = TranscriptItem::Assistant {
+        id: stream_id.clone(),
+        blocks: vec![AssistantBlock::Text {
+            text: stream_text.clone(),
+        }],
+        model: Some("bench-model".to_owned()),
+        provider: Some("bench".to_owned()),
+        usage: None,
+        stop_reason: None,
+        error_message: None,
+        streaming: true,
+        timestamp_ms: Some(9_999),
+    };
+    bench.app.update_window(bench.handle, |_, window, cx| {
+        window.activate_window();
+        bench.workspace.update(cx, |this, cx| {
+            this.session.agent_open = Some(true);
+            this.apply_agent_event(AgentEvent::TranscriptReplaced(items), window, cx);
+            this.apply_agent_event(AgentEvent::MessageStarted { item: stream_item }, window, cx);
+            cx.notify();
+        });
+    })?;
+    bench.settle(8)?;
+
+    // 1. Editor scroll while Agent streams every 2nd frame
+    let editor_pt = bench.main_pane_point()?;
+    let editor_before = bench.app.update(|cx| {
+        bench
+            .workspace
+            .read(cx)
+            .files
+            .get(Path::new("src/main.rs"))
+            .expect("src/main.rs open")
+            .editor
+            .read(cx)
+            .scroll_offset()
+            .y
+    });
+    let ws = bench.workspace.clone();
+    bench.measure_frames(
+        "editor_scroll_with_dense_agent_streaming",
+        60,
+        |frame, window, cx| {
+            let delta = if frame < 40 { -32. } else { 32. };
+            window.dispatch_event(
+                PlatformInput::Scroll(ScrollEvent {
+                    position: editor_pt,
+                    delta: ScrollDelta::Pixels(point(px(0.), px(delta))),
+                    source: ScrollSource::Pointer,
+                    touch_phase: TouchPhase::Moved,
+                    modifiers: Modifiers::default(),
+                }),
+                cx,
+            );
+            if frame % 2 == 0 {
+                stream_text.push_str(&format!(
+                    "- chunk {frame}: updated layout token `row_{frame}` and flushed scene segment.\n"
+                ));
+                ws.update(cx, |this, cx| {
+                    this.apply_agent_event(
+                        AgentEvent::MessageUpdated {
+                            id: stream_id.clone(),
+                            blocks: vec![AssistantBlock::Text {
+                                text: stream_text.clone(),
+                            }],
+                            usage: None,
+                        },
+                        window,
+                        cx,
+                    );
+                });
+            }
+        },
+    )?;
+    let editor_after = bench.app.update(|cx| {
+        bench
+            .workspace
+            .read(cx)
+            .files
+            .get(Path::new("src/main.rs"))
+            .expect("src/main.rs open")
+            .editor
+            .read(cx)
+            .scroll_offset()
+            .y
+    });
+    assert_ne!(
+        editor_before, editor_after,
+        "streaming editor scroll benchmark must move viewport (pt={editor_pt:?})"
+    );
+
+    // 2. Docs scroll while Agent streams every 2nd frame
+    bench.app.update_window(bench.handle, |_, window, cx| {
+        bench.workspace.update(cx, |this, cx| {
+            this.switch_view(WorkspaceView::Docs, window, cx);
+            this.open_doc(PathBuf::from("README.md"), None, window, cx);
+        });
+    })?;
+    bench.settle(10)?;
+    let docs_pt = bench.main_pane_point()?;
+    let docs_before = bench.app.update(|cx| {
+        bench
+            .workspace
+            .read(cx)
+            .doc
+            .as_ref()
+            .expect("docs reader open")
+            .read(cx)
+            .editor_scroll_pixels(cx)
+    });
+    bench.measure_frames(
+        "docs_scroll_with_dense_agent_streaming",
+        60,
+        |frame, window, cx| {
+            let delta = if frame < 40 { -32. } else { 32. };
+            window.dispatch_event(
+                PlatformInput::Scroll(ScrollEvent {
+                    position: docs_pt,
+                    delta: ScrollDelta::Pixels(point(px(0.), px(delta))),
+                    source: ScrollSource::Pointer,
+                    touch_phase: TouchPhase::Moved,
+                    modifiers: Modifiers::default(),
+                }),
+                cx,
+            );
+            if frame % 2 == 0 {
+                stream_text.push_str(&format!(
+                    "- docs chunk {frame}: appended paragraph with `Entity::cached_movable` note.\n"
+                ));
+                ws.update(cx, |this, cx| {
+                    this.apply_agent_event(
+                        AgentEvent::MessageUpdated {
+                            id: stream_id.clone(),
+                            blocks: vec![AssistantBlock::Text {
+                                text: stream_text.clone(),
+                            }],
+                            usage: None,
+                        },
+                        window,
+                        cx,
+                    );
+                });
+            }
+        },
+    )?;
+    let docs_after = bench.app.update(|cx| {
+        bench
+            .workspace
+            .read(cx)
+            .doc
+            .as_ref()
+            .expect("docs reader open")
+            .read(cx)
+            .editor_scroll_pixels(cx)
+    });
+    assert_ne!(
+        docs_before, docs_after,
+        "streaming docs scroll benchmark must move viewport (pt={docs_pt:?})"
+    );
+
     Ok(())
 }
