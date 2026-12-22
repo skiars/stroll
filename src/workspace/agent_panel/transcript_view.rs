@@ -3196,6 +3196,7 @@ impl CachedRowSnapshot {
         let body_selector = format!("agent-session-message-body:{message_id}");
         let preview_text = normalize_preview_lines(text.as_ref(), 2);
         let has_text = !text.trim().is_empty();
+        let has_body = (!expanded && !preview_text.is_empty()) || (expanded && has_text);
 
         v_flex()
             .id(SharedString::from(format!(
@@ -3222,6 +3223,8 @@ impl CachedRowSnapshot {
                     .py_1()
                     .gap_1p5()
                     .items_center()
+                    .when(has_body, |hdr| hdr.rounded_t(px(7.)))
+                    .when(!has_body, |hdr| hdr.rounded(px(7.)))
                     .cursor_pointer()
                     .hover(|s| s.bg(colors.hover.opacity(0.45)))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -4074,6 +4077,8 @@ impl CachedRowSnapshot {
                 )
             });
 
+        let has_expanded_content = expanded_content.is_some();
+
         v_flex()
             .id(SharedString::from(format!("agent-tool:{call_id}")))
             .debug_selector(move || format!("agent-tool-card:{debug_call_id}"))
@@ -4096,6 +4101,8 @@ impl CachedRowSnapshot {
                     .px_2()
                     .gap_1p5()
                     .items_center()
+                    .when(has_expanded_content, |hdr| hdr.rounded_t(px(8.)))
+                    .when(!has_expanded_content, |hdr| hdr.rounded(px(8.)))
                     .overflow_hidden()
                     .cursor_pointer()
                     .hover(|s| s.bg(colors.hover.opacity(0.5)))

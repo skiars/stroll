@@ -1043,3 +1043,43 @@ fn locator_result_actions_float_compactly_and_reveal_on_hover() -> Result<()> {
     });
     Ok(())
 }
+
+#[test]
+fn locator_neutral_colors_blend_with_elevated_surface() {
+    let blend = |fg: gpui::Hsla, bg: gpui::Hsla| {
+        let fg = gpui::Rgba::from(fg);
+        let bg = gpui::Rgba::from(bg);
+        let a = fg.a;
+        [
+            bg.r + a * (fg.r - bg.r),
+            bg.g + a * (fg.g - bg.g),
+            bg.b + a * (fg.b - bg.b),
+        ]
+    };
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        let colors = crate::workspace::theme::Palette::for_mode(mode);
+        for (name, translucent, opaque) in [
+            ("border", super::locator_border(colors), colors.border),
+            ("hover", super::locator_hover(colors), colors.hover),
+            ("soft", super::locator_soft(colors), colors.soft),
+        ] {
+            assert!(
+                translucent.a > 0.0 && translucent.a < 0.25,
+                "{mode:?} {name}: expected subtle translucent color, got alpha {}",
+                translucent.a
+            );
+            let actual = blend(translucent, colors.elevated);
+            let expected = gpui::Rgba::from(opaque);
+            for (channel, (actual, expected)) in actual
+                .into_iter()
+                .zip([expected.r, expected.g, expected.b])
+                .enumerate()
+            {
+                assert!(
+                    (actual - expected).abs() < 0.04,
+                    "{mode:?} {name} channel {channel}: blended {actual:.3} vs opaque {expected:.3}"
+                );
+            }
+        }
+    }
+}

@@ -1804,6 +1804,7 @@ impl Workspace {
                 .mx_2()
                 .mb_1p5()
                 .rounded(px(8.))
+                .overflow_hidden()
                 .bg(colors.soft.opacity(0.5))
                 .border_1()
                 .border_color(colors.border.opacity(0.4))
@@ -1816,6 +1817,8 @@ impl Workspace {
                         .py_1()
                         .gap_1p5()
                         .items_center()
+                        .when(collapsed, |hdr| hdr.rounded(px(7.)))
+                        .when(!collapsed, |hdr| hdr.rounded_t(px(7.)))
                         .cursor_pointer()
                         .hover(|s| s.bg(colors.hover))
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1995,6 +1998,7 @@ impl Workspace {
                 .mx_2()
                 .mb_1p5()
                 .rounded(px(8.))
+                .overflow_hidden()
                 .bg(colors.soft.opacity(0.5))
                 .border_1()
                 .border_color(colors.border.opacity(0.4))
@@ -2007,6 +2011,8 @@ impl Workspace {
                         .py_1()
                         .gap_1p5()
                         .items_center()
+                        .when(collapsed, |hdr| hdr.rounded(px(7.)))
+                        .when(!collapsed, |hdr| hdr.rounded_t(px(7.)))
                         .cursor_pointer()
                         .hover(|s| s.bg(colors.hover))
                         .on_click(cx.listener(move |this, _, _, cx| {

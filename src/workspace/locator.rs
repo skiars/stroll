@@ -3907,7 +3907,7 @@ impl Workspace {
                                 .bottom_0()
                                 .left(relative(0.5))
                                 .w(px(1.))
-                                .bg(colors.border),
+                                .bg(locator_border(colors)),
                         ),
                 )
             })
@@ -4121,7 +4121,7 @@ impl Workspace {
                 } else {
                     colors.muted
                 })
-                .hover(|style| style.bg(colors.hover))
+                .hover(|style| style.bg(locator_hover(colors)))
                 .child(value.label())
                 .on_click(move |_, window, cx| {
                     _ = click_workspace.update(cx, |this, cx| {
@@ -4163,7 +4163,7 @@ impl Workspace {
             .px_2()
             .gap_1()
             .border_b_1()
-            .border_color(colors.border)
+            .border_color(locator_border(colors))
             .when(references, |header| {
                 header.child(div().px_2().font_semibold().child(mode.label()))
             })
@@ -4388,7 +4388,7 @@ impl Workspace {
             .px_3()
             .when(!line_only, |footer| footer.pr(px(22.)))
             .border_t_1()
-            .border_color(colors.border)
+            .border_color(locator_border(colors))
             .text_size(px(12.))
             .text_color(colors.muted)
             .child(
@@ -4512,7 +4512,7 @@ impl Workspace {
                                 .px_1()
                                 .py(px(3.))
                                 .text_color(colors.muted)
-                                .hover(|style| style.bg(colors.hover))
+                                .hover(|style| style.bg(locator_hover(colors)))
                                 .child(
                                     h_flex()
                                         .gap(px(6.))
@@ -4697,7 +4697,7 @@ impl Workspace {
                     .pb(px(3.))
                     .child(
                         div()
-                            .bg(colors.soft)
+                            .bg(locator_soft(colors))
                             .py_2()
                             .px(px(14.))
                             .text_size(px(12.))
@@ -4803,7 +4803,7 @@ impl Workspace {
                     .px(px(10.))
                     .py(px(5.))
                     .when(!selected, |row| row.rounded(px(6.)))
-                    .hover(|style| style.bg(colors.hover))
+                    .hover(|style| style.bg(locator_hover(colors)))
                     .on_hover(move |hovered, _, cx| {
                         _ = results_view.update(cx, |view, cx| {
                             let next = if *hovered {
@@ -4869,7 +4869,7 @@ impl Workspace {
                                         .rounded(px(6.))
                                         .bg(colors.elevated.alpha(0.92))
                                         .border_1()
-                                        .border_color(colors.border.alpha(0.75))
+                                        .border_color(locator_border(colors).alpha(0.75))
                                         .opacity(0.)
                                         .group_hover("locator-result", |style| {
                                             style.opacity(LOCATOR_ACTIONS_ROW_HOVER_OPACITY)
@@ -4981,7 +4981,7 @@ impl Workspace {
             .overflow_hidden()
             .when(narrow, |panel| panel.border_t_1())
             .when(!narrow, |panel| panel.border_l_1())
-            .border_color(colors.border)
+            .border_color(locator_border(colors))
             .child(
                 h_flex()
                     .flex_shrink_0()
@@ -5406,6 +5406,18 @@ fn row_height_hint(row: ResultRow, items: &[Entry]) -> Pixels {
             }
         }
     }
+}
+
+fn locator_border(colors: Palette) -> Hsla {
+    colors.ink.alpha(if colors.is_dark() { 0.10 } else { 0.13 })
+}
+
+fn locator_hover(colors: Palette) -> Hsla {
+    colors.ink.alpha(if colors.is_dark() { 0.08 } else { 0.07 })
+}
+
+fn locator_soft(colors: Palette) -> Hsla {
+    colors.ink.alpha(0.04)
 }
 
 fn locator_selection_bar(colors: Palette) -> Div {

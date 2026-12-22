@@ -760,7 +760,7 @@ fn project_column(
                                     .px_1()
                                     .rounded_sm()
                                     .border_1()
-                                    .border_color(colors.border)
+                                    .border_color(locator_border(colors))
                                     .text_size(px(11.))
                                     .child("Alt"),
                             )
@@ -835,7 +835,8 @@ fn project_row(
         .px(px(10.))
         .py(px(5.))
         .when(available, |row| {
-            row.cursor_pointer().hover(|style| style.bg(colors.hover))
+            row.cursor_pointer()
+                .hover(|style| style.bg(locator_hover(colors)))
         })
         .when(!selected, |row| row.rounded(px(6.)))
         .when(selected, |row| {

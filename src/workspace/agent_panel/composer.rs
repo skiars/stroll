@@ -1267,6 +1267,7 @@ impl Workspace {
                                     .py_1()
                                     .gap_1p5()
                                     .items_center()
+                                    .rounded(px(5.))
                                     .hover(|s| s.bg(colors.hover.opacity(0.55)))
                                     .child(
                                         div()
@@ -1312,6 +1313,7 @@ impl Workspace {
                                     .py_1()
                                     .gap_1p5()
                                     .items_center()
+                                    .rounded(px(5.))
                                     .hover(|s| s.bg(colors.hover.opacity(0.55)))
                                     .child(
                                         div()
@@ -1366,6 +1368,7 @@ impl Workspace {
                                         .py_1()
                                         .gap_1p5()
                                         .items_center()
+                                        .rounded(px(5.))
                                         .hover(|s| s.bg(colors.hover.opacity(0.55)))
                                         .child(
                                             div()
