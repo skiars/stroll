@@ -1986,6 +1986,7 @@ impl Workspace {
         let total = entries.len();
         let meta_size = (cx.theme().font_size - px(1.)).max(px(11.));
         let micro_size = (cx.theme().font_size - px(1.5)).max(px(10.5));
+        let row_line_height = (micro_size * 1.4).max(px(16.));
 
         Some(
             v_flex()
@@ -2050,69 +2051,45 @@ impl Workspace {
                             .pb_1p5()
                             .gap_1()
                             .children(entries.iter().map(|entry| {
-                                let status_icon = match entry.status.as_str() {
-                                    "completed" | "done" => div()
-                                        .size(px(12.))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .flex_shrink_0()
-                                        .child(icon(IconName::Check, cx.theme().success, 11.))
+                                let status_glyph = match entry.status.as_str() {
+                                    "completed" | "done" => {
+                                        icon(IconName::Check, cx.theme().success, 11.)
+                                            .into_any_element()
+                                    }
+                                    "in_progress" => Spinner::new()
+                                        .with_size(gpui_component::Size::XSmall)
+                                        .color(colors.accent)
                                         .into_any_element(),
-                                    "in_progress" => div()
-                                        .size(px(12.))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .flex_shrink_0()
-                                        .child(
-                                            Spinner::new()
-                                                .with_size(gpui_component::Size::XSmall)
-                                                .color(colors.accent),
-                                        )
-                                        .into_any_element(),
-                                    "failed" => div()
-                                        .size(px(12.))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .flex_shrink_0()
-                                        .child(icon(IconName::X, colors.danger, 11.))
-                                        .into_any_element(),
+                                    "failed" => {
+                                        icon(IconName::X, colors.danger, 11.).into_any_element()
+                                    }
                                     "skipped" => div()
-                                        .size(px(12.))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .flex_shrink_0()
-                                        .child(
-                                            div()
-                                                .w(px(7.))
-                                                .h(px(1.5))
-                                                .rounded_full()
-                                                .bg(colors.muted),
-                                        )
+                                        .w(px(7.))
+                                        .h(px(1.5))
+                                        .rounded_full()
+                                        .bg(colors.muted)
                                         .into_any_element(),
                                     _ => div()
-                                        .size(px(12.))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .flex_shrink_0()
-                                        .child(
-                                            div()
-                                                .size(px(7.))
-                                                .rounded_full()
-                                                .border_1()
-                                                .border_color(colors.muted),
-                                        )
+                                        .size(px(7.))
+                                        .rounded_full()
+                                        .border_1()
+                                        .border_color(colors.muted)
                                         .into_any_element(),
                                 };
+                                let status_icon = div()
+                                    .w(px(12.))
+                                    .h(row_line_height)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .child(status_glyph);
                                 h_flex().gap_1p5().items_start().child(status_icon).child(
                                     div()
                                         .flex_1()
                                         .min_w_0()
                                         .text_size(micro_size)
+                                        .line_height(row_line_height)
                                         .text_color(match entry.status.as_str() {
                                             "completed" | "done" | "skipped" => colors.muted,
                                             "failed" => colors.danger,
