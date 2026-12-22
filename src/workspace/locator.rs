@@ -3893,12 +3893,34 @@ impl Workspace {
                         .min_h_0()
                         .relative()
                         .overflow_hidden()
-                        .child(inputs.projects_repo.clone().cached_movable(
-                            div().flex_1().h_full().min_w_0().min_h_0().style().clone(),
-                        ))
-                        .child(inputs.projects_worktree.clone().cached_movable(
-                            div().flex_1().h_full().min_w_0().min_h_0().style().clone(),
-                        ))
+                        .child(
+                            div()
+                                .partial_repaint()
+                                .flex_1()
+                                .h_full()
+                                .min_w_0()
+                                .min_h_0()
+                                .child(
+                                    inputs
+                                        .projects_repo
+                                        .clone()
+                                        .cached_movable(div().size_full().style().clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .partial_repaint()
+                                .flex_1()
+                                .h_full()
+                                .min_w_0()
+                                .min_h_0()
+                                .child(
+                                    inputs
+                                        .projects_worktree
+                                        .clone()
+                                        .cached_movable(div().size_full().style().clone()),
+                                ),
+                        )
                         .child(
                             div()
                                 .debug_selector(|| "locator-project-divider".into())

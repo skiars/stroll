@@ -4274,3 +4274,355 @@ fn cached_movable_chunk_remains_pixel_identical_across_stationary_and_translated
     }
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn blur_barrier_keeps_cached_status_bar_and_post_blur_overlay_pixel_exact() -> anyhow::Result<()> {
+    use gpui::{
+        AppContext as _, Context, Entity, HeadlessAppContext, IntoElement, ParentElement as _,
+        Render, Styled as _, Window, deferred, div, hsla, px, rgb, size,
+    };
+    use gpui_wgpu::WgpuHeadlessRenderer;
+
+    struct StatusBar;
+    impl Render for StatusBar {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            // Paint >= 16 primitives so CachedSceneChunk is constructed on Frame 2.
+            div()
+                .w_full()
+                .h(px(28.))
+                .bg(rgb(0xe2e8f0))
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .px(px(6.))
+                .children((0..18).map(|i| {
+                    div().w(px(10.)).h(px(14.)).bg(rgb(if i % 2 == 0 {
+                        0xef4444
+                    } else {
+                        0x2563eb
+                    }))
+                }))
+        }
+    }
+
+    struct Host {
+        status_bar: Entity<StatusBar>,
+        cached: bool,
+        badge_color: u32,
+        toggle: bool,
+    }
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let status = if self.cached {
+                self.status_bar
+                    .clone()
+                    .cached(div().w_full().h(px(28.)).flex_shrink_0().style().clone())
+                    .into_any_element()
+            } else {
+                self.status_bar.clone().into_any_element()
+            };
+            let mut blur_panel = div()
+                .w(px(240.))
+                .h(px(120.))
+                .rounded(px(8.))
+                .bg(hsla(0., 0., 1., 0.35));
+            blur_panel.style().backdrop_blur = Some(px(12.));
+            let badge_color = self.badge_color;
+            div()
+                .relative()
+                .flex()
+                .flex_col()
+                .size_full()
+                .bg(rgb(0xf8fafc))
+                .child(
+                    div()
+                        .flex_1()
+                        .bg(rgb(if self.toggle { 0xf1f5f9 } else { 0xf8fafc })),
+                )
+                .child(status)
+                .child(
+                    deferred(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            // Blur sits 4 px above status bar so its 48 px sampling margin overlaps it.
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(40.))
+                                    .bottom(px(32.))
+                                    .child(blur_panel),
+                            )
+                            // Post-blur element completely disjoint from blur bounds.
+                            .child(
+                                div()
+                                    .absolute()
+                                    .right(px(12.))
+                                    .top(px(12.))
+                                    .w(px(28.))
+                                    .h(px(28.))
+                                    .bg(rgb(badge_color)),
+                            ),
+                    )
+                    .with_priority(10),
+                )
+        }
+    }
+
+    let make = |cached: bool| -> anyhow::Result<_> {
+        let mut app = HeadlessAppContext::with_platform(
+            gpui_platform::current_platform(true).text_system(),
+            std::sync::Arc::new(gpui_kit_assets::AllAssets),
+            || Ok(Some(Box::new(WgpuHeadlessRenderer::new()?))),
+        );
+        let status_bar = app.new(|_| StatusBar);
+        let handle = app.open_window(size(px(360.), px(220.)), |_, cx| {
+            cx.new(|_| Host {
+                status_bar: status_bar.clone(),
+                cached,
+                badge_color: 0x22c55e,
+                toggle: false,
+            })
+        })?;
+        Ok((app, handle))
+    };
+
+    let (mut app_c, h_c) = make(true)?;
+    let (mut app_f, h_f) = make(false)?;
+    for (step, badge_color) in [0x22c55e, 0xf59e0b, 0x8b5cf6, 0x22c55e]
+        .into_iter()
+        .enumerate()
+    {
+        app_c.update_window(h_c.into(), |root, window, cx| {
+            root.downcast::<Host>().unwrap().update(cx, |h, cx| {
+                h.badge_color = badge_color;
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+        })?;
+        app_f.update_window(h_f.into(), |root, window, cx| {
+            root.downcast::<Host>().unwrap().update(cx, |h, cx| {
+                h.badge_color = badge_color;
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+        })?;
+        let img_c = app_c.capture_screenshot(h_c.into())?;
+        let img_f = app_f.capture_screenshot(h_f.into())?;
+        assert_eq!(
+            img_c.as_raw(),
+            img_f.as_raw(),
+            "step {}: cached status_bar + blur + disjoint post-blur badge mismatch",
+            step + 1
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn non_scroll_partial_repaint_sidebar_with_blur_popup_and_inner_partials_matches_full_repaint()
+-> anyhow::Result<()> {
+    use gpui::{
+        AppContext as _, Context, HeadlessAppContext, IntoElement, ParentElement as _, Render,
+        Styled as _, Window, deferred, div, hsla, px, rgb, size,
+    };
+    use gpui_wgpu::WgpuHeadlessRenderer;
+
+    struct Shell {
+        sidebar_color: u32,
+        popup_color: u32,
+        partial: bool,
+    }
+    impl Render for Shell {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let mut popup = div()
+                .w(px(240.))
+                .h(px(140.))
+                .bg(hsla(0., 0., 1., 0.5))
+                .flex()
+                .p(px(8.))
+                .gap(px(8.));
+            popup.style().backdrop_blur = Some(px(12.));
+            let pane = div().flex_1().h_full().bg(rgb(self.popup_color));
+            let sidebar = div().w(px(100.)).h_full().bg(rgb(self.sidebar_color));
+            div()
+                .relative()
+                .size_full()
+                .flex()
+                .bg(rgb(0x0f172a))
+                .child(if self.partial {
+                    sidebar.partial_repaint()
+                } else {
+                    sidebar
+                })
+                .child(div().flex_1().h_full().bg(rgb(0x1e293b)))
+                .child(
+                    deferred(
+                        div()
+                            .absolute()
+                            .left(px(50.))
+                            .top(px(40.))
+                            .child(popup.child(if self.partial {
+                                pane.partial_repaint()
+                            } else {
+                                pane
+                            })),
+                    )
+                    .with_priority(10),
+                )
+        }
+    }
+
+    let make = |partial: bool| -> anyhow::Result<_> {
+        let mut app = HeadlessAppContext::with_platform(
+            gpui_platform::current_platform(true).text_system(),
+            std::sync::Arc::new(gpui_kit_assets::AllAssets),
+            || Ok(Some(Box::new(WgpuHeadlessRenderer::new()?))),
+        );
+        let handle = app.open_window(size(px(360.), px(220.)), |_, cx| {
+            cx.new(|_| Shell {
+                sidebar_color: 0x334155,
+                popup_color: 0x3b82f6,
+                partial,
+            })
+        })?;
+        Ok((app, handle))
+    };
+
+    let (mut app_p, h_p) = make(true)?;
+    let (mut app_f, h_f) = make(false)?;
+    for (step, (sidebar_color, popup_color)) in [
+        (0x334155, 0x3b82f6),
+        (0xef4444, 0x3b82f6),
+        (0x22c55e, 0x3b82f6),
+        (0x22c55e, 0xf59e0b),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        app_p.update_window(h_p.into(), |root, window, cx| {
+            root.downcast::<Shell>().unwrap().update(cx, |s, cx| {
+                s.sidebar_color = sidebar_color;
+                s.popup_color = popup_color;
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+        })?;
+        app_f.update_window(h_f.into(), |root, window, cx| {
+            root.downcast::<Shell>().unwrap().update(cx, |s, cx| {
+                s.sidebar_color = sidebar_color;
+                s.popup_color = popup_color;
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+        })?;
+        let img_p = app_p.capture_screenshot(h_p.into())?;
+        let img_f = app_f.capture_screenshot(h_f.into())?;
+        assert_eq!(
+            img_p.as_raw(),
+            img_f.as_raw(),
+            "step {}: non-scroll sidebar update with blur popup mismatch",
+            step + 1
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn overlay_only_retained_frame_recreates_when_switching_to_full_window_capture()
+-> anyhow::Result<()> {
+    use gpui::{
+        AppContext as _, Context, HeadlessAppContext, IntoElement, ParentElement as _, Render,
+        Styled as _, Window, div, hsla, px, rgb, size,
+    };
+    use gpui_wgpu::WgpuHeadlessRenderer;
+
+    struct Shell {
+        mode: u8,
+        accent: u32,
+        partial: bool,
+    }
+    impl Render for Shell {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            match self.mode {
+                0 => {
+                    // overlay_only (1x1 RetainedFrame stored with full-window rect)
+                    let mut card = div().w(px(160.)).h(px(100.)).bg(hsla(0., 0., 1., 0.4));
+                    card.style().backdrop_blur = Some(px(10.));
+                    div()
+                        .size_full()
+                        .bg(rgb(0x1e293b))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(card)
+                        .into_any_element()
+                }
+                _ => {
+                    // Full-window partial_repaint region requires a full-size base capture texture.
+                    let inner = div().size_full().bg(rgb(self.accent));
+                    div()
+                        .size_full()
+                        .child(if self.partial {
+                            inner.partial_repaint()
+                        } else {
+                            inner
+                        })
+                        .into_any_element()
+                }
+            }
+        }
+    }
+
+    let make = |partial: bool| -> anyhow::Result<_> {
+        let mut app = HeadlessAppContext::with_platform(
+            gpui_platform::current_platform(true).text_system(),
+            std::sync::Arc::new(gpui_kit_assets::AllAssets),
+            || Ok(Some(Box::new(WgpuHeadlessRenderer::new()?))),
+        );
+        let handle = app.open_window(size(px(320.), px(200.)), |_, cx| {
+            cx.new(|_| Shell {
+                mode: 0,
+                accent: 0x3b82f6,
+                partial,
+            })
+        })?;
+        Ok((app, handle))
+    };
+
+    let (mut app_p, h_p) = make(true)?;
+    let (mut app_f, h_f) = make(false)?;
+    for (step, (mode, accent)) in [(0, 0x3b82f6), (0, 0x3b82f6), (1, 0x22c55e), (1, 0xef4444)]
+        .into_iter()
+        .enumerate()
+    {
+        app_p.update_window(h_p.into(), |root, window, cx| {
+            root.downcast::<Shell>().unwrap().update(cx, |s, cx| {
+                s.mode = mode;
+                s.accent = accent;
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+        })?;
+        app_f.update_window(h_f.into(), |root, window, cx| {
+            root.downcast::<Shell>().unwrap().update(cx, |s, cx| {
+                s.mode = mode;
+                s.accent = accent;
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+        })?;
+        let img_p = app_p.capture_screenshot(h_p.into())?;
+        let img_f = app_f.capture_screenshot(h_f.into())?;
+        assert_eq!(
+            img_p.as_raw(),
+            img_f.as_raw(),
+            "step {}: overlay_only -> full-window capture transition mismatch",
+            step + 1
+        );
+    }
+    Ok(())
+}

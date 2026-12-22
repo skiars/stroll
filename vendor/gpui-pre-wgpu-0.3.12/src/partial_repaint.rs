@@ -101,8 +101,10 @@ impl RetainedFrame {
         }
     }
 
-    pub fn matches(&self, target: &wgpu::Texture, rect: [u32; 4]) -> bool {
-        self.target == *target && self.rect == rect
+    pub fn matches(&self, target: &wgpu::Texture, rect: [u32; 4], needs_base: bool) -> bool {
+        self.target == *target
+            && self.rect == rect
+            && (!needs_base || (self.base.width() == rect[2] && self.base.height() == rect[3]))
     }
 
     pub fn partial_frame(&self) -> &PartialFrame {

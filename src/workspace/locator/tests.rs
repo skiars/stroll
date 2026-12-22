@@ -1990,3 +1990,487 @@ fn locator_drag_updates_origin_dynamically_and_snaps_pixels() -> Result<()> {
     );
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[::core::prelude::v1::test]
+fn projects_locator_typing_has_no_flicker_or_partial_repaint_mismatch() -> Result<()> {
+    use gpui::{HeadlessAppContext, PartialFrame, PlatformHeadlessRenderer};
+    use gpui_wgpu::WgpuHeadlessRenderer;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct SharedRenderer {
+        inner: Rc<RefCell<WgpuHeadlessRenderer>>,
+    }
+
+    impl PlatformHeadlessRenderer for SharedRenderer {
+        fn render_scene_to_image(
+            &mut self,
+            scene: &gpui::Scene,
+            size: Size<gpui::DevicePixels>,
+        ) -> anyhow::Result<image::RgbaImage> {
+            self.inner.borrow_mut().render_scene_to_image(scene, size)
+        }
+
+        fn render_scene(
+            &mut self,
+            scene: &gpui::Scene,
+            size: Size<gpui::DevicePixels>,
+        ) -> anyhow::Result<()> {
+            self.inner.borrow_mut().render_scene(scene, size)
+        }
+
+        fn sprite_atlas(&self) -> Arc<dyn gpui::PlatformAtlas> {
+            self.inner.borrow().sprite_atlas()
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct Scenario {
+        name: &'static str,
+        gradient_title_bar: bool,
+        open_file: bool,
+        sidebar_visible: bool,
+        trigger_sidebar_update: bool,
+        agent_open: bool,
+        move_worktree: bool,
+    }
+
+    let scenarios = [
+        Scenario {
+            name: "A_default_open_file",
+            gradient_title_bar: false,
+            open_file: true,
+            sidebar_visible: true,
+            trigger_sidebar_update: false,
+            agent_open: false,
+            move_worktree: false,
+        },
+        Scenario {
+            name: "B_gradient_sidebar_update",
+            gradient_title_bar: true,
+            open_file: true,
+            sidebar_visible: true,
+            trigger_sidebar_update: true,
+            agent_open: false,
+            move_worktree: false,
+        },
+        Scenario {
+            name: "C_no_file_no_sidebar",
+            gradient_title_bar: false,
+            open_file: false,
+            sidebar_visible: false,
+            trigger_sidebar_update: false,
+            agent_open: false,
+            move_worktree: false,
+        },
+        Scenario {
+            name: "D_gradient_sidebar_no_file",
+            gradient_title_bar: true,
+            open_file: false,
+            sidebar_visible: true,
+            trigger_sidebar_update: true,
+            agent_open: false,
+            move_worktree: true,
+        },
+        Scenario {
+            name: "E_with_agent_panel_open",
+            gradient_title_bar: false,
+            open_file: true,
+            sidebar_visible: true,
+            trigger_sidebar_update: false,
+            agent_open: true,
+            move_worktree: false,
+        },
+    ];
+
+    let pixel_diff = |a: &image::RgbaImage,
+                      b: &image::RgbaImage,
+                      clip: Bounds<Pixels>,
+                      scale: f32|
+     -> (
+        usize,
+        u8,
+        Option<[u32; 4]>,
+        Vec<(u32, u32, [u8; 4], [u8; 4])>,
+    ) {
+        let (w, h) = a.dimensions();
+        let x0 = ((f32::from(clip.left()) * scale).floor().max(0.) as u32).min(w);
+        let y0 = ((f32::from(clip.top()) * scale).floor().max(0.) as u32).min(h);
+        let x1 = ((f32::from(clip.right()) * scale).ceil().max(0.) as u32).min(w);
+        let y1 = ((f32::from(clip.bottom()) * scale).ceil().max(0.) as u32).min(h);
+        let mut count = 0usize;
+        let mut max_delta = 0u8;
+        let mut bbox: Option<[u32; 4]> = None;
+        let mut samples = Vec::new();
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let pa = a.get_pixel(x, y).0;
+                let pb = b.get_pixel(x, y).0;
+                if pa != pb {
+                    count += 1;
+                    for c in 0..4 {
+                        max_delta = max_delta.max(pa[c].abs_diff(pb[c]));
+                    }
+                    bbox = Some(match bbox {
+                        None => [x, y, x, y],
+                        Some([mx0, my0, mx1, my1]) => {
+                            [mx0.min(x), my0.min(y), mx1.max(x), my1.max(y)]
+                        }
+                    });
+                    if samples.len() < 6 {
+                        samples.push((x, y, pa, pb));
+                    }
+                }
+            }
+        }
+        (count, max_delta, bbox, samples)
+    };
+
+    let mut failures = Vec::new();
+
+    for scenario in scenarios {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("repo");
+        fs::create_dir_all(root.join("src"))?;
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .arg(&root)
+                .status()?
+                .success()
+        );
+        fs::write(
+            root.join("src/main.rs"),
+            (0..80)
+                .map(|i| format!("fn line_{i}() {{ let value = {i}; println!(\"{{value}}\"); }}\n"))
+                .collect::<String>(),
+        )?;
+        let config_path = temp.path().join("config.toml");
+        fs::write(
+            &config_path,
+            format!(
+                "[appearance]\ngradient_title_bar = {}\n[lsp]\nenabled = false\n",
+                scenario.gradient_title_bar
+            ),
+        )?;
+        let store = Arc::new(Store::new(temp.path().join("state"))?);
+        let config = ConfigFile::load(Some(config_path));
+
+        let renderer_handle = Rc::new(RefCell::new(WgpuHeadlessRenderer::new()?));
+        let renderer_for_app = renderer_handle.clone();
+        let mut app = HeadlessAppContext::with_platform(
+            crate::test_support::text_system(true),
+            Arc::new(gpui_kit_assets::AllAssets),
+            move || {
+                Ok(Some(Box::new(SharedRenderer {
+                    inner: renderer_for_app.clone(),
+                })))
+            },
+        );
+        app.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_reduce_motion(true);
+        });
+
+        let viewport = size(px(1100.), px(720.));
+        let mut workspace = None;
+        let window: AnyWindowHandle = app
+            .open_window(viewport, |window, cx| {
+                let view = cx.new(|cx| {
+                    Workspace::with_config(store, config, WorkspaceView::Editor, window, cx)
+                });
+                workspace = Some(view.clone());
+                cx.new(|cx| Root::new(view, window, cx))
+            })?
+            .into();
+        let workspace = workspace.unwrap();
+
+        let recents_root = temp.path().to_path_buf();
+        app.update_window(window, |_, window, cx| {
+            window.set_scale_factor(1.);
+            window.activate_window();
+            workspace.update(cx, |this, cx| {
+                this.open_repository(
+                    crate::repository::Location {
+                        root: root.clone(),
+                        file: scenario.open_file.then(|| PathBuf::from("src/main.rs")),
+                    },
+                    window,
+                    cx,
+                );
+                this.set_file_tree_visible(scenario.sidebar_visible);
+                if scenario.agent_open {
+                    this.session.agent_open = Some(true);
+                }
+                let mut recents = Vec::new();
+                for i in 0..24 {
+                    let name = match i {
+                        0 => "alpha-repo",
+                        1 => "beta-project",
+                        2 => "repo-reader",
+                        3 => "report-tool",
+                        4 => "repro-app",
+                        _ => "sample-item",
+                    };
+                    let r = recents_root.join(format!("{name}-{i:02}"));
+                    let c = r.join(".git");
+                    let entry: crate::repository::RecentRepository =
+                        serde_json::from_value(serde_json::json!({
+                            "root": r,
+                            "common_dir": c,
+                        }))
+                        .unwrap();
+                    recents.push(entry);
+                }
+                this.set_recents_for_bench(recents);
+                cx.notify();
+            });
+        })?;
+        for _ in 0..4 {
+            app.run_until_parked();
+            app.update_window(window, |_, window, cx| {
+                window.simulate_next_frame(cx);
+                window.draw(cx).clear(cx);
+            })?;
+        }
+
+        // Open Projects locator (Space + P).
+        app.update_window(window, |_, window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.open_project_locator(window, cx);
+                let trees: Vec<crate::repository::Worktree> = (0..10)
+                    .map(|i| {
+                        serde_json::from_value(serde_json::json!({
+                            "root": root.join(format!("wt-{i:02}")),
+                            "reference": format!("refs/heads/feat-{i:02}"),
+                            "main": i == 0,
+                            "available": true,
+                            "locked": false,
+                            "branch": format!("feat-{i:02}"),
+                        }))
+                        .unwrap()
+                    })
+                    .collect();
+                this.cache_current_project_worktrees(&trees);
+                this.refresh_project_locator(cx);
+            });
+        })?;
+        for _ in 0..4 {
+            app.run_until_parked();
+            app.update_window(window, |_, window, cx| {
+                window.simulate_next_frame(cx);
+                window.draw(cx).clear(cx);
+            })?;
+        }
+
+        let (popup_bounds, scale) = app.update_window(window, |_, window, cx| {
+            (
+                workspace
+                    .read(cx)
+                    .locator_geometry_for_bench(window.viewport_size())
+                    .0,
+                window.scale_factor(),
+            )
+        })?;
+        let full_vp = Bounds::new(point(px(0.), px(0.)), viewport);
+        let device_vp = viewport.to_device_pixels(scale);
+
+        let mut prev_partial = PartialFrame::default();
+        let mut step_idx = 0usize;
+
+        let actions: Vec<(&str, &str)> = vec![
+            ("settle_0", ""),
+            ("settle_1", ""),
+            ("type_r", "r"),
+            ("idle_r_1", ""),
+            ("idle_r_2", ""),
+            ("type_e", "e"),
+            ("idle_e_1", ""),
+            ("type_p", "p"),
+            ("idle_p_1", ""),
+            ("type_z", "z"),
+            ("idle_z_1", ""),
+            ("bksp_z", "\x08"),
+            ("idle_after_bksp_1", ""),
+            ("idle_after_bksp_2", ""),
+            ("type_a", "a"),
+            ("idle_a_1", ""),
+            ("clear_and_retype", "\x03"),
+            ("move_worktree", "\x0e"),
+        ];
+
+        let mut last_idle_img: Option<(String, image::RgbaImage)> = None;
+        let mut prev_query = String::new();
+
+        for (label, text) in actions {
+            step_idx += 1;
+            app.update_window(window, |_, window, cx| {
+                workspace.update(cx, |this, cx| {
+                    if text == "\x08" {
+                        let q = this.locator.inputs().query.clone();
+                        q.update(cx, |input, cx| {
+                            let val = input.value().to_string();
+                            let mut chars = val.chars();
+                            chars.next_back();
+                            let next = chars.as_str().to_owned();
+                            input.set_value(next, window, cx);
+                        });
+                        this.locator_changed(window, cx);
+                    } else if text == "\x03" {
+                        let q = this.locator.inputs().query.clone();
+                        q.update(cx, |input, cx| {
+                            input.set_value("", window, cx);
+                        });
+                        this.locator_changed(window, cx);
+                    } else if text == "\x0e" {
+                        if scenario.move_worktree {
+                            this.move_project_worktree(false, cx);
+                        }
+                    } else if !text.is_empty() {
+                        let q = this.locator.inputs().query.clone();
+                        q.update(cx, |input, cx| {
+                            let next = format!("{}{text}", input.value());
+                            input.set_value(next, window, cx);
+                        });
+                        this.locator_changed(window, cx);
+                    }
+                    if scenario.trigger_sidebar_update && label.starts_with("idle_") {
+                        App::notify(cx, this.cached_views.sidebar.entity_id());
+                    }
+                    // Force a frame even on idle ticks so live -> cached chunk replay runs.
+                    if label.starts_with("idle_") || label.starts_with("settle_") {
+                        cx.notify();
+                    }
+                });
+            })?;
+            app.run_until_parked();
+            app.update_window(window, |_, window, cx| {
+                window.simulate_next_frame(cx);
+                window.draw(cx).clear(cx);
+            })?;
+
+            let (query_now, pf_info, blurs_info, post_blur_leaks, pre_blur_overflows) = app
+                .update_window(window, |_, window, cx| {
+                    let query_now = workspace.read(cx).locator_tab().query.query.clone();
+                    let scene = window.rendered_scene();
+                    let mut curr = PartialFrame::default();
+                    let pf = scene.partial_frame_with_previous(Some(&prev_partial), &mut curr);
+                    let pf_info = pf.map(|(b, cap, ov)| {
+                        (b, cap, ov, curr.overlay_only(), curr.outside_reused())
+                    });
+                    if curr.outside_reused() {
+                        curr.restore_reused_outside(&mut prev_partial);
+                    }
+                    prev_partial = curr;
+                    let blurs: Vec<u32> = scene.backdrop_blurs.iter().map(|b| b.order).collect();
+                    let first_blur = blurs.first().copied();
+                    let post_blur_leaks = first_blur.map_or(0, |bo| {
+                        // Primitives in popup_bounds whose order <= blur order (wait: popup bg is after blur).
+                        scene.quads.iter().filter(|q| q.order >= bo).count()
+                    });
+                    let overflow_quads: Vec<_> = first_blur.map_or_else(Vec::new, |bo| {
+                        let pbounds = Bounds::new(
+                            point(
+                                gpui::ScaledPixels(f32::from(popup_bounds.left()) * scale),
+                                gpui::ScaledPixels(f32::from(popup_bounds.top()) * scale),
+                            ),
+                            size(
+                                gpui::ScaledPixels(f32::from(popup_bounds.size.width) * scale),
+                                gpui::ScaledPixels(f32::from(popup_bounds.size.height) * scale),
+                            ),
+                        );
+                        scene
+                            .quads
+                            .iter()
+                            .filter(|q| q.order >= bo && !q.bounds.intersects(&pbounds))
+                            .map(|q| (q.order, q.bounds, q.background))
+                            .collect()
+                    });
+                    let pre_blur_overflows = overflow_quads.len();
+                    (
+                        query_now,
+                        pf_info,
+                        blurs,
+                        post_blur_leaks,
+                        pre_blur_overflows,
+                    )
+                })?;
+
+            // Capture from the persistent renderer first.
+            let partial_img = app.capture_screenshot(window)?;
+
+            // Check idle-to-idle oscillation (identical query, same view state).
+            if query_now == prev_query
+                && label.starts_with("idle_")
+                && !scenario.trigger_sidebar_update
+                && let Some((prev_label, prev_img)) = &last_idle_img
+            {
+                let (cnt, max_d, bbox, samples) =
+                    pixel_diff(&partial_img, prev_img, popup_bounds, scale);
+                if cnt > 0 && max_d > 0 {
+                    failures.push(format!(
+                        "[{}] step {step_idx} ({label} vs {prev_label}) OSCILLATION inside popup: query={query_now:?} diff={cnt} max_delta={max_d} bbox={bbox:?} pf={pf_info:?} blurs={blurs_info:?} post_blur_quads={post_blur_leaks} outside_blur_quads={pre_blur_overflows} samples={samples:?}",
+                        scenario.name
+                    ));
+                }
+            }
+            last_idle_img = Some((label.to_owned(), partial_img.clone()));
+            prev_query = query_now.clone();
+
+            // Check critical scene invariants directly.
+            if let Some((_, _, ov, ov_only, _)) = pf_info {
+                if !blurs_info.is_empty() && ov.is_none() {
+                    failures.push(format!(
+                        "[{}] step {step_idx} ({label}) INVARIANT: blurs={blurs_info:?} but overlay=None! pf={pf_info:?} query={query_now:?}",
+                        scenario.name
+                    ));
+                }
+                if ov_only && pre_blur_overflows > 0 {
+                    failures.push(format!(
+                        "[{}] step {step_idx} ({label}) INVARIANT: {pre_blur_overflows} quads outside popup have order >= blur ({blurs_info:?})! pf={pf_info:?}",
+                        scenario.name
+                    ));
+                }
+            }
+
+            // On the final frame of each interesting phase, compare persistent partial render
+            // against a fresh full repaint on the exact same Scene (same WgpuAtlas).
+            if matches!(
+                label,
+                "settle_1"
+                    | "type_r"
+                    | "idle_r_2"
+                    | "type_p"
+                    | "idle_p_1"
+                    | "idle_after_bksp_2"
+                    | "move_worktree"
+            ) {
+                let full_img = app.update_window(window, |_, window, _| {
+                    let mut r = renderer_handle.borrow_mut();
+                    // Force `retained = None` via an empty scene with no partial regions or blurs.
+                    r.render_scene(&gpui::Scene::default(), device_vp)?;
+                    r.render_scene_to_image(window.rendered_scene(), device_vp)
+                })??;
+                let (cnt, max_d, bbox, samples) =
+                    pixel_diff(&partial_img, &full_img, full_vp, scale);
+                if cnt > 0 {
+                    let (pcnt, pmax_d, pbbox, _) =
+                        pixel_diff(&partial_img, &full_img, popup_bounds, scale);
+                    failures.push(format!(
+                        "[{}] step {step_idx} ({label}) PARTIAL_VS_FULL mismatch: full_diff={cnt} max_delta={max_d} bbox={bbox:?} popup_diff={pcnt} popup_max_delta={pmax_d} popup_bbox={pbbox:?} pf={pf_info:?} blurs={blurs_info:?} outside_blur_quads={pre_blur_overflows} samples={samples:?}",
+                        scenario.name
+                    ));
+                }
+            }
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "Projects locator flicker/mismatch detected ({} issues):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+    Ok(())
+}

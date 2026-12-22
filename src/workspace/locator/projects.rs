@@ -727,7 +727,6 @@ fn project_column(
     v_flex()
         .id(id)
         .debug_selector(move || id.into())
-        .partial_repaint()
         .role(Role::ListBox)
         .aria_label(format!("{title}. {keys}"))
         .track_focus(&focus)

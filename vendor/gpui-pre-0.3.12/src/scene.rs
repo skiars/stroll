@@ -192,14 +192,16 @@ impl Scene {
             .push(PaintOperation::Primitive(primitive));
     }
 
-    /// Insert a filter after the primitives already present in its paint region.
+    /// Insert a filter as a global draw-order barrier after all preceding primitives.
     pub fn insert_backdrop_blur(&mut self, mut blur: BackdropBlur) {
         let clipped = blur.bounds.intersect(&blur.content_mask.bounds);
         if clipped.is_empty() {
             return;
         }
-        blur.order = self.primitive_bounds.insert(clipped) + self.partial_order_offset;
-        self.max_order = self.max_order.max(blur.order);
+        blur.order = self.max_order.max(self.partial_order_offset) + 1;
+        self.max_order = blur.order;
+        self.partial_order_offset = blur.order;
+        self.primitive_bounds.clear();
         // A backdrop is a paint barrier even inside an explicit layer.
         for (bounds, order) in &mut self.layer_stack {
             *order = self.primitive_bounds.insert(*bounds) + self.partial_order_offset;
@@ -207,6 +209,8 @@ impl Scene {
         }
         self.backdrop_blurs.push(blur);
         if self.cached_span_depth > 0 {
+            self.cached_span_bounds = union_non_empty(self.cached_span_bounds, clipped);
+            self.cached_span_max_order = self.cached_span_max_order.max(blur.order);
             self.cached_span_logical_len += 1;
         }
         self.paint_operations
@@ -304,10 +308,16 @@ impl Scene {
                     }
                     min_order = min_order.min(order);
                     max_order = max_order.max(order);
-                    let clipped = primitive
-                        .bounds()
-                        .intersect(&primitive.content_mask().bounds);
-                    chunk_bounds = union_non_empty(chunk_bounds, clipped);
+                    let order_bounds = match primitive {
+                        Primitive::Shadow(shadow) => shadow
+                            .bounds
+                            .dilate(ScaledPixels(shadow.blur_radius.0 * 3.))
+                            .intersect(&shadow.content_mask.bounds),
+                        _ => primitive
+                            .bounds()
+                            .intersect(&primitive.content_mask().bounds),
+                    };
+                    chunk_bounds = union_non_empty(chunk_bounds, order_bounds);
                 }
                 PaintOperation::BackdropBlur(_) | PaintOperation::CachedSegment { .. } => {
                     return None;
@@ -853,13 +863,42 @@ impl Scene {
         if !self.surfaces.is_empty() {
             return None;
         }
-        // Overlay-only retained base when there are no partial_scroll regions
-        // but a backdrop blur sits over a static base (e.g. a modal over an editor).
-        if self.partial_regions.is_empty() {
+        for region in &self.partial_regions {
+            region.end?;
+        }
+        for pair in self.partial_regions.windows(2) {
+            let prev_end = pair[0].end?;
+            if pair[1].start <= prev_end {
+                return None;
+            }
+        }
+        let first_scene_blur_idx = (!self.backdrop_blurs.is_empty())
+            .then(|| {
+                self.paint_operations
+                    .iter()
+                    .position(|operation| matches!(operation, PaintOperation::BackdropBlur(_)))
+            })
+            .flatten();
+        // Overlay partial regions (e.g. a popup list above a backdrop blur over
+        // a base pane) sit after the blur and are redrawn in the overlay pass,
+        // so only regions finishing strictly before the first blur compete as
+        // retained base regions.
+        let base_len = match first_scene_blur_idx {
+            Some(blur_idx) => self
+                .partial_regions
+                .iter()
+                .take_while(|region| region.end.is_some_and(|end| end < blur_idx))
+                .count(),
+            None => self.partial_regions.len(),
+        };
+        // Overlay-only retained base when there are no base partial regions
+        // before the first backdrop blur (e.g. a modal over a static base).
+        if self.partial_regions.is_empty() || (first_scene_blur_idx.is_some() && base_len == 0) {
             let first_blur_order = self.backdrop_blurs.iter().map(|b| b.order).min()?;
             if first_blur_order == 0 {
                 return None;
             }
+            let first_blur_idx = first_scene_blur_idx.unwrap_or(self.paint_operations.len());
             key.active_region_index = 0;
             key.bounds = Bounds::default();
             key.scroll = None;
@@ -873,16 +912,23 @@ impl Scene {
                 prev.overlay_only && prev.separate_overlay && prev.region_summaries.is_empty()
             });
             let mut new_spans = smallvec::SmallVec::<[OutsideCachedSpan; 16]>::new();
-            let keep = |op: &PaintOperation, _idx: usize| match op {
+            let keep = |op: &PaintOperation, scene_idx: usize| match op {
                 PaintOperation::Primitive(p) => {
                     PartialFrame::scroll_paint_order(p).0 < first_blur_order
                 }
-                PaintOperation::BackdropBlur(_) => false,
-                _ => true,
+                PaintOperation::StartLayer(_) | PaintOperation::EndLayer => {
+                    scene_idx < first_blur_idx
+                }
+                _ => false,
             };
-            let keep_seg = |chunk: &CachedSceneChunk, seg_idx: usize, order_shift: DrawOrder, _idx: usize| {
+            let keep_seg = |chunk: &CachedSceneChunk,
+                            seg_idx: usize,
+                            order_shift: DrawOrder,
+                            scene_idx: usize| {
                 let seg = &chunk.segments[seg_idx];
-                if order_shift.saturating_add(seg.max_rel_order) < first_blur_order {
+                if scene_idx < first_blur_idx
+                    && order_shift.saturating_add(seg.max_rel_order) < first_blur_order
+                {
                     SegmentKeep::Keep
                 } else if order_shift.saturating_add(seg.min_rel_order) >= first_blur_order {
                     SegmentKeep::Skip
@@ -890,8 +936,8 @@ impl Scene {
                     SegmentKeep::Expand
                 }
             };
-            let span_safe = |span: &CachedSpan, _start: usize, _end: usize| {
-                !span.contains_blur && span.max_order < first_blur_order
+            let span_safe = |span: &CachedSpan, _start: usize, end: usize| {
+                end <= first_blur_idx && !span.contains_blur && span.max_order < first_blur_order
             };
             let outside_matches = can_compare_outside
                 && previous.is_some_and(|prev| {
@@ -926,37 +972,6 @@ impl Scene {
                 );
             }
             return Some((Bounds::default(), 0, Some(first_blur_order)));
-        }
-        for region in &self.partial_regions {
-            region.end?;
-        }
-        for pair in self.partial_regions.windows(2) {
-            let prev_end = pair[0].end?;
-            if pair[1].start <= prev_end {
-                return None;
-            }
-        }
-        // Overlay partial regions (e.g. a popup list above a backdrop blur over
-        // a scrolling pane) sit after the blur and are redrawn in the overlay pass,
-        // so only base regions compete as the retained active region.
-        let first_overlay_blur = self.partial_regions.iter().find_map(|region| {
-            region.scroll?;
-            let end = region.end?;
-            self.paint_operations[end + 1..]
-                .iter()
-                .position(|operation| matches!(operation, PaintOperation::BackdropBlur(_)))
-                .map(|offset| end + 1 + offset)
-        });
-        let base_len = match first_overlay_blur {
-            Some(blur_idx) => self
-                .partial_regions
-                .iter()
-                .take_while(|region| region.start < blur_idx)
-                .count(),
-            None => self.partial_regions.len(),
-        };
-        if base_len == 0 {
-            return None;
         }
         let base_regions = &self.partial_regions[..base_len];
         if base_regions.len() > 1 {
@@ -3935,5 +3950,145 @@ mod tests {
             "concurrent updates with backdrop blur must fall back to full repaint"
         );
         let _ = Size::<ScaledPixels>::default();
+    }
+
+    #[test]
+    fn backdrop_blur_acts_as_global_draw_order_barrier_across_cached_chunks_and_layers() {
+        let screen = test_bounds(0., 0., 500., 300.);
+        let chunk_area = test_bounds(0., 260., 500., 40.);
+        let blur_area = test_bounds(100., 40., 200., 160.);
+        let after_outside = test_bounds(380., 20., 80., 40.);
+
+        // Build a cached chunk disjoint from the blur region (like a status bar).
+        let mut chunk_src = Scene::default();
+        for i in 0..20 {
+            chunk_src.insert_primitive(solid_quad(
+                test_bounds(i as f32 * 20., 265., 16., 24.),
+                0x334155,
+            ));
+        }
+        let chunk = chunk_src
+            .try_build_cached_chunk(0..chunk_src.len())
+            .expect("chunk should build");
+        assert!(chunk_area.intersect(&blur_area).is_empty());
+
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(screen, 0x0f172a));
+        scene.replay_cached_chunk(&chunk);
+        let pre_blur_max = scene.quads.iter().map(|q| q.order).max().unwrap();
+
+        scene.push_layer(test_bounds(0., 0., 500., 300.));
+        scene.insert_backdrop_blur(BackdropBlur {
+            order: 0,
+            bounds: blur_area,
+            content_mask: ContentMask { bounds: screen },
+            corner_radii: Corners::default(),
+            radius: ScaledPixels(12.),
+            saturation: 1.,
+            opacity: 0.7,
+        });
+        let blur_order = scene.backdrop_blurs[0].order;
+        assert!(
+            blur_order > pre_blur_max,
+            "blur ({blur_order}) must order strictly after disjoint cached chunk ({pre_blur_max})"
+        );
+
+        // Primitive inside layer painted after blur must stay strictly after blur.
+        scene.insert_primitive(solid_quad(after_outside, 0xef4444));
+        let in_layer_after_order = scene.quads.last().unwrap().order;
+        scene.pop_layer();
+
+        // Primitive outside layer and outside blur bounds painted after blur must stay strictly after blur.
+        scene.insert_primitive(solid_quad(after_outside, 0x22c55e));
+        let after_order = scene.quads.last().unwrap().order;
+        assert!(
+            in_layer_after_order > blur_order,
+            "layer primitive after blur ({in_layer_after_order}) must exceed blur ({blur_order})"
+        );
+        assert!(
+            after_order > blur_order,
+            "disjoint primitive after blur ({after_order}) must exceed blur ({blur_order})"
+        );
+    }
+
+    #[test]
+    fn partial_frame_splits_at_blur_with_non_scroll_base_and_overlay_only_with_overlay_partials() {
+        let screen = test_bounds(0., 0., 500., 300.);
+        let sidebar = test_bounds(0., 0., 120., 300.);
+        let popup = test_bounds(100., 40., 300., 200.);
+        let popup_pane = test_bounds(110., 80., 280., 140.);
+        let make_blur = || BackdropBlur {
+            order: 0,
+            bounds: popup,
+            content_mask: ContentMask { bounds: screen },
+            corner_radii: Corners::default(),
+            radius: ScaledPixels(12.),
+            saturation: 1.,
+            opacity: 0.7,
+        };
+
+        // Case 1: non-scroll partial_repaint sidebar before blur + overlay partial_repaint pane after blur.
+        let make_sidebar_scene = |sidebar_color: u32, pane_color: u32| {
+            let mut scene = Scene::default();
+            scene.insert_primitive(solid_quad(screen, 0x0f172a));
+            scene.begin_partial_region(sidebar);
+            scene.insert_primitive(solid_quad(sidebar, sidebar_color));
+            scene.end_partial_region();
+            scene.insert_backdrop_blur(make_blur());
+            scene.begin_partial_region(popup_pane);
+            scene.insert_primitive(solid_quad(popup_pane, pane_color));
+            scene.end_partial_region();
+            scene.finish();
+            scene
+        };
+        let mut prev = PartialFrame::default();
+        let (_, _, o1) = make_sidebar_scene(0x1e293b, 0x3b82f6)
+            .partial_frame_with_previous(None, &mut prev)
+            .expect("sidebar + blur + overlay pane must stay partial");
+        let blur_order = make_sidebar_scene(0x1e293b, 0x3b82f6).backdrop_blurs[0].order;
+        assert_eq!(o1, Some(blur_order));
+        assert!(!prev.overlay_only());
+
+        // When only overlay pane changes, base stays stationary and upgrades to overlay_only.
+        let mut curr = PartialFrame::default();
+        let (_, _, o2) = make_sidebar_scene(0x1e293b, 0x22c55e)
+            .partial_frame_with_previous(Some(&prev), &mut curr)
+            .expect("overlay pane update must stay partial");
+        assert_eq!(o2, Some(blur_order));
+        assert!(curr.overlay_only());
+
+        // Case 2: all partial_regions sit after the first blur -> overlay_only without leaking
+        // overlay BeginPartial/EndPartial into `outside`.
+        let make_overlay_only_scene = |with_pane: bool, pane_color: u32| {
+            let mut scene = Scene::default();
+            scene.insert_primitive(solid_quad(screen, 0x0f172a));
+            scene.insert_backdrop_blur(make_blur());
+            if with_pane {
+                scene.begin_partial_region(popup_pane);
+                scene.insert_primitive(solid_quad(popup_pane, pane_color));
+                scene.end_partial_region();
+            } else {
+                scene.insert_primitive(solid_quad(popup_pane, pane_color));
+            }
+            scene.finish();
+            scene
+        };
+        let mut p1 = PartialFrame::default();
+        let (_, _, ov1) = make_overlay_only_scene(true, 0x3b82f6)
+            .partial_frame_with_previous(None, &mut p1)
+            .expect("overlay-only scene with overlay partial must succeed");
+        assert!(ov1.is_some());
+        assert!(p1.overlay_only());
+
+        let mut p2 = PartialFrame::default();
+        let (_, _, ov2) = make_overlay_only_scene(false, 0xef4444)
+            .partial_frame_with_previous(Some(&p1), &mut p2)
+            .expect("toggling overlay partial region must keep overlay_only");
+        assert!(ov2.is_some());
+        assert!(p2.overlay_only());
+        assert!(
+            p2.outside_reused(),
+            "overlay BeginPartial/EndPartial must not leak into outside comparison"
+        );
     }
 }

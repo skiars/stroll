@@ -1875,13 +1875,14 @@ impl WgpuRendererCore {
         let mut atlas_removal_gen = self.atlas.removal_generation();
         let mut tiles_populated = false;
         let overlay_only = region.is_some() && key.scene.overlay_only();
+        let needs_base = !(overlay_only && capture_order.is_none());
         if let Some((rect, _, _)) = region {
             key.clear = clear_color;
             key.premultiplied_alpha = premultiplied_alpha;
             key.is_bgr = self.is_bgr;
             let fast_atlas_ok = key.scene.outside_reused()
                 && retained.as_ref().is_some_and(|frame| {
-                    frame.matches(frame_view.texture(), rect)
+                    frame.matches(frame_view.texture(), rect, needs_base)
                         && frame.atlas_removal_generation() == atlas_removal_gen
                         && frame.has_all_tiles()
                 });
@@ -1901,7 +1902,7 @@ impl WgpuRendererCore {
                     .tile_generations(tile_source.atlas_tiles(), &mut key.tiles);
                 tiles_populated = true;
                 match &retained {
-                    Some(frame) if frame.matches(frame_view.texture(), rect) => {
+                    Some(frame) if frame.matches(frame_view.texture(), rect, needs_base) => {
                         reuse = frame.reuse(&key)
                     }
                     _ => {
@@ -1910,7 +1911,7 @@ impl WgpuRendererCore {
                         {
                             old.take_outside_into(&mut key.scene);
                         }
-                        retained = Some(if overlay_only && capture_order.is_none() {
+                        retained = Some(if !needs_base {
                             RetainedFrame::new_overlay_only(
                                 &self.resources.device,
                                 frame_view.texture(),
@@ -2198,6 +2199,9 @@ impl WgpuRendererCore {
                                 target.as_ref().unwrap().present(&mut encoder, frame_view);
                             }
                             pass = Some(resume_scene(&mut encoder, frame_view));
+                            if let Some([x, y, width, height]) = scissor {
+                                pass.as_mut().unwrap().set_scissor_rect(x, y, width, height);
+                            }
                         }
                         continue;
                     }
