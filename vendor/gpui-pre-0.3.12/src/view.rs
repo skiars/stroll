@@ -352,13 +352,19 @@ impl<V: View> IntoElement for ViewElement<V> {
     }
 }
 
+struct PendingPrepaint {
+    range: Range<PrepaintStateIndex>,
+    translation: Option<(Bounds<Pixels>, ContentMask<Pixels>, bool)>,
+}
+
 struct ViewElementState {
     prepaint_range: Range<PrepaintStateIndex>,
     paint_range: Range<PaintIndex>,
-    last_painted_frame: u64,
+    last_painted_frame: Option<u64>,
     cache_key: ViewElementCacheKey,
     was_fully_unclipped: bool,
     contains_untranslatable: bool,
+    pending_prepaint: Option<PendingPrepaint>,
     pending_translation: Option<(Point<Pixels>, ContentMask<Pixels>)>,
     /// The entities the view accessed while it was last drawn, in any phase,
     /// restored when its prepaint is reused so the window stays subscribed.
@@ -560,7 +566,9 @@ fn request_layout_view(
                         && !window.dirty_views.contains(&entity_id)
                         && !window.refreshing
                         && let Some(prev) = window.peek_element_state::<ViewElementState>(global_id)
-                        && prev.last_painted_frame.wrapping_add(1) == window.frame_generation
+                        && prev
+                            .last_painted_frame
+                            .is_some_and(|frame| frame.wrapping_add(1) == window.frame_generation)
                         && !window.any_entity_notified(&prev.accessed_entities)
                         && !prev.contains_untranslatable
                         && style_width == prev.cache_key.bounds.size.width
@@ -657,9 +665,10 @@ fn prepaint_view(
                             accessed_entities,
                             prepaint_range: prepaint_start..prepaint_end,
                             paint_range: PaintIndex::default()..PaintIndex::default(),
-                            last_painted_frame: window.frame_generation,
+                            last_painted_frame: None,
                             was_fully_unclipped: is_unclipped,
                             contains_untranslatable: false,
+                            pending_prepaint: None,
                             pending_translation: None,
                             cache_key: ViewElementCacheKey {
                                 bounds,
@@ -678,7 +687,9 @@ fn prepaint_view(
                 // Opacity and scale_factor are compared by bits so that NaN still matches itself
                 // and the view keeps using its cache.
                 if element_state.as_ref().is_some_and(|element_state| {
-                    element_state.last_painted_frame.wrapping_add(1) == window.frame_generation
+                    element_state
+                        .last_painted_frame
+                        .is_some_and(|frame| frame.wrapping_add(1) == window.frame_generation)
                         && element_state.cache_key.text_style == text_style
                         && element_state.cache_key.opacity.to_bits() == opacity.to_bits()
                         && element_state.cache_key.scale_factor.to_bits() == scale_factor.to_bits()
@@ -698,7 +709,10 @@ fn prepaint_view(
                         cx.entities
                             .extend_accessed(element_state.accessed_entities.iter().copied());
                         let prepaint_end = window.prepaint_index();
-                        element_state.prepaint_range = prepaint_start..prepaint_end;
+                        element_state.pending_prepaint = Some(PendingPrepaint {
+                            range: prepaint_start..prepaint_end,
+                            translation: None,
+                        });
                         element_state.pending_translation = None;
 
                         return (None, element_state);
@@ -732,11 +746,14 @@ fn prepaint_view(
                                     element_state.accessed_entities.iter().copied(),
                                 );
                                 let prepaint_end = window.prepaint_index();
-                                element_state.prepaint_range = prepaint_start..prepaint_end;
-                                element_state.cache_key.bounds = bounds;
-                                element_state.cache_key.content_mask = content_mask;
-                                element_state.was_fully_unclipped =
-                                    element_state.was_fully_unclipped && is_unclipped;
+                                element_state.pending_prepaint = Some(PendingPrepaint {
+                                    range: prepaint_start..prepaint_end,
+                                    translation: Some((
+                                        bounds,
+                                        content_mask,
+                                        element_state.was_fully_unclipped && is_unclipped,
+                                    )),
+                                });
                                 element_state.pending_translation = Some((delta, content_mask));
 
                                 return (None, element_state);
@@ -761,9 +778,10 @@ fn prepaint_view(
                         accessed_entities,
                         prepaint_range: prepaint_start..prepaint_end,
                         paint_range: PaintIndex::default()..PaintIndex::default(),
-                        last_painted_frame: window.frame_generation,
+                        last_painted_frame: None,
                         was_fully_unclipped: is_unclipped,
                         contains_untranslatable: false,
+                        pending_prepaint: None,
                         pending_translation: None,
                         cache_key: ViewElementCacheKey {
                             bounds,
@@ -825,6 +843,7 @@ fn paint_view(
                             cx.detect_accessed_entities(|cx| element.paint(window, cx));
                         element_state.accessed_entities.extend(accessed_entities);
                         element_state.cache_key.opacity = opacity;
+                        element_state.pending_prepaint = None;
                         element_state.pending_translation = None;
                         let paint_end = window.paint_index();
                         let paint_range = paint_start..paint_end;
@@ -834,7 +853,7 @@ fn paint_view(
                                 &paint_range,
                             );
                         element_state.paint_range = paint_range;
-                        element_state.last_painted_frame = window.frame_generation;
+                        element_state.last_painted_frame = Some(window.frame_generation);
                     } else {
                         if let Some((delta, content_mask)) =
                             element_state.pending_translation.take()
@@ -847,12 +866,22 @@ fn paint_view(
                         } else {
                             window.reuse_paint(element_state.paint_range.clone());
                         }
+                        if let Some(pending) = element_state.pending_prepaint.take() {
+                            element_state.prepaint_range = pending.range;
+                            if let Some((bounds, content_mask, was_fully_unclipped)) =
+                                pending.translation
+                            {
+                                element_state.cache_key.bounds = bounds;
+                                element_state.cache_key.content_mask = content_mask;
+                                element_state.was_fully_unclipped = was_fully_unclipped;
+                            }
+                        }
                         if element_state.cache_key.opacity.to_bits() != opacity.to_bits() {
                             window.request_animation_frame();
                         }
                         let paint_end = window.paint_index();
                         element_state.paint_range = paint_start..paint_end;
-                        element_state.last_painted_frame = window.frame_generation;
+                        element_state.last_painted_frame = Some(window.frame_generation);
                     }
 
                     ((), element_state)

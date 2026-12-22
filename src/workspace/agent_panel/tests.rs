@@ -22269,3 +22269,199 @@ fn agent_panel_plan_strip_renders_all_step_statuses_and_readonly_agy_subagent() 
 
     Ok(())
 }
+
+#[test]
+fn cached_movable_survives_rolled_back_transact_prepaint() -> Result<()> {
+    use gpui::{
+        AnyElement, App, AvailableSpace, Bounds, Context, Element, ElementId, GlobalElementId,
+        InspectorElementId, IntoElement, LayoutId, ParentElement as _, Pixels, Render, Style,
+        Styled as _, Window, div,
+    };
+
+    struct TextChild {
+        label: &'static str,
+    }
+
+    impl Render for TextChild {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().w(px(120.)).h(px(24.)).child(self.label)
+        }
+    }
+
+    struct ProbeElement {
+        child: Entity<TextChild>,
+        probe_in_transact: bool,
+        draw_child: bool,
+        prefix_lines: usize,
+    }
+
+    impl IntoElement for ProbeElement {
+        type Element = Self;
+        fn into_element(self) -> Self::Element {
+            self
+        }
+    }
+
+    impl Element for ProbeElement {
+        type RequestLayoutState = ();
+        type PrepaintState = Option<AnyElement>;
+
+        fn id(&self) -> Option<ElementId> {
+            None
+        }
+
+        fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+            None
+        }
+
+        fn request_layout(
+            &mut self,
+            _: Option<&GlobalElementId>,
+            _: Option<&InspectorElementId>,
+            window: &mut Window,
+            cx: &mut App,
+        ) -> (LayoutId, ()) {
+            (
+                window.request_layout(
+                    Style {
+                        size: size(px(200.).into(), px(200.).into()),
+                        ..Default::default()
+                    },
+                    None,
+                    cx,
+                ),
+                (),
+            )
+        }
+
+        fn prepaint(
+            &mut self,
+            _: Option<&GlobalElementId>,
+            _: Option<&InspectorElementId>,
+            bounds: Bounds<Pixels>,
+            _: &mut (),
+            window: &mut Window,
+            cx: &mut App,
+        ) -> Option<AnyElement> {
+            if self.probe_in_transact {
+                let _: std::result::Result<(), ()> = window.transact(|window| {
+                    // Shape extra text lines before probing the cached child so its saved
+                    // LineLayoutIndex lies past the truncated length after rollback.
+                    for i in 0..self.prefix_lines {
+                        let mut filler = div()
+                            .w(px(120.))
+                            .h(px(16.))
+                            .child(format!("probe-filler-{i}"))
+                            .into_any_element();
+                        filler.layout_as_root(
+                            size(px(120.).into(), AvailableSpace::MinContent),
+                            window,
+                            cx,
+                        );
+                        filler.prepaint_at(bounds.origin, window, cx);
+                    }
+                    let mut probed = self
+                        .child
+                        .clone()
+                        .cached_movable(div().w(px(120.)).h(px(24.)).style().clone());
+                    probed.layout_as_root(
+                        size(px(120.).into(), AvailableSpace::MinContent),
+                        window,
+                        cx,
+                    );
+                    probed.prepaint_at(bounds.origin, window, cx);
+                    Err(())
+                });
+            }
+
+            if self.draw_child {
+                let mut child = self
+                    .child
+                    .clone()
+                    .cached_movable(div().w(px(120.)).h(px(24.)).style().clone());
+                child.layout_as_root(
+                    size(px(120.).into(), AvailableSpace::MinContent),
+                    window,
+                    cx,
+                );
+                child.prepaint_at(bounds.origin, window, cx);
+                Some(child)
+            } else {
+                None
+            }
+        }
+
+        fn paint(
+            &mut self,
+            _: Option<&GlobalElementId>,
+            _: Option<&InspectorElementId>,
+            _: Bounds<Pixels>,
+            _: &mut (),
+            child: &mut Option<AnyElement>,
+            window: &mut Window,
+            cx: &mut App,
+        ) {
+            if let Some(child) = child.as_mut() {
+                child.paint(window, cx);
+            }
+        }
+    }
+
+    struct Root {
+        child: Entity<TextChild>,
+        probe_in_transact: bool,
+        draw_child: bool,
+        prefix_lines: usize,
+    }
+
+    impl Render for Root {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            ProbeElement {
+                child: self.child.clone(),
+                probe_in_transact: self.probe_in_transact,
+                draw_child: self.draw_child,
+                prefix_lines: self.prefix_lines,
+            }
+        }
+    }
+
+    let mut cx = gpui::TestAppContext::single();
+    let child = cx.new(|_| TextChild {
+        label: "probed-cached-row",
+    });
+    let window = cx.add_window(|_, _| Root {
+        child: child.clone(),
+        probe_in_transact: true,
+        draw_child: false,
+        prefix_lines: 4,
+    });
+
+    // Frame 1: probe child inside a failing transact (cache miss).
+    cx.update_window(window.into(), |_, window, cx| {
+        window.draw(cx).clear(cx);
+    })?;
+
+    // Frame 2: draw the child for real. Previously panicked in LineLayoutCache::reuse_layouts.
+    window.update(&mut cx, |root, _, cx| {
+        root.probe_in_transact = false;
+        root.draw_child = true;
+        cx.notify();
+    })?;
+    cx.update_window(window.into(), |_, window, cx| {
+        window.draw(cx).clear(cx);
+    })?;
+
+    // Frame 3: probe the now-cached child inside a failing transact (cache hit), then draw it
+    // in the same frame.
+    window.update(&mut cx, |root, _, cx| {
+        root.probe_in_transact = true;
+        root.draw_child = true;
+        root.prefix_lines = 4;
+        cx.notify();
+    })?;
+    cx.update_window(window.into(), |_, window, cx| {
+        window.draw(cx).clear(cx);
+    })?;
+
+    Ok(())
+}
