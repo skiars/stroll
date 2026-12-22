@@ -28,7 +28,7 @@ use crate::{
     agent::protocol::{AgentRunState, DeliveryMode},
     workspace::{
         Palette, Workspace, WorkspaceView, action_button, compact_icon_button,
-        hover_info::ArrowHover, icon, pane_scrollbar, quiet_button,
+        hover_info::ArrowHover, icon, pane_scrollbar, quiet_button, search_field_background,
     },
 };
 
@@ -749,6 +749,7 @@ impl Workspace {
                     .child(
                         Input::new(&self.agent_panel.file_picker_filter)
                             .small()
+                            .bg(search_field_background(cx))
                             .cleanable(true)
                             .w_full(),
                     ),

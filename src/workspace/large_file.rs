@@ -29,7 +29,7 @@ use regex::bytes::RegexBuilder;
 use rust_i18n::t;
 
 use super::{
-    format_binary_size,
+    format_binary_size, search_field_background,
     viewport_highlight::{LexicalKind, tokenize_line_slice},
 };
 
@@ -1911,9 +1911,11 @@ impl Render for LargeFileView {
                         .border_b_1()
                         .border_color(border)
                         .child(
-                            div()
-                                .w(px(260.))
-                                .child(Input::new(&self.find_input).xsmall()),
+                            div().w(px(260.)).child(
+                                Input::new(&self.find_input)
+                                    .xsmall()
+                                    .bg(search_field_background(cx)),
+                            ),
                         )
                         .child(
                             Button::new("large-file-case-btn")

@@ -1022,6 +1022,7 @@ fn find_field(
     label: impl Into<SharedString>,
     error: Option<String>,
     danger: Hsla,
+    background: Hsla,
     compact_height: Option<Pixels>,
 ) -> impl IntoElement {
     let label = label.into();
@@ -1043,6 +1044,7 @@ fn find_field(
         .child(
             input
                 .compact_field()
+                .bg(background)
                 .when_some(compact_height, |input, height| input.h(height))
                 .aria_label(accessible_name)
                 .focus_bordered(!invalid)
@@ -1350,6 +1352,7 @@ impl<T: SearchTarget> Render for SearchPanel<T> {
                         t!("Input.Find"),
                         search_error,
                         danger,
+                        cx.theme().background.alpha(0.48),
                         compact_height,
                     ))
                     .when(allow_replace, |row| {
@@ -1449,6 +1452,7 @@ impl<T: SearchTarget> Render for SearchPanel<T> {
                             t!("Input.Replace"),
                             replacement_error,
                             danger,
+                            cx.theme().background.alpha(0.48),
                             compact_height,
                         ))
                         .child(div().w(before_navigation).flex_shrink_0())

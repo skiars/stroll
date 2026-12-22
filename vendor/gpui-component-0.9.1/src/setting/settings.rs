@@ -1,7 +1,7 @@
 use std::ops::Range;
 
 use crate::{
-    Icon, IconName, Sizable, Size, StyledExt,
+    ActiveTheme as _, Icon, IconName, Sizable, Size, StyledExt,
     empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
     group_box::GroupBoxVariant,
     h_resizable,
@@ -218,6 +218,7 @@ impl Settings {
                             .debug_selector(|| "settings-search-field".into())
                             .child(
                                 Input::new(&search_input)
+                                    .bg(cx.theme().background.alpha(0.48))
                                     .prefix(
                                         div()
                                             .flex()

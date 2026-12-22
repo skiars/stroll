@@ -17,6 +17,7 @@ use crate::{
     agent::{AgentProtocol, session_index::PreviewRole},
     workspace::{
         Palette, Workspace, action_button, compact_icon_button, icon, pane_scrollbar, quiet_button,
+        search_field_background,
     },
 };
 
@@ -1283,6 +1284,7 @@ impl Workspace {
                             .child(
                                 Input::new(&self.agent_panel.session_manager_filter)
                                     .small()
+                                    .bg(search_field_background(cx))
                                     .cleanable(true)
                                     .w_full(),
                             ),

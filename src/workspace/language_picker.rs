@@ -13,7 +13,7 @@ use gpui_kit_assets::IconName;
 
 use super::{
     OpenFile, Palette, STATUS_BUTTON_HEIGHT, SelectLanguage, Workspace, WorkspaceView,
-    baseline_aligned, icon, quiet_button, text_base_size,
+    baseline_aligned, icon, quiet_button, search_field_background, text_base_size,
 };
 use crate::language::resources::LanguageOption;
 
@@ -332,6 +332,7 @@ impl Workspace {
                         panel.child(
                             Input::new(&input)
                                 .small()
+                                .bg(search_field_background(cx))
                                 .aria_label(t!("language_picker.title")),
                         )
                     })

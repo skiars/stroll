@@ -869,6 +869,16 @@ fn locator_query_aligns_leading_search_icon_and_trailing_options() -> Result<()>
                 && (left_inset - bottom_inset).abs() <= px(0.5),
             "expected equal icon insets, got left={left_inset:?}, top={top_inset:?}, bottom={bottom_inset:?}"
         );
+        visual.update(|window, cx| {
+            let scaled = field.scale(window.scale_factor());
+            let fill = crate::workspace::search_field_background(cx);
+            assert!(
+                window.painted_quads().iter().any(|quad| {
+                    quad.bounds == scaled && quad.background.as_solid() == Some(fill)
+                }),
+                "missing translucent search background for locator-query"
+            );
+        });
     };
 
     visual.simulate_resize(size(px(1050.), px(650.)));

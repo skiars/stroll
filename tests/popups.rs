@@ -784,7 +784,7 @@ fn popup_material_uses_the_web_theme_colors_and_filter(cx: &mut gpui::TestAppCon
                 .as_solid()
                 .unwrap();
             assert_eq!(fill, gpui::Hsla::from(rgb(color)).alpha(0.5));
-            assert_eq!(material.backdrop_blur, Some(px(20.)));
+            assert_eq!(material.backdrop_blur, Some(px(16.)));
             assert_eq!(material.backdrop_saturation, Some(1.6));
         }
     });
@@ -2470,7 +2470,7 @@ fn popover_arrow_joins_the_material_at_fractional_scales() -> anyhow::Result<()>
                 assert!(
                     scene.backdrop_blurs.iter().any(|blur| {
                         (blur.bounds.left().0 - base.0).abs() <= 1.
-                            && (blur.radius.0 / scale - 20.).abs() < 0.01
+                            && (blur.radius.0 / scale - 16.).abs() < 0.01
                             && (blur.bounds.bottom().0 - (SIZE.height.as_f32() - 8.) * scale).abs()
                                 <= 2.
                     }),

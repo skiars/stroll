@@ -25,7 +25,7 @@ use crate::{
     },
     workspace::{
         Palette, Workspace, action_button, compact_icon_button, file_name, git_time, icon,
-        pane_scrollbar, quiet_button,
+        pane_scrollbar, quiet_button, search_field_background,
     },
 };
 
@@ -863,6 +863,7 @@ impl Workspace {
                             .child(
                                 Input::new(&self.agent_panel.session_filter)
                                     .small()
+                                    .bg(search_field_background(cx))
                                     .cleanable(true)
                                     .w_full(),
                             ),

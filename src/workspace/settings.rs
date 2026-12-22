@@ -3095,6 +3095,16 @@ mod tests {
                 (left - top).abs() <= px(0.5) && (left - bottom).abs() <= px(0.5),
                 "settings search icon insets: left={left:?}, top={top:?}, bottom={bottom:?}"
             );
+            visual.update(|window, cx| {
+                let scaled = field.scale(window.scale_factor());
+                let fill = crate::workspace::search_field_background(cx);
+                assert!(
+                    window.painted_quads().iter().any(|quad| {
+                        quad.bounds == scaled && quad.background.as_solid() == Some(fill)
+                    }),
+                    "missing translucent search background for settings-search-field"
+                );
+            });
         };
         assert_search_insets(visual);
         assert!(

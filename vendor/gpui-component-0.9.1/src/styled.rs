@@ -85,7 +85,7 @@ pub(crate) fn popup_color(cx: &App) -> Hsla {
 /// Apply the same material to every in-window popup.
 pub fn popup_material<E: Styled>(mut element: E, cx: &App) -> E {
     if POPUP_BACKDROP_SUPPORTED {
-        element.style().backdrop_blur = Some(px(20.));
+        element.style().backdrop_blur = Some(px(16.));
         element.style().backdrop_saturation = Some(1.6);
     }
     element.bg(popup_color(cx))

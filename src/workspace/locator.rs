@@ -46,7 +46,7 @@ use crate::{
 
 use super::{
     FileOpen, Palette, Workspace, WorkspaceView, compact_icon_button, file_name, file_type_icon,
-    icon, icon_button, input_icon_inset, pane_resize_handle,
+    icon, icon_button, input_icon_inset, pane_resize_handle, search_field_background,
 };
 
 #[cfg(test)]
@@ -4235,7 +4235,7 @@ impl Workspace {
                 )
             })
             .when(!projects, |area| {
-                area.child(self.locator_options(workspace, colors, height))
+                area.child(self.locator_options(workspace, colors, height, cx))
             })
     }
 
@@ -4254,6 +4254,7 @@ impl Workspace {
         Input::new(&self.locator.inputs().query)
             .w_full()
             .min_w_0()
+            .bg(search_field_background(cx))
             .pl(leading_inset)
             .pr(if mode == Mode::Text {
                 LOCATOR_QUERY_TRAILING_INSET
@@ -4438,6 +4439,7 @@ impl Workspace {
         workspace: WeakEntity<Self>,
         colors: Palette,
         height: Pixels,
+        cx: &App,
     ) -> impl IntoElement {
         let mode = self.locator.mode;
         let markdown = self.view == WorkspaceView::Docs;
@@ -4545,12 +4547,18 @@ impl Workspace {
                                 .child(
                                     Input::new(&self.locator.inputs().include)
                                         .disabled(!scope_open)
+                                        .when(scope_open, |input| {
+                                            input.bg(search_field_background(cx))
+                                        })
                                         .tab_index(if scope_open { 0 } else { -1 })
                                         .w_full(),
                                 )
                                 .child(
                                     Input::new(&self.locator.inputs().exclude)
                                         .disabled(!scope_open)
+                                        .when(scope_open, |input| {
+                                            input.bg(search_field_background(cx))
+                                        })
                                         .tab_index(if scope_open { 0 } else { -1 })
                                         .w_full(),
                                 )

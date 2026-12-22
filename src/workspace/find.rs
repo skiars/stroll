@@ -793,6 +793,20 @@ mod tests {
                     frame(visual);
                     visual.update(|window, cx| {
                         let theme = cx.theme();
+                        let fill = crate::workspace::search_field_background(cx);
+                        for (selector, bounds) in [
+                            ("find-query-field", search),
+                            ("find-replacement-field", replacement),
+                        ] {
+                            let scaled = bounds.scale(window.scale_factor());
+                            assert!(
+                                window.painted_quads().iter().any(|quad| {
+                                    quad.bounds == scaled
+                                        && quad.background.as_solid() == Some(fill)
+                                }),
+                                "missing translucent search background for {selector} in {mode:?}"
+                            );
+                        }
                         let center = options.center().scale(window.scale_factor());
                         let fill =
                             gpui::Background::from(theme.primary.mix_oklab(theme.popover, 0.33));
