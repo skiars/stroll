@@ -2549,6 +2549,8 @@ impl Workspace {
                     .mb_1p5()
                     .p_2p5()
                     .gap_1p5()
+                    .min_w_0()
+                    .overflow_hidden()
                     .rounded(px(10.))
                     .bg(colors.soft.opacity(0.85))
                     .border_1()
@@ -2568,6 +2570,8 @@ impl Workspace {
                                 div()
                                     .flex_1()
                                     .min_w_0()
+                                    .overflow_hidden()
+                                    .line_clamp(4)
                                     .text_xs()
                                     .font_semibold()
                                     .text_color(colors.ink)
@@ -2600,7 +2604,9 @@ impl Workspace {
                                 div()
                                     .id("agent-permission-detail")
                                     .debug_selector(|| "agent-permission-detail".into())
-                                    .max_h(px(72.))
+                                    .w_full()
+                                    .min_w_0()
+                                    .max_h(px(120.))
                                     .overflow_y_scroll()
                                     .px_2()
                                     .py_1()
@@ -2631,6 +2637,8 @@ impl Workspace {
                                         format!("agent-permission-loc:{loc_idx}")
                                     })
                                     .h(px(20.))
+                                    .max_w_full()
+                                    .min_w_0()
                                     .px_1p5()
                                     .gap_1()
                                     .items_center()
@@ -2644,6 +2652,8 @@ impl Workspace {
                                     .child(icon(IconName::FileText, colors.accent, 10.))
                                     .child(
                                         div()
+                                            .min_w_0()
+                                            .truncate()
                                             .text_size(micro_size)
                                             .text_color(colors.ink)
                                             .child(chip_label),
@@ -2659,50 +2669,48 @@ impl Workspace {
                             }),
                         ))
                     })
-                    .child(
-                        h_flex()
-                            .flex_wrap()
-                            .gap_1p5()
-                            .children(options.iter().enumerate().map(|(opt_idx, option)| {
-                                let opt_id = id.clone();
-                                let value = option.id.clone();
-                                let is_selected = opt_idx == selected;
-                                let btn = action_button(SharedString::from(format!(
-                                    "agent-interaction-option:{opt_idx}"
-                                )))
-                                .debug_selector(move || {
-                                    format!("agent-interaction-option:{opt_idx}")
-                                });
-                                let btn = match option.kind {
-                                    PermissionOptionKind::AllowOnce => btn.primary(),
-                                    PermissionOptionKind::RejectOnce
-                                    | PermissionOptionKind::RejectAlways => btn.danger(),
-                                    PermissionOptionKind::AllowAlways
-                                    | PermissionOptionKind::Other => btn.secondary(),
-                                };
-                                div()
-                                    .p(px(1.5))
-                                    .rounded(px(7.))
-                                    .border_2()
-                                    .border_color(if is_selected {
-                                        colors.accent
-                                    } else {
-                                        transparent_black()
-                                    })
-                                    .child(btn.small().label(option.label.clone()).on_click(
-                                        cx.listener(move |this, _, window, cx| {
-                                            this.respond_agent_interaction(
-                                                InteractionResponse::Value {
-                                                    id: opt_id.clone(),
-                                                    value: value.clone(),
-                                                },
-                                                window,
-                                                cx,
-                                            );
-                                        }),
-                                    ))
-                            })),
-                    )
+                    .child(h_flex().min_w_0().flex_wrap().gap_1p5().children(
+                        options.iter().enumerate().map(|(opt_idx, option)| {
+                            let opt_id = id.clone();
+                            let value = option.id.clone();
+                            let is_selected = opt_idx == selected;
+                            let btn = action_button(SharedString::from(format!(
+                                "agent-interaction-option:{opt_idx}"
+                            )))
+                            .debug_selector(move || format!("agent-interaction-option:{opt_idx}"));
+                            let btn = match option.kind {
+                                PermissionOptionKind::AllowOnce => btn.primary(),
+                                PermissionOptionKind::RejectOnce
+                                | PermissionOptionKind::RejectAlways => btn.danger(),
+                                PermissionOptionKind::AllowAlways | PermissionOptionKind::Other => {
+                                    btn.secondary()
+                                }
+                            };
+                            div()
+                                .max_w_full()
+                                .min_w_0()
+                                .p(px(1.5))
+                                .rounded(px(7.))
+                                .border_2()
+                                .border_color(if is_selected {
+                                    colors.accent
+                                } else {
+                                    transparent_black()
+                                })
+                                .child(btn.small().label(option.label.clone()).on_click(
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.respond_agent_interaction(
+                                            InteractionResponse::Value {
+                                                id: opt_id.clone(),
+                                                value: value.clone(),
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                                ))
+                        }),
+                    ))
                     .into_any_element()
             }
             InteractionRequest::Form {

@@ -22578,3 +22578,147 @@ fn coalesce_agent_events_merges_consecutive_updates_and_preserves_order() {
         AgentEvent::MessageUpdated { id, .. } if id == "m2"
     ));
 }
+
+#[test]
+fn agent_panel_permission_dialog_clamps_long_command_without_overflow() -> Result<()> {
+    use crate::agent::{
+        AgentEndpoint, AgentProfile, AgentProtocol, ProjectAgentHub,
+        protocol::{
+            AgentCapabilities, AgentSessionSnapshot, InteractionRequest, PermissionOption,
+            PermissionOptionKind,
+        },
+    };
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(root.join("src/lib.rs"), "pub fn value() -> i32 { 1 }\n")?;
+    init_git_repo(&root)?;
+
+    let (app, workspace, handle) =
+        setup_workspace(&root, "[lsp]\nenabled = false\n", Some("src/lib.rs"))?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    let project_key = visual.update(|_, cx| {
+        workspace
+            .read(cx)
+            .repository
+            .as_deref()
+            .map(ProjectAgentHub::project_key)
+            .unwrap()
+    });
+    let profile_acp = AgentProfile {
+        id: "acp".into(),
+        label: "ACP".into(),
+        protocol: AgentProtocol::Acp,
+        command: "acp".into(),
+        args: Vec::new(),
+        env: Default::default(),
+    };
+    let driver = MockBatch2Driver::new(AgentCapabilities::default());
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.session.agent_open = Some(true);
+            let h = this.agent_panel.hub.insert(
+                project_key,
+                root.clone(),
+                profile_acp,
+                AgentEndpoint::Local,
+                driver.clone(),
+            );
+            this.attach_agent_handle(h, window, cx);
+        });
+    });
+    driver.emit(AgentEvent::Ready {
+        state: AgentSessionSnapshot {
+            session_id: Some("acp-long-perm-1".into()),
+            ..Default::default()
+        },
+        models: Vec::new(),
+        thinking_levels: Vec::new(),
+        messages: Vec::new(),
+    });
+    wait(visual, "agent panel open and idle", |visual| {
+        visual.debug_bounds("agent-panel").is_some()
+            && visual.update(|_, cx| {
+                matches!(
+                    workspace.read(cx).agent_panel.run_state,
+                    AgentRunState::Idle
+                )
+            })
+    })?;
+
+    let long_title = format!(
+        "Run shell command with many flags {}",
+        " --very-long-option=value".repeat(40)
+    );
+    let long_detail = "echo step && ".repeat(60);
+    let long_location = format!("src/{}.rs:1", "very_long_filename_segment_".repeat(8));
+    driver.emit(AgentEvent::InteractionRequested(
+        InteractionRequest::Permission {
+            id: "perm-long".into(),
+            title: long_title,
+            detail: Some(long_detail),
+            locations: vec![long_location],
+            options: vec![
+                PermissionOption {
+                    id: "allow_once".into(),
+                    label: "Allow once".into(),
+                    kind: PermissionOptionKind::AllowOnce,
+                },
+                PermissionOption {
+                    id: "reject_once".into(),
+                    label: "Reject".into(),
+                    kind: PermissionOptionKind::RejectOnce,
+                },
+            ],
+            source_session_id: None,
+            source_session_title: None,
+        },
+    ));
+
+    wait(visual, "long permission dialog rendered", |visual| {
+        visual.debug_bounds("agent-interaction-bar").is_some()
+            && visual.debug_bounds("agent-permission-detail").is_some()
+            && visual.debug_bounds("agent-permission-loc:0").is_some()
+            && visual.debug_bounds("agent-interaction-option:0").is_some()
+            && visual.debug_bounds("agent-interaction-option:1").is_some()
+    })?;
+
+    let panel_bounds = visual.debug_bounds("agent-panel").unwrap();
+    let bar_bounds = visual.debug_bounds("agent-interaction-bar").unwrap();
+    let detail_bounds = visual.debug_bounds("agent-permission-detail").unwrap();
+    let loc_bounds = visual.debug_bounds("agent-permission-loc:0").unwrap();
+    let allow_bounds = visual.debug_bounds("agent-interaction-option:0").unwrap();
+    let reject_bounds = visual.debug_bounds("agent-interaction-option:1").unwrap();
+
+    assert!(
+        bar_bounds.left() >= panel_bounds.left() - px(1.)
+            && bar_bounds.right() <= panel_bounds.right() + px(1.),
+        "permission bar overflowed agent panel horizontally: bar={bar_bounds:?}, panel={panel_bounds:?}"
+    );
+    assert!(
+        detail_bounds.size.height <= px(121.),
+        "permission detail height exceeded 120px cap: {detail_bounds:?}"
+    );
+    assert!(
+        detail_bounds.right() <= bar_bounds.right() + px(1.),
+        "permission detail overflowed bar horizontally: detail={detail_bounds:?}, bar={bar_bounds:?}"
+    );
+    assert!(
+        loc_bounds.right() <= bar_bounds.right() + px(1.),
+        "permission location chip overflowed bar horizontally: loc={loc_bounds:?}, bar={bar_bounds:?}"
+    );
+    assert!(
+        allow_bounds.bottom() <= bar_bounds.bottom() + px(1.)
+            && reject_bounds.bottom() <= bar_bounds.bottom() + px(1.),
+        "permission action buttons clipped outside bar: allow={allow_bounds:?}, reject={reject_bounds:?}, bar={bar_bounds:?}"
+    );
+    assert!(
+        bar_bounds.bottom() <= panel_bounds.bottom() + px(1.),
+        "permission bar overflowed agent panel vertically: bar={bar_bounds:?}, panel={panel_bounds:?}"
+    );
+
+    Ok(())
+}

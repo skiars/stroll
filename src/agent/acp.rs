@@ -7666,7 +7666,7 @@ fn extract_permission_detail(raw_input: Option<&Value>) -> Option<String> {
         raw.to_string()
     };
 
-    const MAX_DETAIL_CHARS: usize = 240;
+    const MAX_DETAIL_CHARS: usize = 512;
     let mut chars = text.chars();
     let snippet: String = chars.by_ref().take(MAX_DETAIL_CHARS).collect();
     if chars.next().is_some() {
@@ -8572,5 +8572,17 @@ mod tests {
             format_session_start_error("session/new", &auth_in_details),
             "ACP session/new requires authentication. Sign in with your CLI (`agy`, `agy acp --login`, or `codex login`) and retry. (Internal error: codex login required)"
         );
+    }
+
+    #[test]
+    fn extract_permission_detail_truncates_at_512_chars() {
+        let exact = "a".repeat(512);
+        let exact_input = json!({ "command": exact });
+        assert_eq!(extract_permission_detail(Some(&exact_input)), Some(exact));
+
+        let long = "b".repeat(600);
+        let long_input = json!({ "command": long });
+        let expected = format!("{}...", "b".repeat(512));
+        assert_eq!(extract_permission_detail(Some(&long_input)), Some(expected));
     }
 }
