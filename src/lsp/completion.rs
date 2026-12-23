@@ -127,11 +127,16 @@ impl CompletionQuery<'_> {
             Some(CompletionTextEdit::InsertAndReplace(edit)) => edit.insert.start,
             None => self.text.offset_to_position(self.start),
         };
+        let caret = self.caret.min(self.text.len());
         let start = self.text.position_to_offset(&start);
-        self.caret
+        if start > caret || !self.text.is_char_boundary(start) || !self.text.is_char_boundary(caret)
+        {
+            return self.start.min(caret);
+        }
+        caret
             - self
                 .text
-                .slice(start..self.caret)
+                .slice(start..caret)
                 .chars()
                 .reversed()
                 .take_while(|&ch| !matches!(ch, '/' | '#'))
@@ -158,7 +163,11 @@ fn allow_trigger_character(
     insertion_start: Option<usize>,
     ch: char,
 ) -> bool {
-    let pos = insertion_start.unwrap_or_else(|| caret.saturating_sub(ch.len_utf8()));
+    let pos = text.floor_char_boundary(
+        insertion_start
+            .unwrap_or_else(|| caret.saturating_sub(ch.len_utf8()))
+            .min(text.len()),
+    );
     let syntax = editor.syntax_context_at(pos);
     let line_start = text.line_start_offset(text.offset_to_point(pos).row);
     let trimmed = text.slice(line_start..pos).to_string();
@@ -465,4 +474,29 @@ fn normalize_completion(text: &Rope, offset: usize, item: &mut CompletionItem) -
         }
     }
     Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_for_item_guards_out_of_order_or_mid_utf8_range() {
+        let text = Rope::from("中文/path");
+        let query = CompletionQuery {
+            text: &text,
+            start: 0,
+            caret: 3, // right after '中'
+            activation: CompletionActivation::Link,
+        };
+        let item = CompletionItem {
+            label: "item".into(),
+            text_edit: Some(CompletionTextEdit::Edit(lsp_types::TextEdit {
+                range: LspRange::new(Position::new(0, 2), Position::new(0, 2)), // after caret
+                new_text: "item".into(),
+            })),
+            ..Default::default()
+        };
+        assert_eq!(query.start_for_item(&item), 0);
+    }
 }

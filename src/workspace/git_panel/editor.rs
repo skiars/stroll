@@ -372,7 +372,8 @@ impl Projection {
             .lines
             .iter()
             .position(|line| line.as_ref().is_some_and(|line| &line.position == position))?;
-        Some(self.text.line_start_offset(line) + column.min(self.text.slice_line(line).len()))
+        let raw = self.text.line_start_offset(line) + column.min(self.text.slice_line(line).len());
+        Some(self.text.floor_char_boundary(raw))
     }
 }
 
@@ -4165,5 +4166,29 @@ impl GitPanel {
             });
             _ = panel.update(cx, |panel, cx| panel.align_visible_snapshots(cx));
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn projection_offset_snaps_mid_utf8_column_to_char_boundary() {
+        let pos = DiffLinePosition::new("demo.txt", DiffSide::Modified, 1);
+        let projection = Projection {
+            lines: vec![Some(Line {
+                position: pos.clone(),
+                source: None,
+                bytes: 0..6,
+            })],
+            text: Rope::from("中文"),
+            ..Projection::default()
+        };
+        assert_eq!(projection.offset(&pos, 0), Some(0));
+        assert_eq!(projection.offset(&pos, 1), Some(0));
+        assert_eq!(projection.offset(&pos, 3), Some(3));
+        assert_eq!(projection.offset(&pos, 4), Some(3));
+        assert_eq!(projection.offset(&pos, 99), Some(6));
     }
 }

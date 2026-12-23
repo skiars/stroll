@@ -119,7 +119,11 @@ fn scan_unicode_regex_rope(
     }
 
     let mut ranges = Vec::new();
-    let overlap = (raw_query.len() * 4).max(LONG_LINE_REGEX_OVERLAP_BYTES);
+    let overlap = raw_query
+        .len()
+        .saturating_mul(4)
+        .max(LONG_LINE_REGEX_OVERLAP_BYTES)
+        .min(LONG_LINE_REGEX_CHUNK_BYTES / 2);
     let mut line_offset = 0usize;
     for (row, line) in scoped.lines(LineType::LF).enumerate() {
         if (row & 255) == 0 && cancel.load(Ordering::Relaxed) {
@@ -162,7 +166,7 @@ fn scan_unicode_regex_rope(
                     break;
                 }
                 let next_start = line.floor_char_boundary(win_end.saturating_sub(overlap));
-                win_start = next_start.max(win_start + 1);
+                win_start = next_start.max(line.ceil_char_boundary(win_start + 1));
             }
         }
         line_offset += line_len;

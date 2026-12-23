@@ -576,3 +576,31 @@ function f(name: string) {}
         "text.code.span.doc"
     ));
 }
+
+#[test]
+fn lean_doc_comment_handles_multibyte_char_at_scan_limit() {
+    let mut app = HeadlessAppContext::new(gpui_platform::current_platform(true).text_system());
+    app.update(|cx| {
+        gpui_component::init(cx);
+        initialize_builtin_languages(cx);
+    });
+
+    const MAX_DOC_BYTES: usize = 512 * 1024;
+    let mut source = String::from("/-- ");
+    source.push_str(&"a".repeat(MAX_DOC_BYTES - source.len() - 1));
+    source.push('∀');
+    source.push_str(" -/\ntheorem ok : True := by\n  sorry\n");
+
+    let mut hl = SyntaxHighlighter::new("lean4");
+    let rope = Rope::from(source.as_str());
+    assert!(!source.is_char_boundary(MAX_DOC_BYTES));
+    assert!(hl.update(None, &rope, None));
+}
+
+#[test]
+fn doc_comment_mismatched_backticks_with_utf8_do_not_panic() {
+    let source = "/// [```中文`]\n/// [```中文`](https://example.com)\nfn f() {}\n";
+    let mut hl = SyntaxHighlighter::new("rust");
+    let rope = Rope::from(source);
+    assert!(hl.update(None, &rope, None));
+}

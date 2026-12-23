@@ -624,7 +624,10 @@ fn extract_lean_doc_block(text: &Rope, block_start: usize) -> RawDocBlock {
     let mut excluded = Vec::new();
     let mut block_end = text.len();
 
-    let scan_limit = (block_start + MAX_DOC_BYTES).min(text.len());
+    let mut scan_limit = block_start.saturating_add(MAX_DOC_BYTES).min(text.len());
+    while scan_limit > block_start && !text.is_char_boundary(scan_limit) {
+        scan_limit -= 1;
+    }
     let slice_str = text.slice(block_start..scan_limit).to_string();
     let bytes = slice_str.as_bytes();
     let mut i = 3usize.min(bytes.len());
@@ -2264,7 +2267,7 @@ fn parse_link_or_shortcut(
         }
         let inner_start = start + 1 + ticks;
         let inner_end = close - ticks;
-        if inner_start < inner_end && s[close - ticks..close].bytes().all(|b| b == b'`') {
+        if inner_start < inner_end && bytes[close - ticks..close].iter().all(|&b| b == b'`') {
             push_line_capture(
                 out,
                 line,
@@ -2316,7 +2319,7 @@ fn emit_link_label(
         }
         let inner_start = range.start + ticks;
         let inner_end = range.end - ticks;
-        if inner_start < inner_end && s[inner_end..range.end].bytes().all(|b| b == b'`') {
+        if inner_start < inner_end && bytes[inner_end..range.end].iter().all(|&b| b == b'`') {
             push_line_capture(
                 out,
                 line,
@@ -2982,5 +2985,30 @@ function f(name) {}
             0,
             "text.code.span.doc"
         ));
+    }
+
+    #[test]
+    fn extract_lean_doc_block_floors_scan_limit_on_char_boundary() {
+        // Place a 3-byte UTF-8 character straddling `MAX_DOC_BYTES`.
+        let mut source = String::from("/-- ");
+        source.push_str(&"a".repeat(MAX_DOC_BYTES - source.len() - 1));
+        source.push('∀');
+        source.push_str(" -/\n");
+
+        let rope = Rope::from(source.as_str());
+        assert!(!rope.is_char_boundary(MAX_DOC_BYTES));
+
+        let block = extract_lean_doc_block(&rope, 0);
+        assert_eq!(block.byte_range.start, 0);
+        assert_eq!(block.byte_range.end, MAX_DOC_BYTES - 1);
+        assert!(rope.is_char_boundary(block.byte_range.end));
+    }
+
+    #[test]
+    fn mismatched_backticks_with_utf8_links_do_not_panic() {
+        let source = "/// [```中文`]\n/// [```中文`](https://example.com)\nfn f() {}\n";
+        let mut hl = SyntaxHighlighter::new("rust");
+        let rope = Rope::from(source);
+        assert!(hl.update(None, &rope, None));
     }
 }

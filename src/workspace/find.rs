@@ -236,7 +236,11 @@ fn scan_regex_rope(
     let started = Instant::now();
     let mut ranges = Vec::new();
     let mut had_empty = false;
-    let overlap = (raw_query.len() * 4).max(LONG_LINE_SCAN_OVERLAP_BYTES);
+    let overlap = raw_query
+        .len()
+        .saturating_mul(4)
+        .max(LONG_LINE_SCAN_OVERLAP_BYTES)
+        .min(LONG_LINE_SCAN_CHUNK_BYTES / 2);
     let mut line_offset = 0usize;
 
     for (row, line) in scoped.lines(LineType::LF).enumerate() {
@@ -313,7 +317,7 @@ fn scan_regex_rope(
                     break;
                 }
                 let next_start = line.floor_char_boundary(win_end.saturating_sub(overlap));
-                win_start = next_start.max(win_start + 1);
+                win_start = next_start.max(line.ceil_char_boundary(win_start + 1));
             }
         }
         line_offset += line_len;
@@ -1221,5 +1225,32 @@ mod tests {
                 "opening floating find while scrolled down must not jump: before={scrolled_before}, after={scrolled_after}"
             );
         })
+    }
+
+    #[test]
+    fn scan_regex_rope_long_multibyte_line_stays_on_char_boundaries() {
+        let half = "中".repeat((LONG_LINE_SCAN_CHUNK_BYTES / 3) + 100);
+        let line = format!("{half}needle{}{half}needle", "文".repeat(10));
+        let expected_first = half.len();
+        let expected_second = half.len() + "needle".len() + "文".len() * 10 + half.len();
+        let rope = Rope::from(line.as_str());
+        assert!(rope.len() > LONG_LINE_SCAN_CHUNK_BYTES);
+
+        let pattern = Regex::new("needle").unwrap();
+        let cancel = AtomicBool::new(false);
+        let hits = scan_regex_rope(&pattern, "needle", false, &rope, None, &cancel).unwrap();
+        assert_eq!(
+            hits,
+            vec![
+                expected_first..expected_first + "needle".len(),
+                expected_second..expected_second + "needle".len(),
+            ]
+        );
+
+        // Large raw_query must clamp overlap to half the chunk size without stalling or panicking.
+        let huge_query = "x".repeat(LONG_LINE_SCAN_CHUNK_BYTES);
+        let huge_hits =
+            scan_regex_rope(&pattern, &huge_query, false, &rope, None, &cancel).unwrap();
+        assert_eq!(huge_hits, hits);
     }
 }

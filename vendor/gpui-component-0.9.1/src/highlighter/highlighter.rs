@@ -1119,6 +1119,13 @@ impl SyntaxHighlighter {
                 && let [range] = ranges.as_slice()
                 && let Some(tokenizer) = LanguageRegistry::singleton().tokenizer(&raw_language_name)
             {
+                if range.start_byte > range.end_byte
+                    || range.end_byte > text.len()
+                    || !text.is_char_boundary(range.start_byte)
+                    || !text.is_char_boundary(range.end_byte)
+                {
+                    continue;
+                }
                 non_combined_parses += 1;
                 let code = Rope::from(text.slice(range.start_byte..range.end_byte));
                 if let Some((captures, _)) = run_tokenizer(&tokenizer, &code, None, cancelled) {

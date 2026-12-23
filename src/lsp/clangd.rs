@@ -111,23 +111,25 @@ fn suppression_edit(
     while let Some(current) = node {
         if current.kind() == "comment" {
             let start = current.start_byte();
-            let comment = text.slice(start..end).to_string();
-            if start >= line_start && (comment.starts_with("//") || current.end_byte() == end) {
-                for (index, _) in comment.match_indices(NOLINT) {
-                    let suffix = &comment[index + NOLINT.len()..];
-                    if suffix.starts_with(|c: char| c.is_ascii_alphabetic()) {
-                        continue;
+            if start >= line_start && start <= end && text.is_char_boundary(start) {
+                let comment = text.slice(start..end).to_string();
+                if comment.starts_with("//") || current.end_byte() == end {
+                    for (index, _) in comment.match_indices(NOLINT) {
+                        let suffix = &comment[index + NOLINT.len()..];
+                        if suffix.starts_with(|c: char| c.is_ascii_alphabetic()) {
+                            continue;
+                        }
+                        let (checks, _) = suffix.strip_prefix('(')?.split_once(')')?;
+                        if checks.split(',').any(|existing| existing.trim() == check) {
+                            return None;
+                        }
+                        let offset = start + index + NOLINT.len() + 1 + checks.len();
+                        let separator = if checks.trim().is_empty() { "" } else { ", " };
+                        return Some(insert(text, offset, format!("{separator}{check}")));
                     }
-                    let (checks, _) = suffix.strip_prefix('(')?.split_once(')')?;
-                    if checks.split(',').any(|existing| existing.trim() == check) {
-                        return None;
+                    if comment.starts_with("//") {
+                        return Some(insert(text, end, format!(" {NOLINT}({check})")));
                     }
-                    let offset = start + index + NOLINT.len() + 1 + checks.len();
-                    let separator = if checks.trim().is_empty() { "" } else { ", " };
-                    return Some(insert(text, offset, format!("{separator}{check}")));
-                }
-                if comment.starts_with("//") {
-                    return Some(insert(text, end, format!(" {NOLINT}({check})")));
                 }
             }
         }

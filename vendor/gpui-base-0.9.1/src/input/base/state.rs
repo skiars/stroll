@@ -3204,7 +3204,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             let scan_end = self.line_content_end(scan_row);
             let slice = self.text.slice(scan_start..scan_end);
             let mut char_end = scan_end;
-            for ch in slice.chars_at(slice.len_chars()).reversed() {
+            for ch in slice.chars_at(slice.len()).reversed() {
                 let char_start = char_end - ch.len_utf8();
                 if ch == close_ch {
                     if self.editing_context_at(char_start, cx) == crate::input::SyntaxContext::Code
@@ -16595,6 +16595,15 @@ mod tests {
             });
         });
         assert_cursors(&mut cx, &input, "let v = [\n]|");
+
+        // Multi-byte UTF-8 on the opener line must not panic or corrupt offsets.
+        setup_cursors(&mut cx, &input, "fn main() { // 中文\n    |");
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.replace_text_in_range(None, "}", window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &input, "fn main() { // 中文\n}|");
 
         // Fallback to one tab-stop outdent when no opener is found or opener indent >= current.
         setup_cursors(&mut cx, &input, "    |");

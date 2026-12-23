@@ -2151,3 +2151,61 @@ fn textarea_editing_parity_newline_edit_and_line_commands() {
         },
     );
 }
+
+#[test]
+fn auto_outdent_closing_bracket_handles_multibyte_opener_line() {
+    use gpui::EntityInputHandler as _;
+    use gpui_component::input::TabSize;
+
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        gpui_platform::current_platform(true).text_system(),
+    );
+    let mut editor = None;
+    let (_, visual) = app.add_window_view(|window, cx| {
+        gpui_component::init(cx);
+        stroll::workspace::initialize_builtin_languages(cx);
+        let state = cx.new(|cx| {
+            let mut state = EditorState::new(window, cx)
+                .language("rust")
+                .tab_size(TabSize {
+                    tab_size: 2,
+                    hard_tabs: false,
+                })
+                .soft_wrap(false)
+                .default_value("fn main() { // 中文\n    ".to_owned());
+            state.ensure_highlighter_factory(
+                gpui_component::highlighter::input_highlighter_factory(),
+            );
+            state.prepare_language(window, cx);
+            state
+        });
+        editor = Some(state.clone());
+        let root = cx.new(|_| EditorView {
+            editor: state,
+            readonly: false,
+        });
+        Root::new(root, window, cx)
+    });
+    let editor = editor.unwrap();
+    visual.simulate_resize(size(px(360.), px(520.)));
+    visual.update(|window, cx| {
+        editor.update(cx, |state, cx| {
+            let end = state.text().len();
+            state.set_selected_range(end..end, cx);
+            state.focus(window, cx);
+        });
+    });
+    draw(visual);
+    visual.update(|window, cx| {
+        editor.update(cx, |state, cx| {
+            state.replace_text_in_range(None, "}", window, cx);
+        });
+    });
+    assert_eq!(text(visual, &editor), "fn main() { // 中文\n}");
+
+    // Empty row ranges on RopeExt::slice_lines must return an empty slice.
+    let rope = gpui_component::input::Rope::from("a\nb\nc");
+    assert_eq!(rope.slice_lines(2..2).to_string(), "");
+}

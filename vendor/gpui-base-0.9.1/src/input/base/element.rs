@@ -3214,8 +3214,8 @@ impl<M: InputModeKind> TextElement<M> {
             point(row_viewport.right(), row_viewport.bottom()),
         )
         .intersect(&content_mask);
-        let sticky_top = (row_viewport.top() + self.state.read(cx).top_scroll_inset)
-            .max(content_mask.top());
+        let sticky_top =
+            (row_viewport.top() + self.state.read(cx).top_scroll_inset).max(content_mask.top());
         let viewport_bottom = viewport.bottom().min(content_mask.bottom());
         if width <= px(0.) || viewport_bottom <= sticky_top {
             return Vec::new();
@@ -6239,7 +6239,9 @@ impl<M: InputModeKind> Element for TextElement<M> {
                 let cursor_line = display_text.slice_line(cursor_row);
                 if cursor_line.len() > HORIZONTAL_WINDOW_THRESHOLD {
                     let line_start = state.text.line_start_offset(cursor_row);
-                    let col_bytes = cursor.saturating_sub(line_start).min(cursor_line.len());
+                    let col_bytes = cursor_line.floor_char_boundary(
+                        cursor.saturating_sub(line_start).min(cursor_line.len()),
+                    );
                     let cursor_x = fast_unwrapped_line_width(
                         cursor_line.slice(0..col_bytes),
                         mono_cell,
@@ -6671,8 +6673,8 @@ impl<M: InputModeKind> Element for TextElement<M> {
             // Mirror update_scroll_offset's clamping with the fresh values,
             // so the stash matches what prepaint will publish.
             let state = self.state.read(cx);
-            let safe_y_range = (-scroll_size.height + input_bounds.size.height).min(px(0.))
-                ..state.max_scroll_y();
+            let safe_y_range =
+                (-scroll_size.height + input_bounds.size.height).min(px(0.))..state.max_scroll_y();
             scroll_offset.y = if state.is_single_line() {
                 px(0.)
             } else {
