@@ -26,7 +26,7 @@ use gpui_component::{
     input::{Input, InputEvent, InputState},
     menu::{DropdownMenu as _, PopupMenuItem},
     popover::Popover,
-    scroll::{ScrollableElement as _, ScrollbarViewport as _},
+    scroll::{ScrollableElement as _, ScrollbarViewport as _, popup_scrollbar},
     tooltip::{ManagedTooltipExt as _, Tooltip, label_with_overflow_tooltip},
     v_flex, window_corner_radii,
 };
@@ -52,6 +52,7 @@ use super::{
     icon_button, quiet_button, text_base_size, topbar_segment, topbar_segments, worktree_marker,
 };
 
+const REPOSITORY_MENU_PADDING: Pixels = px(6.);
 const REPOSITORY_PICKER_SCROLL_GUTTER: Pixels = px(11.);
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1480,7 +1481,7 @@ impl Workspace {
                     .map_or_else(|_| div().into_any_element(), IntoElement::into_any_element);
                 div()
                     .id("repository-menu-content")
-                    .p(px(6.))
+                    .p(REPOSITORY_MENU_PADDING)
                     .child(content)
                     .when(dismissible, |menu| {
                         branch_hover.dismiss_menu_on_outside(menu, cx.weak_entity())
@@ -1606,6 +1607,16 @@ impl Workspace {
             })
             .collect();
         let open_focus = handles.next();
+        let thumb_width = px(4.);
+        let menu_scrollbar = popup_scrollbar(&ui.menu_scroll).styles(|styles| {
+            styles
+                .track(|track| track.width(REPOSITORY_MENU_PADDING))
+                .thumb(|thumb| {
+                    thumb
+                        .width(thumb_width)
+                        .inset((REPOSITORY_MENU_PADDING - thumb_width) / 2.)
+                })
+        });
         let rows = ui.menu_rows.clone();
         v_flex()
             .id("repository-menu-content")
@@ -1695,11 +1706,14 @@ impl Workspace {
                             .max(px(100.))
                             .min(px(380.)),
                     )
+                    // Extend the scroll viewport into the popover padding and keep the rows aligned.
+                    .mr(-REPOSITORY_MENU_PADDING)
+                    .pr(REPOSITORY_MENU_PADDING)
                     .pb_1()
                     .track_scroll(&ui.menu_scroll)
                     .overflow_y_scroll()
                     .lock_scroll_axis()
-                    .vertical_popup_scrollbar(&ui.menu_scroll)
+                    .scrollbar_overlay(menu_scrollbar)
                     .child(
                         menu_section(colors).pb_0().flex_none().child(
                             h_flex()

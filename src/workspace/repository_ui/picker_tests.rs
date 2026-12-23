@@ -844,6 +844,100 @@ fn repository_menu_reveals_projects_focused_by_keyboard() -> anyhow::Result<()> 
 }
 
 #[::core::prelude::v1::test]
+fn repository_menu_scrollbar_uses_the_popover_right_padding() -> anyhow::Result<()> {
+    use gpui_component::scroll::ScrollbarMode;
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().canonicalize()?;
+    let state = root.join("state");
+    let store = Store::new(state.clone())?;
+    let projects: Vec<_> = (0..24)
+        .map(|ix| root.join(format!("project-{ix}")))
+        .collect();
+    for path in &projects {
+        fs::create_dir(path)?;
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(path)
+                .status()?
+                .success()
+        );
+        store.remember_repository(&Repository::open(path)?)?;
+    }
+    let store = Arc::new(Store::new(state)?);
+    let config = ConfigFile::load(Some(root.join("config.toml")));
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        crate::test_support::text_system(true),
+    );
+    app.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_reduce_motion(true);
+        gpui_component::Theme::set_scrollbar_mode(ScrollbarMode::Always, cx);
+    });
+    let (workspace, visual) = app.add_window_view(|window, cx| {
+        Workspace::with_config(store, config, WorkspaceView::Editor, window, cx)
+    });
+    visual.simulate_resize(size(px(740.), px(480.)));
+    visual.update(|window, cx| {
+        workspace.update(cx, |workspace, cx| workspace.restore_repository(window, cx));
+    });
+    frame(visual);
+    let trigger = visual
+        .debug_bounds("repository-menu-trigger")
+        .unwrap()
+        .center();
+    visual.simulate_click(trigger, Modifiers::none());
+    frame(visual);
+
+    let viewport = visual.debug_bounds("repository-menu-lists").unwrap();
+    let row = visual
+        .debug_bounds(format!("recent-repository:{}", projects[22].display()).leak())
+        .unwrap();
+    let (surface, thumb, device_pixel) = visual.update(|window, _| {
+        let scale = window.scale_factor();
+        let quads = window.painted_quads();
+        let bounds = |quad: &Quad| quad.bounds.map(|value| px(value.0 / scale));
+        let surface = quads
+            .iter()
+            .find(|quad| {
+                let bounds = bounds(quad);
+                quad.border_widths.left.0 > 0.
+                    && quad.border_widths.right.0 > 0.
+                    && bounds.left() < row.left()
+                    && bounds.top() < viewport.top()
+                    && bounds.bottom() > viewport.bottom()
+                    && (bounds.right() - viewport.right()).abs() <= px(2.)
+            })
+            .map(bounds)
+            .expect("the repository menu paints a bordered surface");
+        let thumb = quads
+            .iter()
+            .map(bounds)
+            .find(|bounds| {
+                (bounds.size.width - px(4.)).abs() < px(0.1)
+                    && (bounds.center().x - viewport.right()).abs() < px(10.)
+                    && bounds.top() >= viewport.top()
+                    && bounds.bottom() <= viewport.bottom()
+                    && bounds.size.height > px(18.)
+            })
+            .expect("the repository menu paints a thin scrollbar thumb");
+        (surface, thumb, px(1. / scale))
+    });
+    assert!((row.left() - surface.left() - (surface.right() - row.right())).abs() <= device_pixel);
+    assert!(
+        thumb.left() >= row.right() && thumb.right() <= viewport.right(),
+        "thumb {thumb:?}, row {row:?}, viewport {viewport:?}"
+    );
+    let thumb_left_gap = thumb.left() - row.right();
+    let thumb_right_gap = viewport.right() - thumb.right();
+    assert!((thumb_left_gap - thumb_right_gap).abs() <= device_pixel);
+    Ok(())
+}
+
+#[::core::prelude::v1::test]
 fn repository_path_completion_preserves_undo_redo() -> anyhow::Result<()> {
     let fixture = tempfile::tempdir()?;
     let root = fixture.path().canonicalize()?;
