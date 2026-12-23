@@ -2437,7 +2437,7 @@ fn narrow_worktree_summary_commits_and_expands_the_full_message_inline() {
     visual.simulate_click(copy, Modifiers::default());
     let copied = visual.read_from_clipboard().unwrap().text().unwrap();
     assert!(copied.starts_with(&format!(
-        "{}\n\nmain · {}\nInitial commit\nExplanation 0",
+        "{} · main · {}\n\nInitial commit\nExplanation 0",
         t!("git.message_committed"),
         git::short(&oid),
     )));
@@ -2583,7 +2583,7 @@ fn branch_integration_records_fast_forward_no_change_and_conflict_details() -> R
     assert_eq!(
         fast_forward,
         format!(
-            "{}\n\ntopic → main · {} → {}",
+            "{} · topic → main · {} → {}",
             t!("git.message_fast_forwarded"),
             git::short(&base),
             git::short(&topic)
@@ -2594,7 +2594,7 @@ fn branch_integration_records_fast_forward_no_change_and_conflict_details() -> R
     assert_eq!(
         up_to_date,
         format!(
-            "{}\n\ntopic → main · {}",
+            "{} · topic → main · {}",
             t!("git.message_up_to_date"),
             git::short(&topic)
         )
@@ -2628,7 +2628,7 @@ fn branch_integration_records_fast_forward_no_change_and_conflict_details() -> R
     assert_eq!(
         completed,
         format!(
-            "{}\n\n{} → main · {} → {}",
+            "{} · {} → main · {} → {}",
             t!("git.message_merged"),
             git::short(&incoming),
             git::short(&topic),

@@ -1420,7 +1420,6 @@ impl GitPanel {
             }))
             .child(
                 Popover::new("git-repo-picker")
-                    .overlay_closable(false)
                     .dropdown_motion()
                     .scrollable(false)
                     .offset(px(4.))

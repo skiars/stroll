@@ -164,12 +164,17 @@ fn git_panel_switches_subrepo_persists_picker_in_stashes_reflog_and_opens_prefix
     assert!(sub_header.bottom() <= sub_item.top());
     assert!(sub_item.bottom() <= nested_header.top());
     assert!(nested_header.bottom() <= nested_item.top());
-    visual.update(|window, cx| {
-        panel.update(cx, |panel, cx| {
-            panel.set_repo_picker_open(false, window, cx);
-        });
-    });
+
+    // Clicking outside the repo picker dismisses it automatically.
+    let popup = visual
+        .debug_bounds("git-repo-picker-popup")
+        .expect("repo picker popup bounds");
+    let outside = point(popup.right() + px(120.), popup.center().y);
+    visual.simulate_mouse_down(outside, MouseButton::Left, Modifiers::none());
+    visual.simulate_mouse_up(outside, MouseButton::Left, Modifiers::none());
+    std::thread::sleep(Duration::from_millis(120));
     settle(visual);
+    assert!(visual.debug_bounds("git-repo-picker-popup").is_none());
 
     // Switch to the ignored nested repo and verify its history + uncommitted diff are loaded.
     visual.update(|window, cx| {

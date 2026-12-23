@@ -3752,38 +3752,124 @@ impl GitPanel {
             }),
             _ => None,
         };
-        let (success, failure) = match operation {
-            ManageGit::Fetch { .. } => (t!("git.fetch_finished"), "git.fetch_failed"),
-            ManageGit::Pull { .. } => (t!("git.pull_finished"), "git.pull_failed"),
-            ManageGit::Push { .. } | ManageGit::PushReviewed { .. } => {
-                (t!("git.push_finished"), "git.push_failed")
+        let (success, failure) = match &operation {
+            ManageGit::Fetch { remote, .. } => {
+                let label = remote.as_deref().unwrap_or_default();
+                let msg = if label.is_empty() {
+                    t!("git.fetch_finished").into_owned()
+                } else {
+                    format!("{} · {label}", t!("git.fetch_finished"))
+                };
+                (msg, "git.fetch_failed")
             }
-            ManageGit::RemoveTree { .. } | ManageGit::RemoveReviewedTree(_) => {
-                (t!("git.worktree_removed"), "git.management_failed")
+            ManageGit::Pull {
+                source,
+                remote,
+                upstream,
+                ..
+            } => {
+                let target = if !upstream.is_empty() {
+                    format!("{upstream} → {source}")
+                } else if !remote.is_empty() {
+                    format!("{remote} → {source}")
+                } else {
+                    source.clone()
+                };
+                let msg = if target.is_empty() {
+                    t!("git.pull_finished").into_owned()
+                } else {
+                    format!("{} · {target}", t!("git.pull_finished"))
+                };
+                (msg, "git.pull_failed")
             }
-            ManageGit::AddTree { .. } | ManageGit::AddTrackedTree { .. } => {
-                (t!("git.worktree_created"), "git.management_failed")
-            }
-            ManageGit::UnsetUpstream { .. } => (t!("git.upstream_unset"), "git.management_failed"),
-            ManageGit::FastForwardBranch { .. } => {
-                (t!("git.branch_fast_forwarded"), "git.management_failed")
-            }
-            ManageGit::DeleteRemoteBranch { .. } => {
-                (t!("git.remote_branch_deleted"), "git.management_failed")
-            }
-            ManageGit::DeleteBranches { .. } => {
-                (t!("git.branches_cleaned"), "git.management_failed")
-            }
-            ManageGit::MoveBranch { .. } => (t!("git.branch_moved"), "git.management_failed"),
-            ManageGit::CreateTag { .. } => (t!("git.tag_created"), "git.management_failed"),
-            ManageGit::DeleteTag { .. } => (t!("git.tag_deleted"), "git.management_failed"),
-            ManageGit::PushTag { .. } => (t!("git.tag_pushed"), "git.management_failed"),
-            ManageGit::DeleteRemoteTag { .. } => {
-                (t!("git.remote_tag_deleted"), "git.management_failed")
-            }
-            _ => (t!("git.management_finished"), "git.management_failed"),
+            ManageGit::Push {
+                source,
+                remote,
+                branch,
+                ..
+            } => (
+                format!("{} · {source} → {remote}/{branch}", t!("git.push_finished")),
+                "git.push_failed",
+            ),
+            ManageGit::PushReviewed { target, .. } => (
+                format!(
+                    "{} · {} → {}/{}",
+                    t!("git.push_finished"),
+                    target.source,
+                    target.remote,
+                    target.branch
+                ),
+                "git.push_failed",
+            ),
+            ManageGit::RemoveTree { reference, .. } => (
+                format!(
+                    "{} · {}",
+                    t!("git.worktree_removed"),
+                    branch_name(reference)
+                ),
+                "git.management_failed",
+            ),
+            ManageGit::RemoveReviewedTree(preview) => (
+                format!(
+                    "{} · {}",
+                    t!("git.worktree_removed"),
+                    branch_name(&preview.reference)
+                ),
+                "git.management_failed",
+            ),
+            ManageGit::AddTree { branch, .. } | ManageGit::AddTrackedTree { branch, .. } => (
+                format!("{} · {branch}", t!("git.worktree_created")),
+                "git.management_failed",
+            ),
+            ManageGit::UnsetUpstream { source } => (
+                format!("{} · {}", t!("git.upstream_unset"), branch_name(source)),
+                "git.management_failed",
+            ),
+            ManageGit::FastForwardBranch { name, upstream, .. } => (
+                format!(
+                    "{} · {name} ← {}",
+                    t!("git.branch_fast_forwarded"),
+                    branch_name(upstream)
+                ),
+                "git.management_failed",
+            ),
+            ManageGit::DeleteRemoteBranch { remote, branch, .. } => (
+                format!("{} · {remote}/{branch}", t!("git.remote_branch_deleted")),
+                "git.management_failed",
+            ),
+            ManageGit::DeleteBranches { branches } => (
+                format!("{} · {}", t!("git.branches_cleaned"), branches.len()),
+                "git.management_failed",
+            ),
+            ManageGit::MoveBranch { name, to_oid, .. } => (
+                format!(
+                    "{} · {name} → {}",
+                    t!("git.branch_moved"),
+                    git::short(to_oid)
+                ),
+                "git.management_failed",
+            ),
+            ManageGit::CreateTag { name, .. } => (
+                format!("{} · {name}", t!("git.tag_created")),
+                "git.management_failed",
+            ),
+            ManageGit::DeleteTag { name, .. } => (
+                format!("{} · {name}", t!("git.tag_deleted")),
+                "git.management_failed",
+            ),
+            ManageGit::PushTag { name, remote, .. } => (
+                format!("{} · {name} → {remote}", t!("git.tag_pushed")),
+                "git.management_failed",
+            ),
+            ManageGit::DeleteRemoteTag { name, remote } => (
+                format!("{} · {remote}/{name}", t!("git.remote_tag_deleted")),
+                "git.management_failed",
+            ),
+            _ => (
+                t!("git.management_finished").into_owned(),
+                "git.management_failed",
+            ),
         };
-        let success = success.into_owned();
         let lookup_backend = open_created_worktree
             .then(|| created_branch.as_ref().map(|_| self.backend.clone()))
             .flatten();

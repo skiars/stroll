@@ -42,9 +42,11 @@ pub(super) fn backup_restored(branch: &str, head: Option<&str>) -> Message {
         || branch.clone(),
         |head| format!("{branch} · {}", git::short(head)),
     );
-    Message::new(NotificationType::Success, t!("git.message_backup_restored"))
-        .detail(context)
-        .center_only()
+    Message::new(
+        NotificationType::Success,
+        format!("{} · {context}", t!("git.message_backup_restored")),
+    )
+    .center_only()
 }
 
 fn list_preview(items: impl Iterator<Item = String>, total: usize) -> String {
@@ -254,12 +256,19 @@ pub(super) fn commit_message(
 ) -> Message {
     let branch = branch.map_or_else(|| t!("git.message_detached").into_owned(), branch_preview);
     match result {
-        Ok(oid) => Message::new(NotificationType::Success, t!("git.message_committed"))
-            .detail(detail(
-                format!("{branch} · {}", git::short(oid)),
-                &commit.map(commit_preview).unwrap_or_default(),
-            ))
-            .center_only(),
+        Ok(oid) => {
+            let title = format!(
+                "{} · {branch} · {}",
+                t!("git.message_committed"),
+                git::short(oid)
+            );
+            let mut message = Message::new(NotificationType::Success, title).center_only();
+            let body = commit.map(commit_preview).unwrap_or_default();
+            if !body.is_empty() {
+                message = message.detail(body);
+            }
+            message
+        }
         Err(error) => command_failure(t!("git.message_commit_failed"), branch, error),
     }
 }
@@ -520,8 +529,13 @@ pub(super) fn history_message(
         },
         _ => return None,
     };
-    let message =
-        Message::new(NotificationType::Success, title).detail(detail(context(head), &extra));
+    let mut message = Message::new(
+        NotificationType::Success,
+        format!("{title} · {}", context(head)),
+    );
+    if !extra.is_empty() {
+        message = message.detail(extra);
+    }
     Some(if record.is_some() {
         message
     } else {
