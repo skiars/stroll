@@ -23,6 +23,24 @@ pub(crate) fn init(_cx: &mut App) {
     // No app-level init needed — TooltipOverlay is per-window via Root.
 }
 
+/// Show a window-managed tooltip request directly using the shared overlay and motion.
+pub fn show_managed_tooltip(request: TooltipRequest, window: &mut Window, cx: &mut App) {
+    if let Some(overlay) = WindowState::tooltip_overlay(window, cx) {
+        overlay.update(cx, |overlay: &mut BaseTooltipOverlay, cx| {
+            overlay.request_show(request, window, cx);
+        });
+    }
+}
+
+/// Request hiding the active window-managed tooltip using the shared fade-out.
+pub fn hide_managed_tooltip(window: &mut Window, cx: &mut App) {
+    if let Some(overlay) = WindowState::tooltip_overlay(window, cx) {
+        overlay.update(cx, |overlay: &mut BaseTooltipOverlay, cx| {
+            overlay.request_hide(window, cx);
+        });
+    }
+}
+
 /// A single-line label that shows its full text on hover when ellipsized.
 pub fn label_with_overflow_tooltip(label: impl Into<SharedString>) -> Stateful<Div> {
     let label = label.into();

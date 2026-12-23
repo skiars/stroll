@@ -10,7 +10,7 @@ use gpui_component::{
     menu::{DropdownMenu as _, PopupMenuItem},
     popover::{Popover, PopoverState},
     spinner::Spinner,
-    tooltip::Tooltip,
+    tooltip::{ManagedTooltipExt as _, Tooltip},
     v_flex,
 };
 use gpui_kit_assets::IconName;
@@ -1550,7 +1550,15 @@ impl Workspace {
                     .bg(colors.warning.opacity(0.10))
                     .border_1()
                     .border_color(colors.warning.opacity(0.28))
-                    .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
+                    .managed_tooltip_at(Placement::Top, move |window, cx| {
+                        let text = tooltip_text.clone();
+                        Tooltip::element(move |_, _| {
+                            div()
+                                .debug_selector(|| "agent-context-strip-tooltip".into())
+                                .child(text.clone())
+                        })
+                        .build(window, cx)
+                    })
                     .child(
                         h_flex()
                             .flex_1()
@@ -1606,7 +1614,15 @@ impl Workspace {
                 .bg(colors.soft.opacity(0.45))
                 .border_1()
                 .border_color(colors.border.opacity(0.35))
-                .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
+                .managed_tooltip_at(Placement::Top, move |window, cx| {
+                    let text = tooltip_text.clone();
+                    Tooltip::element(move |_, _| {
+                        div()
+                            .debug_selector(|| "agent-context-strip-tooltip".into())
+                            .child(text.clone())
+                    })
+                    .build(window, cx)
+                })
                 .child(
                     h_flex()
                         .flex_1()

@@ -205,6 +205,9 @@ impl Workspace {
                 self.window_session.session_revision += 1;
             }
         }
+        if !self.standalone_state.standalone || self.repository.is_some() {
+            self.sync_active_agent_draft_to_session(cx);
+        }
         match self.view {
             WorkspaceView::Editor => {
                 self.capture_active_file_position(cx);

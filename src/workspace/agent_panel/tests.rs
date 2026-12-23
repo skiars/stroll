@@ -22758,6 +22758,18 @@ fn agent_context_strip_and_worktree_cwd_mismatch() -> Result<()> {
         "mismatch strip must not show when worktree_root matches repo.root"
     );
 
+    // Hover the context strip and verify the managed tooltip renders horizontally above it.
+    visual.simulate_mouse_move(strip_bounds.center(), None, Modifiers::none());
+    visual.executor().advance_clock(Duration::from_millis(600));
+    wait(visual, "context strip tooltip visible", |v| {
+        v.debug_bounds("agent-context-strip-tooltip").is_some()
+    })?;
+    let tooltip_bounds = visual.debug_bounds("agent-context-strip-tooltip").unwrap();
+    assert!(
+        tooltip_bounds.size.width > tooltip_bounds.size.height,
+        "context strip tooltip should lay out horizontally, not as a narrow vertical pill: {tooltip_bounds:?}"
+    );
+
     // 2. Non-empty transcript hides the normal context strip when cwd matches.
     driver.emit(AgentEvent::Ready {
         state: AgentSessionSnapshot {
@@ -23271,6 +23283,609 @@ fn agent_panel_live_replay_preview_clears_loading_shows_permission_and_settles_i
                 )
         })
     })?;
+
+    Ok(())
+}
+
+fn reopen_workspace_for_draft_test(
+    state_dir: &Path,
+    config_path: &Path,
+    repo_root: &Path,
+) -> Result<(TestAppContext, Entity<Workspace>, AnyWindowHandle)> {
+    let config = ConfigFile::load(Some(config_path.to_path_buf()));
+    let store = Arc::new(Store::new(state_dir.to_path_buf())?);
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        crate::test_support::text_system(cfg!(target_os = "linux")),
+    );
+    app.update(|cx| {
+        gpui_component::init(cx);
+        crate::workspace::clipboard_images::init(cx);
+    });
+    let mut workspace = None;
+    let (_root, visual) = app.add_window_view(|window, cx| {
+        let view =
+            cx.new(|cx| Workspace::with_config(store, config, WorkspaceView::Editor, window, cx));
+        workspace = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let workspace = workspace.unwrap();
+    let handle = visual.update(|window, _| window.window_handle());
+    visual.simulate_resize(size(px(1200.), px(720.)));
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.open_repository(
+                Location {
+                    root: repo_root.to_path_buf(),
+                    file: None,
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    wait(visual, "repository opened", |visual| {
+        visual.update(|_, cx| {
+            workspace
+                .read(cx)
+                .repository
+                .as_ref()
+                .is_some_and(|r| r.root == repo_root)
+        })
+    })?;
+    Ok((app, workspace, handle))
+}
+
+#[test]
+fn agent_session_drafts_persist_skip_images_and_clear_on_delete() -> Result<()> {
+    use crate::{
+        agent::{
+            AgentEndpoint, AgentProfile, AgentProtocol, ProjectAgentHub,
+            protocol::AgentCapabilities,
+        },
+        workspace::agent_panel::ContextAttachment,
+    };
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(&root)?;
+    fs::write(root.join("README.md"), "# Demo\n")?;
+    init_git_repo(&root)?;
+
+    let state_dir = fixture.path().join("state");
+    let config_path = fixture.path().join("config.toml");
+    let config_toml = "[lsp]\nenabled = false\n[agent]\ndefault = \"acp\"\n[agent.profiles.acp]\nlabel = \"ACP\"\nprotocol = \"acp\"\ncommand = \"acp\"\n";
+    fs::write(&config_path, config_toml)?;
+
+    let sess_a = PathBuf::from("acp-sess-a");
+    let sess_b = PathBuf::from("acp-sess-b");
+
+    {
+        let (app, workspace, handle) =
+            reopen_workspace_for_draft_test(&state_dir, &config_path, &root)?;
+        let mut visual = VisualTestContext::from_window(handle, &app);
+        let project_key = visual.update(|_, cx| {
+            workspace
+                .read(cx)
+                .repository
+                .as_deref()
+                .map(ProjectAgentHub::project_key)
+                .unwrap()
+        });
+        let profile = AgentProfile {
+            id: "acp".into(),
+            label: "ACP".into(),
+            protocol: AgentProtocol::Acp,
+            command: "acp".into(),
+            args: Vec::new(),
+            env: Default::default(),
+        };
+        let driver = MockBatch2Driver::new(AgentCapabilities {
+            supports_session_switching: true,
+            ..AgentCapabilities::default()
+        });
+
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.session.agent_open = Some(true);
+                let h = this.agent_panel.hub.insert(
+                    project_key,
+                    root.clone(),
+                    profile,
+                    AgentEndpoint::Local,
+                    driver.clone(),
+                );
+                this.attach_agent_handle(h, window, cx);
+                this.agent_panel.run_state = AgentRunState::Idle;
+                this.agent_panel.active_session_key = Some(sess_a.clone());
+                this.session.agent_session_path = Some(sess_a.clone());
+                this.agent_panel.composer_input.update(cx, |state, cx| {
+                    state.set_value("draft for A @README.md", window, cx);
+                });
+                this.agent_panel.attachments = vec![
+                    ContextAttachment::File {
+                        path: "README.md".into(),
+                    },
+                    ContextAttachment::Image {
+                        id: 1,
+                        label: "paste.png".into(),
+                        mime_type: "image/png".into(),
+                        base64_data: "AAAA".into(),
+                        thumbnail: None,
+                    },
+                ];
+
+                this.switch_agent_session(sess_b.clone(), window, cx);
+                this.agent_panel.run_state = AgentRunState::Idle;
+                this.agent_panel.composer_input.update(cx, |state, cx| {
+                    state.set_value("draft for B", window, cx);
+                });
+                this.agent_panel.attachments = vec![ContextAttachment::Selection {
+                    path: "src/main.rs".into(),
+                    start_line: 3,
+                    end_line: 5,
+                    text: "fn main() {}".into(),
+                }];
+
+                this.switch_agent_session(sess_a.clone(), window, cx);
+                assert_eq!(
+                    this.agent_panel.composer_input.read(cx).value().as_ref(),
+                    "draft for A @README.md"
+                );
+                assert_eq!(this.agent_panel.attachments.len(), 2);
+
+                this.flush_session(cx).unwrap();
+            });
+        });
+    }
+
+    // Reopen against same store: text + non-image attachments survive; Image is skipped.
+    let (app, workspace, handle) =
+        reopen_workspace_for_draft_test(&state_dir, &config_path, &root)?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            let a_draft = this
+                .session
+                .agent_session_drafts
+                .get("acp-sess-a")
+                .expect("session A draft persisted");
+            assert_eq!(a_draft.text, "draft for A @README.md");
+            assert_eq!(a_draft.attachments.len(), 1);
+
+            let b_draft = this
+                .session
+                .agent_session_drafts
+                .get("acp-sess-b")
+                .expect("session B draft persisted");
+            assert_eq!(b_draft.text, "draft for B");
+            assert_eq!(b_draft.attachments.len(), 1);
+
+            this.restore_agent_draft_for_slot(Some(&sess_a), window, cx);
+            assert_eq!(
+                this.agent_panel.composer_input.read(cx).value().as_ref(),
+                "draft for A @README.md"
+            );
+            assert_eq!(
+                this.agent_panel.attachments,
+                vec![ContextAttachment::File {
+                    path: "README.md".into(),
+                }]
+            );
+
+            this.delete_agent_sessions_batch(vec![sess_a.clone()], false, window, cx);
+            assert!(!this.session.agent_session_drafts.contains_key("acp-sess-a"));
+            assert!(this.session.agent_session_drafts.contains_key("acp-sess-b"));
+        });
+    });
+
+    Ok(())
+}
+
+#[test]
+fn agent_new_session_draft_persists_and_clears_on_send() -> Result<()> {
+    use crate::{
+        agent::{
+            AgentEndpoint, AgentProfile, AgentProtocol, ProjectAgentHub,
+            protocol::AgentCapabilities,
+        },
+        workspace::agent_panel::DeliveryMode,
+    };
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(&root)?;
+    fs::write(root.join("README.md"), "# Demo\n")?;
+    init_git_repo(&root)?;
+
+    let state_dir = fixture.path().join("state");
+    let config_path = fixture.path().join("config.toml");
+    fs::write(
+        &config_path,
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"acp\"\n[agent.profiles.acp]\nlabel = \"ACP\"\nprotocol = \"acp\"\ncommand = \"acp\"\n",
+    )?;
+
+    {
+        let (app, workspace, handle) =
+            reopen_workspace_for_draft_test(&state_dir, &config_path, &root)?;
+        let mut visual = VisualTestContext::from_window(handle, &app);
+        let project_key = visual.update(|_, cx| {
+            workspace
+                .read(cx)
+                .repository
+                .as_deref()
+                .map(ProjectAgentHub::project_key)
+                .unwrap()
+        });
+        let profile = AgentProfile {
+            id: "acp".into(),
+            label: "ACP".into(),
+            protocol: AgentProtocol::Acp,
+            command: "acp".into(),
+            args: Vec::new(),
+            env: Default::default(),
+        };
+        let driver = MockBatch2Driver::new(AgentCapabilities {
+            supports_session_switching: true,
+            ..AgentCapabilities::default()
+        });
+
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.session.agent_open = Some(true);
+                let h = this.agent_panel.hub.insert(
+                    project_key,
+                    root.clone(),
+                    profile,
+                    AgentEndpoint::Local,
+                    driver.clone(),
+                );
+                this.attach_agent_handle(h, window, cx);
+                this.agent_panel.run_state = AgentRunState::Idle;
+                this.agent_panel.session_is_fresh_empty_acp = true;
+                this.agent_panel.active_session_key = Some(PathBuf::from("acp-temp-empty"));
+                this.agent_panel.composer_input.update(cx, |state, cx| {
+                    state.set_value("shared new session draft", window, cx);
+                });
+
+                this.switch_agent_session(PathBuf::from("acp-existing"), window, cx);
+                assert_eq!(
+                    this.agent_panel.composer_input.read(cx).value().as_ref(),
+                    ""
+                );
+                this.agent_panel.run_state = AgentRunState::Idle;
+                this.start_new_agent_session(window, cx);
+                assert_eq!(
+                    this.agent_panel.composer_input.read(cx).value().as_ref(),
+                    "shared new session draft"
+                );
+                this.flush_session(cx).unwrap();
+            });
+        });
+    }
+
+    let (app, workspace, handle) =
+        reopen_workspace_for_draft_test(&state_dir, &config_path, &root)?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let project_key = visual.update(|_, cx| {
+        workspace
+            .read(cx)
+            .repository
+            .as_deref()
+            .map(ProjectAgentHub::project_key)
+            .unwrap()
+    });
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            assert_eq!(
+                this.session
+                    .agent_new_session_draft
+                    .as_ref()
+                    .map(|d| d.text.as_str()),
+                Some("shared new session draft")
+            );
+            let profile = AgentProfile {
+                id: "acp".into(),
+                label: "ACP".into(),
+                protocol: AgentProtocol::Acp,
+                command: "acp".into(),
+                args: Vec::new(),
+                env: Default::default(),
+            };
+            let driver = MockBatch2Driver::new(AgentCapabilities::default());
+            let h = this.agent_panel.hub.insert(
+                project_key,
+                root.clone(),
+                profile,
+                AgentEndpoint::Local,
+                driver,
+            );
+            this.attach_agent_handle(h, window, cx);
+            this.agent_panel.run_state = AgentRunState::Idle;
+            this.agent_panel.session_is_fresh_empty_acp = true;
+            this.agent_panel.active_session_key = Some(PathBuf::from("acp-temp-empty-2"));
+            this.restore_agent_draft_for_slot(None, window, cx);
+            assert_eq!(
+                this.agent_panel.composer_input.read(cx).value().as_ref(),
+                "shared new session draft"
+            );
+
+            this.send_agent_prompt(DeliveryMode::Normal, window, cx);
+            assert_eq!(this.session.agent_new_session_draft, None);
+            assert!(!this.agent_panel.session_is_fresh_empty_acp);
+        });
+    });
+
+    Ok(())
+}
+
+#[test]
+fn agent_failed_session_draft_survives_switch() -> Result<()> {
+    use crate::{
+        agent::{
+            AgentEndpoint, AgentProfile, AgentProtocol, ProjectAgentHub,
+            protocol::AgentCapabilities,
+        },
+        workspace::agent_panel::ContextAttachment,
+    };
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(&root)?;
+    fs::write(root.join("README.md"), "# Demo\n")?;
+    init_git_repo(&root)?;
+
+    let state_dir = fixture.path().join("state");
+    let config_path = fixture.path().join("config.toml");
+    fs::write(
+        &config_path,
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"acp\"\n[agent.profiles.acp]\nlabel = \"ACP\"\nprotocol = \"acp\"\ncommand = \"acp\"\n",
+    )?;
+
+    let (app, workspace, handle) =
+        reopen_workspace_for_draft_test(&state_dir, &config_path, &root)?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let project_key = visual.update(|_, cx| {
+        workspace
+            .read(cx)
+            .repository
+            .as_deref()
+            .map(ProjectAgentHub::project_key)
+            .unwrap()
+    });
+    let profile = AgentProfile {
+        id: "acp".into(),
+        label: "ACP".into(),
+        protocol: AgentProtocol::Acp,
+        command: "acp".into(),
+        args: Vec::new(),
+        env: Default::default(),
+    };
+    let driver = MockBatch2Driver::new(AgentCapabilities {
+        supports_session_switching: true,
+        ..AgentCapabilities::default()
+    });
+
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.session.agent_open = Some(true);
+            let h = this.agent_panel.hub.insert(
+                project_key,
+                root.clone(),
+                profile,
+                AgentEndpoint::Local,
+                driver,
+            );
+            this.attach_agent_handle(h, window, cx);
+            let failed = PathBuf::from("acp-failed");
+            let other = PathBuf::from("acp-other");
+            this.agent_panel.active_session_key = Some(failed.clone());
+            this.session.agent_session_path = Some(failed.clone());
+            this.agent_panel.run_state = AgentRunState::Failed("boom".into());
+            this.agent_panel.composer_input.update(cx, |state, cx| {
+                state.set_value("keep me after failure", window, cx);
+            });
+            this.agent_panel.attachments = vec![ContextAttachment::File {
+                path: "README.md".into(),
+            }];
+
+            this.switch_agent_session(other, window, cx);
+            assert_eq!(
+                this.agent_panel.composer_input.read(cx).value().as_ref(),
+                ""
+            );
+            this.switch_agent_session(failed, window, cx);
+            assert_eq!(
+                this.agent_panel.composer_input.read(cx).value().as_ref(),
+                "keep me after failure"
+            );
+            assert_eq!(
+                this.agent_panel.attachments,
+                vec![ContextAttachment::File {
+                    path: "README.md".into(),
+                }]
+            );
+        });
+    });
+
+    Ok(())
+}
+
+#[test]
+fn agent_drafts_are_isolated_per_worktree_in_same_repo() -> Result<()> {
+    use crate::agent::{
+        AgentEndpoint, AgentProfile, AgentProtocol, ProjectAgentHub, protocol::AgentCapabilities,
+    };
+
+    let fixture = tempfile::tempdir()?;
+    let main_root = fixture.path().join("repo");
+    let linked_root = fixture.path().join("linked");
+    fs::create_dir_all(&main_root)?;
+    fs::write(main_root.join("README.md"), "# Demo\n")?;
+    init_git_repo(&main_root)?;
+    let status = std::process::Command::new("git")
+        .current_dir(&main_root)
+        .args(["worktree", "add", "-qb", "linked"])
+        .arg(&linked_root)
+        .status()?;
+    assert!(status.success(), "git worktree add failed");
+
+    let state_dir = fixture.path().join("state");
+    let config_path = fixture.path().join("config.toml");
+    fs::write(
+        &config_path,
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"acp\"\n[agent.profiles.acp]\nlabel = \"ACP\"\nprotocol = \"acp\"\ncommand = \"acp\"\n",
+    )?;
+
+    {
+        let (app, workspace, handle) =
+            reopen_workspace_for_draft_test(&state_dir, &config_path, &main_root)?;
+        let mut visual = VisualTestContext::from_window(handle, &app);
+        let project_key = visual.update(|_, cx| {
+            workspace
+                .read(cx)
+                .repository
+                .as_deref()
+                .map(ProjectAgentHub::project_key)
+                .unwrap()
+        });
+        let profile = AgentProfile {
+            id: "acp".into(),
+            label: "ACP".into(),
+            protocol: AgentProtocol::Acp,
+            command: "acp".into(),
+            args: Vec::new(),
+            env: Default::default(),
+        };
+        let driver = MockBatch2Driver::new(AgentCapabilities {
+            supports_session_switching: true,
+            ..AgentCapabilities::default()
+        });
+
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.session.agent_open = Some(true);
+                let h = this.agent_panel.hub.insert(
+                    project_key,
+                    main_root.clone(),
+                    profile,
+                    AgentEndpoint::Local,
+                    driver,
+                );
+                this.attach_agent_handle(h, window, cx);
+                this.agent_panel.run_state = AgentRunState::Idle;
+                this.agent_panel.active_session_key = None;
+                this.agent_panel.composer_input.update(cx, |state, cx| {
+                    state.set_value("main new draft", window, cx);
+                });
+                this.open_repository(
+                    Location {
+                        root: linked_root.clone(),
+                        file: None,
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+
+        wait(&mut visual, "switched to linked worktree", |visual| {
+            visual.update(|_, cx| {
+                workspace
+                    .read(cx)
+                    .repository
+                    .as_ref()
+                    .is_some_and(|r| r.root == linked_root)
+            })
+        })?;
+
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                assert_eq!(
+                    this.agent_panel.composer_input.read(cx).value().as_ref(),
+                    ""
+                );
+                this.agent_panel.composer_input.update(cx, |state, cx| {
+                    state.set_value("linked new draft", window, cx);
+                });
+                this.open_repository(
+                    Location {
+                        root: main_root.clone(),
+                        file: None,
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+
+        wait(&mut visual, "switched back to main worktree", |visual| {
+            visual.update(|_, cx| {
+                workspace
+                    .read(cx)
+                    .repository
+                    .as_ref()
+                    .is_some_and(|r| r.root == main_root)
+            })
+        })?;
+
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            assert_eq!(
+                ws.agent_panel.composer_input.read(cx).value().as_ref(),
+                "main new draft"
+            );
+        });
+    }
+
+    // Reopen fresh Workspace and verify both worktrees preserved their own drafts.
+    let (main_app, main_ws, main_handle) =
+        reopen_workspace_for_draft_test(&state_dir, &config_path, &main_root)?;
+    let mut main_visual = VisualTestContext::from_window(main_handle, &main_app);
+    main_visual.update(|_, cx| {
+        assert_eq!(
+            main_ws
+                .read(cx)
+                .session
+                .agent_new_session_draft
+                .as_ref()
+                .map(|d| d.text.as_str()),
+            Some("main new draft")
+        );
+    });
+    main_visual.update(|window, cx| {
+        main_ws.update(cx, |this, cx| {
+            this.open_repository(
+                Location {
+                    root: linked_root.clone(),
+                    file: None,
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    wait(&mut main_visual, "reopened linked worktree", |visual| {
+        visual.update(|_, cx| {
+            main_ws
+                .read(cx)
+                .repository
+                .as_ref()
+                .is_some_and(|r| r.root == linked_root)
+        })
+    })?;
+    main_visual.update(|_, cx| {
+        assert_eq!(
+            main_ws
+                .read(cx)
+                .session
+                .agent_new_session_draft
+                .as_ref()
+                .map(|d| d.text.as_str()),
+            Some("linked new draft")
+        );
+    });
 
     Ok(())
 }

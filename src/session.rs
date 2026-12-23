@@ -73,6 +73,40 @@ pub(crate) struct AgentProfilePreferences {
     pub config_options: BTreeMap<String, String>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct AgentComposerDraft {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub text: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<AgentDraftAttachment>,
+}
+
+impl AgentComposerDraft {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.text.is_empty() && self.attachments.is_empty()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum AgentDraftAttachment {
+    File {
+        path: String,
+    },
+    Selection {
+        path: String,
+        start_line: u32,
+        end_line: u32,
+        text: String,
+    },
+    LeanGoal {
+        path: String,
+        line: u32,
+        state_text: String,
+    },
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct WorktreeSession {
@@ -113,6 +147,10 @@ pub(crate) struct WorktreeSession {
     pub agent_starred_sessions: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub agent_last_sessions: BTreeMap<String, PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_new_session_draft: Option<AgentComposerDraft>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agent_session_drafts: BTreeMap<String, AgentComposerDraft>,
     pub source_history: SourceHistory,
     pub document: Option<PathBuf>,
     pub documents: BTreeMap<PathBuf, DocumentPosition>,

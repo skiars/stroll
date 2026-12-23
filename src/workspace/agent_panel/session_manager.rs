@@ -3,7 +3,6 @@ use std::{path::PathBuf, time::Instant};
 use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{
     ActiveTheme as _, Disableable as _, MODAL_POPUP_PRIORITY, PopupFrame, Sizable as _, StyledExt,
-    ThemeStyled as _,
     button::{ButtonCustomVariant, ButtonVariants as _},
     checkbox::Checkbox,
     h_flex,
@@ -179,7 +178,6 @@ impl Workspace {
                     .inset_0()
                     .size_full()
                     .overflow_hidden()
-                    .bg(gpui::black().opacity(0.28 * opacity))
                     .opacity(opacity)
                     .occlude()
                     .tab_group()
@@ -468,11 +466,15 @@ impl Workspace {
                     .items_start()
                     .rounded(px(6.))
                     .cursor_pointer()
-                    .when(is_highlighted, |row| row.bg(colors.selection_bg()))
+                    .when(is_highlighted, |row| row.bg(colors.accent.alpha(0.15)))
                     .when(!is_highlighted && is_current, |row| {
                         row.bg(colors.current_bg())
                     })
-                    .when(!is_highlighted, |row| row.hover(|s| s.bg(colors.hover)))
+                    .when(!is_highlighted, |row| {
+                        row.hover(|s| {
+                            s.bg(colors.ink.alpha(if colors.is_dark() { 0.08 } else { 0.07 }))
+                        })
+                    })
                     .on_click(move |event, window, cx| {
                         if event.click_count() >= 2 {
                             _ = row_ws.update(cx, |this, cx| {
@@ -1243,14 +1245,20 @@ impl Workspace {
         manager_context.add("AgentPanel");
         manager_context.add("AgentSessionManager");
 
-        v_flex()
+        let divider_color = colors.ink.alpha(if colors.is_dark() { 0.10 } else { 0.13 });
+        let dialog = v_flex()
             .id("agent-session-manager")
             .debug_selector(|| "agent-session-manager".into())
             .key_context(manager_context)
             .track_focus(&self.agent_panel.session_manager_focus)
             .w(width)
             .h(height)
-            .popover_style(cx)
+            .rounded(px(12.))
+            .border_1()
+            .border_color(colors.surface.alpha(0.55))
+            .shadow_lg()
+            .text_color(cx.theme().popover_foreground)
+            .font_family(cx.theme().font_family.clone())
             .overflow_hidden()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .capture_key_down(move |event: &KeyDownEvent, window, cx| {
@@ -1328,7 +1336,7 @@ impl Workspace {
                     .gap_2()
                     .items_center()
                     .border_b_1()
-                    .border_color(colors.border.opacity(0.45))
+                    .border_color(divider_color)
                     .child(
                         h_flex()
                             .flex_1()
@@ -1482,7 +1490,7 @@ impl Workspace {
                     .gap_2()
                     .items_center()
                     .border_b_1()
-                    .border_color(colors.border.opacity(0.35))
+                    .border_color(divider_color)
                     .child(
                         div()
                             .flex_1()
@@ -1539,7 +1547,7 @@ impl Workspace {
                             .min_w_0()
                             .overflow_hidden()
                             .border_r_1()
-                            .border_color(colors.border.opacity(0.45))
+                            .border_color(divider_color)
                             .child(
                                 h_flex()
                                     .debug_selector(|| "agent-session-manager-toolbar".into())
@@ -1552,7 +1560,7 @@ impl Workspace {
                                     .gap_2()
                                     .items_center()
                                     .border_b_1()
-                                    .border_color(colors.border.opacity(0.35))
+                                    .border_color(divider_color)
                                     .child(
                                         div().flex_shrink_0().child(
                                             Checkbox::new("agent-session-manager-select-all")
@@ -1809,7 +1817,7 @@ impl Workspace {
                     )
                     // Right pane: instant zero-latency tail preview.
                     .child(right_pane),
-            )
-            .into_any_element()
+            );
+        gpui_component::popup_material(dialog, cx).into_any_element()
     }
 }

@@ -3,7 +3,7 @@ use std::{
     collections::HashSet,
     path::{Path, PathBuf},
     rc::Rc,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use gpui::{prelude::FluentBuilder as _, *};
@@ -15,7 +15,10 @@ use gpui_component::{
     popover::{Popover, PopoverState},
     spinner::Spinner,
     text::{TextView, TextViewState, TextViewStyle},
-    tooltip::{ManagedTooltipExt as _, Positioner, TooltipRequest},
+    tooltip::{
+        ManagedTooltipExt as _, Positioner, TooltipRequest, hide_managed_tooltip,
+        show_managed_tooltip,
+    },
     v_flex,
 };
 use gpui_kit_assets::IconName;
@@ -35,47 +38,16 @@ use crate::{
 use super::BackgroundSessionIndicator;
 
 const SESSION_PICKER_LOAD_MORE_THRESHOLD: Pixels = px(48.);
-const SESSION_PICKER_KEYBOARD_PREVIEW_DELAY: Duration = Duration::from_millis(80);
 
+#[derive(Default)]
 pub(crate) struct SessionPickerKeyboardPreview {
-    active_key: Option<String>,
-    visible_key: Option<String>,
-    row_bounds: Rc<RefCell<Option<(String, Bounds<Pixels>)>>>,
-    cached: Option<(SessionPreviewCacheKey, Entity<SessionHoverPreview>)>,
-    timer: Task<()>,
-}
-
-impl Default for SessionPickerKeyboardPreview {
-    fn default() -> Self {
-        Self {
-            active_key: None,
-            visible_key: None,
-            row_bounds: Rc::new(RefCell::new(None)),
-            cached: None,
-            timer: Task::ready(()),
-        }
-    }
+    pending_key: Rc<RefCell<Option<String>>>,
 }
 
 impl SessionPickerKeyboardPreview {
     pub(crate) fn clear(&mut self) {
-        self.active_key = None;
-        self.visible_key = None;
-        self.row_bounds.borrow_mut().take();
-        self.cached = None;
-        self.timer = Task::ready(());
+        self.pending_key.borrow_mut().take();
     }
-}
-
-#[derive(Clone, PartialEq, Eq)]
-struct SessionPreviewCacheKey {
-    row_key: String,
-    title: SharedString,
-    match_snippet: Option<SharedString>,
-    tail_len: usize,
-    edited_len: usize,
-    content_indexed: bool,
-    bg: Hsla,
 }
 const HOVER_PREVIEW_MARGIN: Pixels = px(8.);
 const HOVER_PREVIEW_GAP: Pixels = px(10.);
@@ -562,7 +534,11 @@ impl Workspace {
             .get(next)
             .map(|item| session_row_key(&item.summary));
         self.agent_panel.session_picker_pinned_key = row_key.clone();
-        self.schedule_session_picker_keyboard_preview(row_key, cx);
+        *self
+            .agent_panel
+            .session_picker_keyboard_preview
+            .pending_key
+            .borrow_mut() = row_key;
         let scroll_idx = if show_all && has_other_projects && next >= current_count {
             next + 1
         } else {
@@ -575,36 +551,6 @@ impl Workspace {
             self.load_more_agent_sessions(cx);
         }
         cx.notify();
-    }
-
-    fn schedule_session_picker_keyboard_preview(
-        &mut self,
-        row_key: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        let preview = &mut self.agent_panel.session_picker_keyboard_preview;
-        preview.active_key = row_key.clone();
-        preview.visible_key = None;
-        preview.row_bounds.borrow_mut().take();
-        let Some(target_key) = row_key else {
-            preview.cached = None;
-            preview.timer = Task::ready(());
-            return;
-        };
-        preview.timer = cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(SESSION_PICKER_KEYBOARD_PREVIEW_DELAY)
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                let preview = &mut this.agent_panel.session_picker_keyboard_preview;
-                if this.agent_panel.session_picker_open
-                    && preview.active_key.as_deref() == Some(target_key.as_str())
-                {
-                    preview.visible_key = Some(target_key);
-                    cx.notify();
-                }
-            });
-        });
     }
 
     pub(super) fn render_agent_session_picker(
@@ -660,24 +606,13 @@ impl Workspace {
         let scroll_canvas_ws = workspace.clone();
         let scroll_wheel_ws = workspace.clone();
 
-        let keyboard_active_key = self
+        let keyboard_pending_cell = self
             .agent_panel
             .session_picker_keyboard_preview
-            .active_key
+            .pending_key
             .clone();
-        let keyboard_visible_key = self
-            .agent_panel
-            .session_picker_keyboard_preview
-            .visible_key
-            .clone();
-        let keyboard_bounds_cell = self
-            .agent_panel
-            .session_picker_keyboard_preview
-            .row_bounds
-            .clone();
-        let mut keyboard_preview_payload: Option<(String, SessionHoverPreviewContent)> = None;
 
-        let mut render_row = |idx: usize, item: PartitionedSession| {
+        let render_row = |idx: usize, item: PartitionedSession| {
             let summary = &item.summary;
             let row_key = session_row_key(summary);
             let is_starred = self.is_agent_session_starred(summary);
@@ -744,17 +679,12 @@ impl Workspace {
             };
 
             let is_selected = selected_idx == Some(idx);
-            let track_keyboard_bounds =
-                is_selected && keyboard_active_key.as_deref() == Some(row_key.as_str());
-            if is_selected && keyboard_visible_key.as_deref() == Some(row_key.as_str()) {
-                keyboard_preview_payload = Some((row_key.clone(), preview_content.clone()));
-            }
             let group_id = SharedString::from(format!("agent-session-row-group:{row_key}"));
             let row_ws = workspace.clone();
-            let hover_ws = workspace.clone();
             let row_popup = popup.clone();
-            let bounds_cell = keyboard_bounds_cell.clone();
+            let pending_cell = keyboard_pending_cell.clone();
             let prepaint_key = row_key.clone();
+            let keyboard_content = preview_content.clone();
             let row = h_flex()
                 .id(SharedString::from(format!("agent-session-row:{row_key}")))
                 .debug_selector(move || format!("agent-session-row:{session_id}"))
@@ -771,9 +701,45 @@ impl Workspace {
                     row.bg(colors.current_bg())
                 })
                 .when(!is_selected, |row| row.hover(|s| s.bg(colors.hover)))
-                .when(track_keyboard_bounds, |row| {
-                    row.on_prepaint(move |bounds, _, _| {
-                        *bounds_cell.borrow_mut() = Some((prepaint_key.clone(), bounds));
+                .when(is_selected, |row| {
+                    row.on_prepaint(move |bounds, window, cx| {
+                        let matches = pending_cell
+                            .borrow()
+                            .as_deref()
+                            .is_some_and(|key| key == prepaint_key.as_str());
+                        if !matches {
+                            return;
+                        }
+                        pending_cell.borrow_mut().take();
+                        let Some((placement, width, target, corner, position)) =
+                            compute_session_preview_layout(bounds, window)
+                        else {
+                            window.defer(cx, |window, cx| {
+                                hide_managed_tooltip(window, cx);
+                            });
+                            return;
+                        };
+                        let layer = window.prepaint_priority();
+                        let content = keyboard_content.clone();
+                        window.defer(cx, move |window, cx| {
+                            let request = TooltipRequest::new(bounds, move |_, cx| {
+                                build_session_hover_preview(
+                                    content.clone(),
+                                    colors,
+                                    placement,
+                                    width,
+                                    target,
+                                    cx,
+                                )
+                                .into()
+                            })
+                            .with_positioner(move || {
+                                Positioner::corner(corner, position).margin(HOVER_PREVIEW_MARGIN)
+                            })
+                            .above_layer(layer)
+                            .paint_only();
+                            show_managed_tooltip(request, window, cx);
+                        });
                     })
                 })
                 .on_click(move |_, window, cx| {
@@ -1020,24 +986,7 @@ impl Workspace {
                                 }),
                         ),
                 );
-            let row = attach_session_hover_preview(row, colors, move || preview_content.clone());
-            div()
-                .id(SharedString::from(format!(
-                    "agent-session-row-hover:{row_key}"
-                )))
-                .w_full()
-                .on_hover(move |hovered, _, cx| {
-                    if *hovered {
-                        _ = hover_ws.update(cx, |this, cx| {
-                            let preview = &mut this.agent_panel.session_picker_keyboard_preview;
-                            if preview.active_key.is_some() || preview.visible_key.is_some() {
-                                preview.clear();
-                                cx.notify();
-                            }
-                        });
-                    }
-                })
-                .child(row)
+            attach_session_hover_preview(row, colors, move || preview_content.clone())
         };
 
         let mut list_children: Vec<AnyElement> = Vec::new();
@@ -1061,59 +1010,6 @@ impl Workspace {
             list_children.push(render_row(idx, item).into_any_element());
         }
         let has_rows = !list_children.is_empty();
-
-        let keyboard_preview_element = keyboard_preview_payload.and_then(|(row_key, content)| {
-            let bounds = self
-                .agent_panel
-                .session_picker_keyboard_preview
-                .row_bounds
-                .borrow()
-                .as_ref()
-                .filter(|(key, _)| key == &row_key)
-                .map(|(_, bounds)| *bounds)?;
-            let (placement, width, target, corner, position) =
-                compute_session_preview_layout(bounds, window)?;
-            let cache_key = SessionPreviewCacheKey {
-                row_key,
-                title: content.title.clone(),
-                match_snippet: content.match_snippet.clone(),
-                tail_len: content.tail_messages.len(),
-                edited_len: content.edited_files.len(),
-                content_indexed: content.content_indexed,
-                bg: colors.bg,
-            };
-            let view = if let Some((existing_key, existing_view)) = self
-                .agent_panel
-                .session_picker_keyboard_preview
-                .cached
-                .as_ref()
-                && existing_key == &cache_key
-            {
-                let view = existing_view.clone();
-                view.update(cx, |preview, _| {
-                    preview.placement = placement;
-                    preview.width = width;
-                    preview.target = target;
-                });
-                view
-            } else {
-                let view =
-                    build_session_hover_preview(content, colors, placement, width, target, cx);
-                self.agent_panel.session_picker_keyboard_preview.cached =
-                    Some((cache_key, view.clone()));
-                view
-            };
-            Some(
-                deferred(
-                    anchored()
-                        .position(position)
-                        .anchor(corner)
-                        .snap_to_window_with_margin(HOVER_PREVIEW_MARGIN)
-                        .child(view),
-                )
-                .with_priority(1),
-            )
-        });
 
         let nav_down_ws = workspace.clone();
         let nav_up_ws = workspace.clone();
@@ -1453,9 +1349,6 @@ impl Workspace {
                     })
                     .child(pane_scrollbar(&self.agent_panel.session_picker_scroll)),
             )
-            .when_some(keyboard_preview_element, |picker, preview| {
-                picker.child(preview)
-            })
             .into_any_element()
     }
 }

@@ -75,7 +75,9 @@ macro_rules! session_fields {
             agent_profile,
             agent_session_titles,
             agent_starred_sessions,
-            agent_last_sessions
+            agent_last_sessions,
+            agent_new_session_draft,
+            agent_session_drafts
         )
     };
 }
@@ -830,6 +832,67 @@ mod tests {
             session.agent_starred_sessions
         );
         assert_eq!(restored.agent_last_sessions, session.agent_last_sessions);
+        Ok(())
+    }
+
+    #[test]
+    fn agent_composer_drafts_persist_across_reopen() -> Result<()> {
+        use crate::session::{AgentComposerDraft, AgentDraftAttachment};
+
+        let fixture = tempfile::tempdir()?;
+        let repo = repository(&fixture.path().join("repo"))?;
+        let state = fixture.path().join("state");
+        let store = Store::new(state.clone())?;
+
+        let mut session = WorktreeSession {
+            agent_new_session_draft: Some(AgentComposerDraft {
+                text: "Draft for new session".into(),
+                attachments: vec![AgentDraftAttachment::File {
+                    path: "src/main.rs".into(),
+                }],
+            }),
+            ..WorktreeSession::default()
+        };
+        session.agent_session_drafts.insert(
+            "acp-session-42".into(),
+            AgentComposerDraft {
+                text: "Follow-up question".into(),
+                attachments: vec![
+                    AgentDraftAttachment::Selection {
+                        path: "src/lib.rs".into(),
+                        start_line: 10,
+                        end_line: 14,
+                        text: "fn hello() {}".into(),
+                    },
+                    AgentDraftAttachment::LeanGoal {
+                        path: "Proof.lean".into(),
+                        line: 7,
+                        state_text: "⊢ True".into(),
+                    },
+                ],
+            },
+        );
+        store.save_session(&repo, &session)?;
+        drop(store);
+
+        let reopened = Store::new(state.clone())?;
+        let restored = reopened.read_worktree_session(&repo)?;
+        assert_eq!(
+            restored.agent_new_session_draft,
+            session.agent_new_session_draft
+        );
+        assert_eq!(restored.agent_session_drafts, session.agent_session_drafts);
+
+        let mut cleared = restored;
+        cleared.agent_new_session_draft = None;
+        cleared.agent_session_drafts.remove("acp-session-42");
+        reopened.save_session(&repo, &cleared)?;
+        drop(reopened);
+
+        let reopened_again = Store::new(state)?;
+        let after_clear = reopened_again.read_worktree_session(&repo)?;
+        assert_eq!(after_clear.agent_new_session_draft, None);
+        assert!(after_clear.agent_session_drafts.is_empty());
         Ok(())
     }
 }

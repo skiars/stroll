@@ -47,7 +47,10 @@ use crate::{
             endpoint_key_for_repository, fallback_title_from_transcript,
         },
     },
-    session::{AgentProfilePreferences, RightInspectorLayout, RightInspectorTab},
+    session::{
+        AgentComposerDraft, AgentDraftAttachment, AgentProfilePreferences, RightInspectorLayout,
+        RightInspectorTab,
+    },
 };
 
 pub(super) const SESSION_PICKER_MIN_VISIBLE_ROWS: usize = 8;
@@ -621,6 +624,59 @@ impl PartialEq for ContextAttachment {
 impl Eq for ContextAttachment {}
 
 impl ContextAttachment {
+    fn to_draft_attachment(&self) -> Option<AgentDraftAttachment> {
+        match self {
+            Self::File { path } => Some(AgentDraftAttachment::File { path: path.clone() }),
+            Self::Selection {
+                path,
+                start_line,
+                end_line,
+                text,
+            } => Some(AgentDraftAttachment::Selection {
+                path: path.clone(),
+                start_line: *start_line,
+                end_line: *end_line,
+                text: text.clone(),
+            }),
+            Self::LeanGoal {
+                path,
+                line,
+                state_text,
+            } => Some(AgentDraftAttachment::LeanGoal {
+                path: path.clone(),
+                line: *line,
+                state_text: state_text.clone(),
+            }),
+            Self::Image { .. } => None,
+        }
+    }
+
+    fn from_draft_attachment(att: AgentDraftAttachment) -> Self {
+        match att {
+            AgentDraftAttachment::File { path } => Self::File { path },
+            AgentDraftAttachment::Selection {
+                path,
+                start_line,
+                end_line,
+                text,
+            } => Self::Selection {
+                path,
+                start_line,
+                end_line,
+                text,
+            },
+            AgentDraftAttachment::LeanGoal {
+                path,
+                line,
+                state_text,
+            } => Self::LeanGoal {
+                path,
+                line,
+                state_text,
+            },
+        }
+    }
+
     pub(crate) fn chip_label(&self) -> String {
         match self {
             Self::File { path } => file_name(Path::new(path)).to_owned(),
@@ -887,6 +943,7 @@ pub(in crate::workspace) struct AgentPanelState {
     pub(crate) main_draft_text: String,
     pub(crate) main_draft_attachments: Vec<ContextAttachment>,
     pub(crate) session_is_fresh_empty_acp: bool,
+    pub(crate) last_worktree_key: Option<Vec<u8>>,
 
     event_task: Task<()>,
     probe_task: Task<()>,
@@ -1184,6 +1241,7 @@ impl AgentPanelState {
             main_draft_text: String::new(),
             main_draft_attachments: Vec::new(),
             session_is_fresh_empty_acp: false,
+            last_worktree_key: None,
             event_task: Task::ready(()),
             probe_task: Task::ready(()),
             sessions_task: Task::ready(()),
@@ -2389,6 +2447,15 @@ impl Workspace {
             self.agent_panel.remote_unsupported = false;
             self.agent_panel.remote_disconnected = false;
             self.agent_panel.remote_agent_config = None;
+            self.agent_panel.last_worktree_key = None;
+            self.agent_panel.attachments.clear();
+            if !self.agent_panel.composer_input.read(cx).value().is_empty() {
+                self.agent_panel.suppress_next_completion_update = true;
+                self.agent_panel.composer_input.update(cx, |state, cx| {
+                    state.set_value("", window, cx);
+                });
+            }
+            self.agent_panel.completion = None;
             let default_langs =
                 crate::language::resources::LanguageResources::installed().code_languages();
             let find_history = self.agent_find_history();
@@ -2411,6 +2478,9 @@ impl Workspace {
         let project_key = ProjectAgentHub::project_key(&repo);
         let same_project = previous_common_dir == Some(project_key.as_path());
         let is_remote = repo.ssh.is_some();
+        let worktree_changed =
+            self.agent_panel.last_worktree_key.as_deref() != Some(repo.storage_key());
+        self.agent_panel.last_worktree_key = Some(repo.storage_key().to_vec());
 
         if !same_project
             || self
@@ -2446,6 +2516,10 @@ impl Workspace {
             self.agent_panel.skills_project_key = None;
             self.agent_panel.probed_project_key = None;
             self.agent_panel.probed_remote = None;
+            if !self.agent_panel_open() {
+                let slot = self.session.agent_session_path.clone();
+                self.restore_agent_draft_for_slot(slot.as_deref(), window, cx);
+            }
         }
 
         if let Some(ssh) = &repo.ssh {
@@ -2462,7 +2536,18 @@ impl Workspace {
             let active_profile_id = self.active_agent_profile().id;
             if let Some(bg_id) = self.latest_background_session_for_profile(&active_profile_id) {
                 self.restore_background_session(bg_id, window, cx);
+            } else if worktree_changed && !self.agent_panel_open() {
+                let slot = self.session.agent_session_path.clone();
+                self.restore_agent_draft_for_slot(slot.as_deref(), window, cx);
             }
+        } else if same_project
+            && worktree_changed
+            && self.agent_panel.focused_subagent_id.is_none()
+            && self.agent_panel.pending_edit.is_none()
+            && self.agent_panel.read_only_session.is_none()
+        {
+            let slot = self.active_agent_draft_slot().map(PathBuf::from);
+            self.restore_agent_draft_for_slot(slot.as_deref(), window, cx);
         }
 
         if let Some((profile_id, session_id)) = self.agent_panel.pending_deeplink.take() {
@@ -2519,6 +2604,7 @@ impl Workspace {
             {
                 self.discard_pending_edit_preserving_original(None, window, cx);
             }
+            self.sync_active_agent_draft_to_session(cx);
             self.stash_active_session(cx);
             self.agent_panel.read_only_session = None;
             self.agent_panel.read_only_load_task = Task::ready(());
@@ -2637,6 +2723,11 @@ impl Workspace {
             {
                 let session_path = self.restorable_agent_session_path(is_remote);
                 self.spawn_agent_session(session_path, window, cx);
+            } else if self.agent_panel.composer_input.read(cx).value().is_empty()
+                && self.agent_panel.attachments.is_empty()
+            {
+                let slot = self.session.agent_session_path.clone();
+                self.restore_agent_draft_for_slot(slot.as_deref(), window, cx);
             }
         }
 
@@ -3484,6 +3575,111 @@ impl Workspace {
         }
     }
 
+    fn agent_draft_slot_key(session_path: Option<&Path>) -> Option<String> {
+        session_path
+            .map(|p| p.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+    }
+
+    fn active_agent_draft_slot(&self) -> Option<String> {
+        if self.agent_panel.session_is_fresh_empty_acp {
+            return None;
+        }
+        Self::agent_draft_slot_key(self.current_active_session_key().as_deref())
+    }
+
+    fn set_agent_draft_for_slot(
+        &mut self,
+        slot: Option<String>,
+        draft: Option<AgentComposerDraft>,
+    ) {
+        let draft = draft.filter(|d| !d.is_empty());
+        let changed = match slot {
+            None => {
+                if self.session.agent_new_session_draft != draft {
+                    self.session.agent_new_session_draft = draft;
+                    true
+                } else {
+                    false
+                }
+            }
+            Some(key) => match draft {
+                Some(draft) => {
+                    if self.session.agent_session_drafts.get(&key) != Some(&draft) {
+                        self.session.agent_session_drafts.insert(key, draft);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                None => self.session.agent_session_drafts.remove(&key).is_some(),
+            },
+        };
+        if changed {
+            self.window_session.session_revision += 1;
+        }
+    }
+
+    pub(in crate::workspace) fn sync_active_agent_draft_to_session(&mut self, cx: &App) {
+        if self.repository.is_none() || self.agent_panel.read_only_session.is_some() {
+            return;
+        }
+        let (text, attachments) = if let Some(edit) = &self.agent_panel.pending_edit {
+            (edit.previous_draft.clone(), &edit.previous_attachments)
+        } else if self.agent_panel.focused_subagent_id.is_some() {
+            (
+                self.agent_panel.main_draft_text.clone(),
+                &self.agent_panel.main_draft_attachments,
+            )
+        } else {
+            (
+                self.agent_panel.composer_input.read(cx).value().to_string(),
+                &self.agent_panel.attachments,
+            )
+        };
+        let draft = AgentComposerDraft {
+            text,
+            attachments: attachments
+                .iter()
+                .filter_map(ContextAttachment::to_draft_attachment)
+                .collect(),
+        };
+        let slot = self.active_agent_draft_slot();
+        self.set_agent_draft_for_slot(slot, Some(draft));
+    }
+
+    fn restore_agent_draft_for_slot(
+        &mut self,
+        slot: Option<&Path>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = Self::agent_draft_slot_key(slot);
+        let draft = match key.as_deref() {
+            Some(key) => self.session.agent_session_drafts.get(key).cloned(),
+            None => self.session.agent_new_session_draft.clone(),
+        };
+        let (text, attachments) = match draft {
+            Some(draft) => (
+                draft.text,
+                draft
+                    .attachments
+                    .into_iter()
+                    .map(ContextAttachment::from_draft_attachment)
+                    .collect(),
+            ),
+            None => (String::new(), Vec::new()),
+        };
+        self.agent_panel.attachments = attachments;
+        if self.agent_panel.composer_input.read(cx).value().as_ref() != text.as_str() {
+            self.agent_panel.suppress_next_completion_update = true;
+            self.agent_panel.composer_input.update(cx, |state, cx| {
+                state.set_value(text, window, cx);
+            });
+        }
+        self.agent_panel.completion = None;
+    }
+
     fn current_active_session_key(&self) -> Option<PathBuf> {
         self.agent_panel
             .active_session_key
@@ -3743,6 +3939,7 @@ impl Workspace {
             return false;
         }
         if self.agent_panel.active_handle.is_some() {
+            self.sync_active_agent_draft_to_session(cx);
             self.stash_active_session(cx);
         }
         let Some(bg) = self.agent_panel.background_sessions.remove(&handle_id) else {
@@ -3901,6 +4098,21 @@ impl Workspace {
             }
         }
 
+        if self.agent_panel.focused_subagent_id.is_none() && self.agent_panel.pending_edit.is_none()
+        {
+            let worktree_mismatch = self
+                .repository
+                .as_ref()
+                .zip(self.agent_panel.active_handle.as_ref())
+                .is_some_and(|(repo, handle)| handle.worktree_root != repo.root);
+            let in_memory_empty = self.agent_panel.composer_input.read(cx).value().is_empty()
+                && self.agent_panel.attachments.is_empty();
+            if worktree_mismatch || in_memory_empty {
+                let slot = self.active_agent_draft_slot().map(PathBuf::from);
+                self.restore_agent_draft_for_slot(slot.as_deref(), window, cx);
+            }
+        }
+
         self.sync_composer_placeholder(window, cx);
         cx.notify();
         true
@@ -3966,6 +4178,7 @@ impl Workspace {
             session_path: session_path.clone(),
         };
 
+        self.sync_active_agent_draft_to_session(cx);
         let had_active = self.agent_panel.active_handle.is_some();
         if preserve_active_in_background {
             self.stash_active_session(cx);
@@ -3983,6 +4196,7 @@ impl Workspace {
 
         self.agent_panel.reset_session_view_state(cx);
         self.agent_panel.active_session_key = session_path.clone();
+        self.restore_agent_draft_for_slot(session_path.as_deref(), window, cx);
         self.agent_panel.run_state = AgentRunState::Starting;
         self.agent_panel.session_loading = session_path.is_some();
 
@@ -4072,6 +4286,7 @@ impl Workspace {
         self.agent_panel.session_picker_open = false;
         self.agent_panel.session_picker_selected = None;
         self.agent_panel.session_picker_pinned_key = None;
+        self.sync_active_agent_draft_to_session(cx);
         if self
             .agent_panel
             .pending_edit
@@ -4113,11 +4328,13 @@ impl Workspace {
             )
         {
             let prev_caps = self.agent_panel.capabilities.clone();
+            self.sync_active_agent_draft_to_session(cx);
             self.agent_panel.reset_session_view_state(cx);
             self.agent_panel.capabilities = prev_caps;
             self.agent_panel.run_state = AgentRunState::Starting;
             self.session.agent_session_path = None;
             self.window_session.session_revision += 1;
+            self.restore_agent_draft_for_slot(None, window, cx);
             if let Err(error) = handle.driver.send(AgentCommand::NewSession) {
                 self.set_agent_last_error(Some(error.to_string()), cx);
                 self.agent_panel.run_state = AgentRunState::Failed(error.to_string());
@@ -4163,6 +4380,9 @@ impl Workspace {
     ) {
         self.agent_panel.session_picker_open = open;
         self.agent_panel.session_picker_keyboard_preview.clear();
+        if !open {
+            gpui_component::tooltip::hide_managed_tooltip(window, cx);
+        }
         self.agent_panel.pending_delete_session = None;
         self.agent_panel.pending_delete_timer = Task::ready(());
         if open {
@@ -4200,6 +4420,7 @@ impl Workspace {
         self.close_locator(false, window, cx);
         self.agent_panel.session_picker_open = false;
         self.agent_panel.session_picker_keyboard_preview.clear();
+        gpui_component::tooltip::hide_managed_tooltip(window, cx);
         self.agent_panel.completion = None;
         self.agent_panel.pending_delete_session = None;
         self.agent_panel.pending_delete_timer = Task::ready(());
@@ -4336,6 +4557,7 @@ impl Workspace {
         self.agent_panel.session_picker_pinned_key = None;
         self.agent_panel.session_manager_highlighted = None;
         self.agent_panel.session_manager_pinned_key = None;
+        self.sync_active_agent_draft_to_session(cx);
         if self
             .agent_panel
             .pending_edit
@@ -4417,6 +4639,7 @@ impl Workspace {
             self.agent_panel.active_session_key = Some(session_path.clone());
             self.session.agent_session_path = Some(session_path.clone());
             self.window_session.session_revision += 1;
+            self.restore_agent_draft_for_slot(Some(&session_path), window, cx);
             if let Err(error) = handle
                 .driver
                 .send(AgentCommand::SwitchSession { path: session_path })
@@ -4455,6 +4678,7 @@ impl Workspace {
             }
             return;
         }
+        self.sync_active_agent_draft_to_session(cx);
         if self
             .agent_panel
             .pending_edit
@@ -4657,6 +4881,8 @@ impl Workspace {
             return;
         }
 
+        let outgoing_slot = self.active_agent_draft_slot();
+
         if matches!(self.agent_panel.run_state, AgentRunState::Starting) {
             self.agent_panel.record_prompt_history(&history_entry);
             self.agent_panel.local_queued_prompts.push(QueuedPrompt {
@@ -4668,6 +4894,7 @@ impl Workspace {
             self.agent_panel.composer_input.update(cx, |state, cx| {
                 state.set_value("", window, cx);
             });
+            self.set_agent_draft_for_slot(outgoing_slot, None);
             self.agent_panel.completion = None;
             self.set_agent_last_error(None, cx);
             cx.notify();
@@ -4697,6 +4924,7 @@ impl Workspace {
             self.agent_panel.composer_input.update(cx, |state, cx| {
                 state.set_value("", window, cx);
             });
+            self.set_agent_draft_for_slot(outgoing_slot, None);
             self.agent_panel.completion = None;
             self.set_agent_last_error(None, cx);
             cx.notify();
@@ -4721,6 +4949,7 @@ impl Workspace {
             self.agent_panel.composer_input.update(cx, |state, cx| {
                 state.set_value("", window, cx);
             });
+            self.set_agent_draft_for_slot(outgoing_slot, None);
             self.agent_panel.completion = None;
             self.set_agent_last_error(None, cx);
             cx.notify();
@@ -4748,6 +4977,7 @@ impl Workspace {
         self.agent_panel.composer_input.update(cx, |state, cx| {
             state.set_value("", window, cx);
         });
+        self.set_agent_draft_for_slot(outgoing_slot, None);
         self.agent_panel.completion = None;
         self.agent_panel.request_scroll_to_bottom(true, cx);
         self.sync_composer_placeholder(window, cx);
@@ -4858,6 +5088,7 @@ impl Workspace {
             self.send_agent_prompt(DeliveryMode::Steer, window, cx);
             return;
         }
+        let outgoing_slot = self.active_agent_draft_slot();
         let (history_entry, message_text, images) = self.build_composer_prompt_payload(&raw_text);
         let prompt = QueuedPrompt {
             text: message_text,
@@ -4869,6 +5100,7 @@ impl Workspace {
         self.agent_panel.composer_input.update(cx, |state, cx| {
             state.set_value("", window, cx);
         });
+        self.set_agent_draft_for_slot(outgoing_slot, None);
         self.agent_panel.completion = None;
         self.set_agent_last_error(None, cx);
         self.start_interrupt_and_send(prompt, cx);
@@ -5594,6 +5826,7 @@ impl Workspace {
 
         if profile_changed {
             if let Some(id) = target_profile {
+                self.sync_active_agent_draft_to_session(cx);
                 if self
                     .agent_panel
                     .pending_edit
@@ -6824,6 +7057,13 @@ impl Workspace {
         if self.session.agent_starred_sessions.len() != prev_starred_len {
             self.window_session.session_revision += 1;
         }
+        let prev_drafts_len = self.session.agent_session_drafts.len();
+        self.session
+            .agent_session_drafts
+            .retain(|key, _| !key_set.contains(key.as_str()) && !path_set.contains(Path::new(key)));
+        if self.session.agent_session_drafts.len() != prev_drafts_len {
+            self.window_session.session_revision += 1;
+        }
 
         self.agent_panel
             .sessions
@@ -6862,6 +7102,14 @@ impl Workspace {
         }
 
         if active_deleted {
+            let preserved = {
+                let text = self.agent_panel.composer_input.read(cx).value().to_string();
+                (!text.is_empty() || !self.agent_panel.attachments.is_empty())
+                    .then(|| (text, self.agent_panel.attachments.clone()))
+            };
+            self.agent_panel.active_session_key = None;
+            self.agent_panel.snapshot.session_file = None;
+            self.agent_panel.snapshot.session_id = None;
             if active_deleted_is_jsonl {
                 self.spawn_agent_session(None, window, cx);
             } else {
@@ -6869,6 +7117,16 @@ impl Workspace {
                     self.agent_panel.session_picker_open = false;
                 }
                 self.reset_or_respawn_new_agent_session(window, cx);
+            }
+            if let Some((text, attachments)) = preserved {
+                self.agent_panel.attachments = attachments;
+                if self.agent_panel.composer_input.read(cx).value().as_ref() != text.as_str() {
+                    self.agent_panel.suppress_next_completion_update = true;
+                    self.agent_panel.composer_input.update(cx, |state, cx| {
+                        state.set_value(text, window, cx);
+                    });
+                }
+                self.sync_active_agent_draft_to_session(cx);
             }
         }
 
