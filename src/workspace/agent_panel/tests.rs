@@ -1110,14 +1110,22 @@ fn agent_panel_project_session_picker_aggregates_worktrees_and_switches() -> Res
         "floating session picker must not steal vertical space from agent body"
     );
 
-    // Keyboard down -> up -> enter switches to first session (linked worktree session)
+    // On a fresh empty session, no row is highlighted initially.
+    // Keyboard down -> down -> up -> enter switches to first session (linked worktree session).
+    visual.update(|_, cx| {
+        assert_eq!(workspace.read(cx).agent_panel.session_picker_selected, None);
+    });
+    visual.simulate_keystrokes("down");
+    wait(visual, "picker moved selection to first row", |visual| {
+        visual.update(|_, cx| workspace.read(cx).agent_panel.session_picker_selected == Some(0))
+    })?;
     visual.simulate_keystrokes("down");
     wait(visual, "picker moved selection down", |visual| {
-        visual.update(|_, cx| workspace.read(cx).agent_panel.session_picker_selected == 1)
+        visual.update(|_, cx| workspace.read(cx).agent_panel.session_picker_selected == Some(1))
     })?;
     visual.simulate_keystrokes("up");
     wait(visual, "picker moved selection up", |visual| {
-        visual.update(|_, cx| workspace.read(cx).agent_panel.session_picker_selected == 0)
+        visual.update(|_, cx| workspace.read(cx).agent_panel.session_picker_selected == Some(0))
     })?;
     visual.simulate_keystrokes("enter");
 
@@ -6873,7 +6881,7 @@ fn agent_panel_batch2_interaction_queue_draft_protection_double_esc_and_delete()
             });
             this.set_agent_session_picker_open(true, window, cx);
             assert!(this.agent_panel.session_filter.read(cx).value().is_empty());
-            assert_eq!(this.agent_panel.session_picker_selected, 1);
+            assert_eq!(this.agent_panel.session_picker_selected, Some(1));
 
             this.delete_agent_session_from_picker(idle_file.clone(), window, cx);
         });
@@ -11901,20 +11909,15 @@ fn agent_panel_vim_space_a_visual_selection_and_jump_history() -> Result<()> {
     frame(visual);
     visual.update(|_, cx| assert_eq!(workspace.read(cx).session.agent_expanded, None));
 
-    // 2. Space a c attaches active editor file.
+    // 2. Space a c opens session picker.
     visual.simulate_keystrokes("space a c");
-    wait(visual, "space a c attached active file", |visual| {
-        visual.update(|window, cx| {
-            let ws = workspace.read(cx);
-            ws.agent_panel_focused(window, cx)
-                && ws.agent_panel.attachments
-                    == vec![ContextAttachment::File {
-                        path: "src/lib.rs".into(),
-                    }]
-        })
+    wait(visual, "space a c opened session picker", |visual| {
+        visual.update(|_, cx| workspace.read(cx).agent_panel.session_picker_open)
     })?;
+    visual.simulate_keystrokes("ctrl-[");
+    frame(visual);
 
-    // 3. Space a c from FileTree attaches selected entry.
+    // 3. Space a o is no longer bound to the session picker.
     visual.simulate_keystrokes("ctrl-h");
     wait(visual, "back in editor", |visual| {
         visual.update(|window, cx| {
@@ -11924,37 +11927,13 @@ fn agent_panel_vim_space_a_visual_selection_and_jump_history() -> Result<()> {
                 .is_some_and(|f| f.editor.read(cx).focus_handle(cx).is_focused(window))
         })
     })?;
-    visual.update(|window, cx| {
-        workspace.update(cx, |this, cx| {
-            this.focus_tree(PathBuf::from("README.md"), window, cx);
-        });
-    });
-    frame(visual);
-    visual.simulate_keystrokes("space a c");
-    wait(visual, "space a c from tree attached README.md", |visual| {
-        visual.update(|_, cx| {
-            workspace
-                .read(cx)
-                .agent_panel
-                .attachments
-                .contains(&ContextAttachment::File {
-                    path: "README.md".into(),
-                })
-        })
-    })?;
-
-    // 4. Space a o opens session picker.
-    visual.simulate_keystrokes("ctrl-h");
-    frame(visual);
     visual.simulate_keystrokes("space a o");
-    wait(visual, "space a o opened session picker", |visual| {
-        visual.update(|_, cx| workspace.read(cx).agent_panel.session_picker_open)
-    })?;
-    visual.simulate_keystrokes("ctrl-[");
     frame(visual);
+    visual.update(|_, cx| {
+        assert!(!workspace.read(cx).agent_panel.session_picker_open);
+    });
 
-    // 5. VisualLine (V) and VisualBlock (Ctrl+V) via Space a s: exact line bounds & exits Visual mode.
-    visual.simulate_keystrokes("ctrl-h");
+    // 4. VisualLine (V) and VisualBlock (Ctrl+V) via Space a s: exact line bounds & exits Visual mode.
     wait(visual, "editor focused for visual tests", |visual| {
         visual.update(|window, cx| {
             workspace
@@ -17787,6 +17766,17 @@ fn agent_panel_session_content_search_hover_preview_and_manager_batch_delete_acp
         visual.debug_bounds("agent-session-hover-preview").is_some()
     })?;
 
+    // Move mouse away to dismiss hover tooltip, then verify arrow-key navigation triggers preview.
+    visual.simulate_mouse_move(point(px(1.), px(1.)), None, Modifiers::default());
+    visual.executor().advance_clock(Duration::from_millis(400));
+    frame(visual);
+    visual.simulate_keystrokes("down");
+    frame(visual);
+    visual.executor().advance_clock(Duration::from_millis(120));
+    wait(visual, "keyboard navigation preview visible", |visual| {
+        visual.debug_bounds("agent-session-hover-preview").is_some()
+    })?;
+
     // Search by CJK body content not in page 1 -> finds sess-cold-1 and drains cursor c2.
     let _ = driver.take_commands();
     visual.update(|window, cx| {
@@ -19968,9 +19958,15 @@ fn agent_panel_session_manager_layout_and_scroll_with_tall_content() -> Result<(
             && visual
                 .debug_bounds("agent-session-manager-row:tall-00")
                 .is_some()
-            && visual
-                .debug_bounds("agent-session-manager-preview-msg:0")
-                .is_some()
+    })?;
+    let first_row = visual
+        .debug_bounds("agent-session-manager-row:tall-00")
+        .expect("tall-00 row bounds");
+    visual.simulate_click(first_row.center(), Modifiers::none());
+    wait(visual, "tall-00 preview rendered", |visual| {
+        visual
+            .debug_bounds("agent-session-manager-preview-msg:0")
+            .is_some()
     })?;
 
     // Trigger search so session 0 also renders its match snippet card while keeping all 20 rows.
@@ -22719,6 +22715,562 @@ fn agent_panel_permission_dialog_clamps_long_command_without_overflow() -> Resul
         bar_bounds.bottom() <= panel_bounds.bottom() + px(1.),
         "permission bar overflowed agent panel vertically: bar={bar_bounds:?}, panel={panel_bounds:?}"
     );
+
+    Ok(())
+}
+
+#[test]
+fn agent_context_strip_and_worktree_cwd_mismatch() -> Result<()> {
+    use crate::agent::protocol::AgentSessionSnapshot;
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    let other_wt = fixture.path().join("repo-wt");
+    fs::create_dir_all(root.join("src"))?;
+    fs::create_dir_all(other_wt.join("src"))?;
+    fs::write(root.join("src/lib.rs"), "pub fn answer() -> i32 { 42 }\n")?;
+    init_git_repo(&root)?;
+
+    let (app, workspace, handle) = setup_workspace(
+        &root,
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"agy\"\n[agent.profiles.agy]\nlabel = \"Antigravity\"\nprotocol = \"acp\"\ncommand = \"agy\"\n",
+        Some("src/lib.rs"),
+    )?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+    let (driver, _, _) = attach_mock_acp_agent(visual, &workspace, &root);
+
+    // 1. Empty new session with matching cwd shows the normal context strip above the composer.
+    wait(visual, "context strip visible above composer", |v| {
+        v.debug_bounds("agent-context-strip").is_some()
+            && v.debug_bounds("agent-composer").is_some()
+    })?;
+    let strip_bounds = visual.debug_bounds("agent-context-strip").unwrap();
+    let composer_bounds = visual.debug_bounds("agent-composer").unwrap();
+    assert!(
+        strip_bounds.bottom() <= composer_bounds.top() + px(1.),
+        "context strip should sit above composer: strip={strip_bounds:?}, composer={composer_bounds:?}"
+    );
+    assert!(
+        visual
+            .debug_bounds("agent-context-strip-mismatch")
+            .is_none(),
+        "mismatch strip must not show when worktree_root matches repo.root"
+    );
+
+    // 2. Non-empty transcript hides the normal context strip when cwd matches.
+    driver.emit(AgentEvent::Ready {
+        state: AgentSessionSnapshot {
+            session_id: Some("sess-match".into()),
+            ..AgentSessionSnapshot::default()
+        },
+        models: Vec::new(),
+        thinking_levels: Vec::new(),
+        messages: vec![TranscriptItem::User {
+            id: "u-1".into(),
+            text: "hello".into(),
+            timestamp_ms: None,
+        }],
+    });
+    wait(
+        visual,
+        "context strip hidden after transcript starts",
+        |v| {
+            v.debug_bounds("agent-context-strip").is_none()
+                && v.debug_bounds("agent-context-strip-mismatch").is_none()
+        },
+    )?;
+
+    // 3. Mismatched active_handle.worktree_root displays the mismatch warning strip above composer.
+    visual.update(|window, cx| {
+        workspace.update(cx, |ws, cx| {
+            if let Some(handle) = ws.agent_panel.active_handle.as_mut() {
+                handle.worktree_root = other_wt.clone();
+            }
+            cx.notify();
+        });
+        window.refresh();
+    });
+    wait(
+        visual,
+        "mismatch warning strip visible above composer",
+        |v| {
+            v.debug_bounds("agent-context-strip-mismatch").is_some()
+                && v.debug_bounds("agent-composer").is_some()
+        },
+    )?;
+    let mismatch_bounds = visual.debug_bounds("agent-context-strip-mismatch").unwrap();
+    let composer_bounds = visual.debug_bounds("agent-composer").unwrap();
+    assert!(
+        mismatch_bounds.bottom() <= composer_bounds.top() + px(1.),
+        "mismatch strip should sit above composer: mismatch={mismatch_bounds:?}, composer={composer_bounds:?}"
+    );
+
+    // 4. On an empty idle session with mismatched worktree_root, starting a new session
+    //    must NOT reuse the stale handle via AgentCommand::NewSession.
+    visual.update(|window, cx| {
+        workspace.update(cx, |ws, cx| {
+            ws.agent_panel.transcript.clear();
+            ws.agent_panel.run_state = AgentRunState::Idle;
+            ws.start_new_agent_session(window, cx);
+        });
+    });
+    assert!(
+        !driver
+            .take_commands()
+            .iter()
+            .any(|cmd| matches!(cmd, AgentCommand::NewSession)),
+        "expected new session in mismatched worktree to respawn instead of sending NewSession on stale handle"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn session_picker_and_manager_selection_track_active_session_and_empty_state() -> Result<()> {
+    use crate::agent::{AgentSessionSummary, session_index::IndexedSessionRecord};
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(&root)?;
+    init_git_repo(&root)?;
+    let other_root = fixture.path().join("other");
+    fs::create_dir_all(&other_root)?;
+
+    let (app, workspace, handle) = setup_workspace(&root, "[lsp]\nenabled = false\n", None)?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    let path_a = root.join("sess-a.jsonl");
+    let path_b = root.join("sess-b.jsonl");
+    let path_other = other_root.join("sess-other.jsonl");
+    let summary_a = AgentSessionSummary {
+        id: "sess-a".into(),
+        path: path_a.clone(),
+        cwd: root.clone(),
+        title: "Session A".into(),
+        updated_at_ms: 10,
+        message_count: 1,
+        worktree_name: None,
+        is_main_worktree: true,
+    };
+    let summary_b = AgentSessionSummary {
+        id: "sess-b".into(),
+        path: path_b.clone(),
+        cwd: root.clone(),
+        title: "Session B".into(),
+        updated_at_ms: 20,
+        message_count: 2,
+        worktree_name: None,
+        is_main_worktree: true,
+    };
+    let summary_other = AgentSessionSummary {
+        id: "sess-other".into(),
+        path: path_other.clone(),
+        cwd: other_root.clone(),
+        title: "Other Project".into(),
+        updated_at_ms: 5,
+        message_count: 1,
+        worktree_name: None,
+        is_main_worktree: false,
+    };
+
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.sessions = vec![summary_a.clone(), summary_b.clone()];
+            this.agent_panel.indexed_catalog = vec![IndexedSessionRecord {
+                summary: summary_other.clone(),
+                content_indexed: false,
+                tail_messages: Vec::new(),
+                edited_files: Vec::new(),
+                match_snippet: None,
+            }];
+
+            // 1. Fresh empty session highlights nothing in both picker and manager.
+            this.agent_panel.snapshot.session_file = None;
+            this.agent_panel.snapshot.session_id = None;
+            this.agent_panel.active_session_key = None;
+            this.set_agent_session_picker_open(true, window, cx);
+            assert_eq!(this.agent_panel.session_picker_selected, None);
+            this.open_agent_session_manager(window, cx);
+            assert_eq!(this.agent_panel.session_manager_highlighted, None);
+
+            // 2. active_session_key alone (before snapshot returns) selects the matching row.
+            this.agent_panel.active_session_key = Some(path_b.clone());
+            this.sync_session_picker_selection(cx);
+            this.sync_session_manager_selection(cx);
+            assert_eq!(this.agent_panel.session_picker_selected, Some(1));
+            assert_eq!(this.agent_panel.session_manager_highlighted, Some(1));
+
+            // 3. List reorder moves active session without leaving highlight on the wrong index.
+            this.agent_panel.sessions = vec![summary_b.clone(), summary_a.clone()];
+            this.sync_session_picker_selection(cx);
+            this.sync_session_manager_selection(cx);
+            assert_eq!(this.agent_panel.session_picker_selected, Some(0));
+            assert_eq!(this.agent_panel.session_manager_highlighted, Some(0));
+
+            // 4. Pinned row follows the session ID across reorders.
+            this.agent_panel.session_picker_pinned_key = Some("sess-a".into());
+            this.agent_panel.session_manager_pinned_key = Some("sess-a".into());
+            this.agent_panel.sessions = vec![summary_a.clone(), summary_b.clone()];
+            this.sync_session_picker_selection(cx);
+            this.sync_session_manager_selection(cx);
+            assert_eq!(this.agent_panel.session_picker_selected, Some(0));
+            assert_eq!(this.agent_panel.session_manager_highlighted, Some(0));
+
+            // 5. Indexed-catalog-only other-project session is found and offset by +1 for divider.
+            this.agent_panel.session_picker_pinned_key = None;
+            this.agent_panel.sessions_show_all_projects = true;
+            this.agent_panel.active_session_key = Some(path_other.clone());
+            let (selected, scroll_idx) = this.current_session_picker_index(true);
+            assert_eq!(selected, Some(2));
+            assert_eq!(scroll_idx, 3);
+        });
+    });
+
+    Ok(())
+}
+
+#[test]
+fn session_star_sorting_toggle_cleanup_and_badge_height() -> Result<()> {
+    use crate::agent::AgentSessionSummary;
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(&root)?;
+    init_git_repo(&root)?;
+    let other_root = fixture.path().join("other");
+    fs::create_dir_all(&other_root)?;
+
+    let (app, workspace, handle) = setup_workspace(&root, "[lsp]\nenabled = false\n", None)?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    let path_a = root.join("sess-a.jsonl");
+    let path_b = root.join("sess-b.jsonl");
+    let path_other_1 = other_root.join("other-1.jsonl");
+    let path_other_2 = other_root.join("other-2.jsonl");
+
+    let summary_a = AgentSessionSummary {
+        id: "sess-a".into(),
+        path: path_a.clone(),
+        cwd: root.clone(),
+        title: "Session A".into(),
+        updated_at_ms: 20,
+        message_count: 2,
+        worktree_name: Some("feature/long-branch-name".into()),
+        is_main_worktree: false,
+    };
+    let summary_b = AgentSessionSummary {
+        id: "sess-b".into(),
+        path: path_b.clone(),
+        cwd: root.clone(),
+        title: "Session B".into(),
+        updated_at_ms: 10,
+        message_count: 1,
+        worktree_name: Some("main".into()),
+        is_main_worktree: true,
+    };
+    let summary_other_1 = AgentSessionSummary {
+        id: "other-1".into(),
+        path: path_other_1.clone(),
+        cwd: other_root.clone(),
+        title: "Other 1".into(),
+        updated_at_ms: 30,
+        message_count: 1,
+        worktree_name: None,
+        is_main_worktree: false,
+    };
+    let summary_other_2 = AgentSessionSummary {
+        id: "other-2".into(),
+        path: path_other_2.clone(),
+        cwd: other_root.clone(),
+        title: "Other 2".into(),
+        updated_at_ms: 15,
+        message_count: 1,
+        worktree_name: None,
+        is_main_worktree: false,
+    };
+
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.picker_worktree_count = 2;
+            this.agent_panel.sessions = vec![
+                summary_a.clone(),
+                summary_b.clone(),
+                summary_other_1.clone(),
+                summary_other_2.clone(),
+            ];
+            let (current, other) = this.partitioned_sessions_for_query("");
+            assert_eq!(
+                current
+                    .iter()
+                    .map(|i| i.summary.id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["sess-a", "sess-b"]
+            );
+            assert_eq!(
+                other
+                    .iter()
+                    .map(|i| i.summary.id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["other-1", "other-2"]
+            );
+            this.agent_panel.picker_worktree_roots = vec![
+                (root.clone(), Some("main".into()), true),
+                (root.join(".worktrees/feat"), Some("feat".into()), false),
+            ];
+            this.open_agent_session_manager(window, cx);
+            this.agent_panel.sessions_task = gpui::Task::ready(());
+            this.agent_panel.picker_worktree_count = 2;
+            this.agent_panel.sessions = vec![
+                summary_a.clone(),
+                summary_b.clone(),
+                summary_other_1.clone(),
+                summary_other_2.clone(),
+            ];
+            cx.notify();
+        });
+    });
+
+    wait(visual, "session manager rows rendered", |visual| {
+        visual
+            .debug_bounds("agent-session-manager-row:sess-a")
+            .is_some()
+            && visual
+                .debug_bounds("agent-session-manager-row:sess-b")
+                .is_some()
+    })?;
+
+    let badge_bounds = visual
+        .debug_bounds("agent-session-manager-worktree-badge:sess-a")
+        .expect("missing agent-session-manager-worktree-badge:sess-a");
+    let star_bounds = visual
+        .debug_bounds("agent-mgr-star:sess-b")
+        .expect("missing agent-mgr-star:sess-b");
+    assert!(
+        badge_bounds.size.height <= px(16.5),
+        "expected compact branch badge height <= 16.5px, got {:?}",
+        badge_bounds.size.height
+    );
+    assert!(
+        badge_bounds.size.height < star_bounds.size.height,
+        "expected branch badge ({:?}) shorter than meta row action button ({:?})",
+        badge_bounds.size.height,
+        star_bounds.size.height
+    );
+
+    let rev_before = visual.update(|_, cx| workspace.read(cx).window_session.session_revision);
+    visual.simulate_click(star_bounds.center(), Modifiers::none());
+    wait(visual, "starred sess-b floats to top", |visual| {
+        let row_a = visual.debug_bounds("agent-session-manager-row:sess-a");
+        let row_b = visual.debug_bounds("agent-session-manager-row:sess-b");
+        matches!((row_a, row_b), (Some(a), Some(b)) if b.top() < a.top())
+    })?;
+
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            assert!(this.session.agent_starred_sessions.contains("sess-b"));
+            assert!(this.window_session.session_revision > rev_before);
+            assert!(this.agent_panel.session_manager_open);
+
+            this.toggle_agent_session_star("other-2".into(), cx);
+            let (current, other) = this.partitioned_sessions_for_query("");
+            assert_eq!(
+                current
+                    .iter()
+                    .map(|i| i.summary.id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["sess-b", "sess-a"]
+            );
+            assert_eq!(
+                other
+                    .iter()
+                    .map(|i| i.summary.id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["other-2", "other-1"]
+            );
+
+            this.delete_agent_sessions_batch(vec![path_b.clone()], false, window, cx);
+            assert!(!this.session.agent_starred_sessions.contains("sess-b"));
+        });
+    });
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_live_replay_preview_clears_loading_shows_permission_and_settles_idle() -> Result<()>
+{
+    use crate::agent::{
+        AgentEndpoint, AgentProfile, AgentProtocol, ProjectAgentHub,
+        protocol::{
+            AgentCapabilities, AgentSessionSnapshot, AssistantBlock, InteractionRequest,
+            PermissionOption, PermissionOptionKind, TranscriptItem,
+        },
+    };
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(&root)?;
+    fs::write(root.join("README.md"), "# Demo\n")?;
+    init_git_repo(&root)?;
+
+    let (app, workspace, handle) = setup_workspace(
+        &root,
+        "[lsp]\nenabled = false\n[agent.profiles.acp]\nlabel = \"ACP\"\nprotocol = \"acp\"\ncommand = \"acp\"\n",
+        None,
+    )?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    let project_key = visual.update(|_, cx| {
+        workspace
+            .read(cx)
+            .repository
+            .as_deref()
+            .map(ProjectAgentHub::project_key)
+            .unwrap()
+    });
+    let profile_acp = AgentProfile {
+        id: "acp".into(),
+        label: "ACP".into(),
+        protocol: AgentProtocol::Acp,
+        command: "acp".into(),
+        args: Vec::new(),
+        env: Default::default(),
+    };
+    let driver = MockBatch2Driver::new(AgentCapabilities::default());
+
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.session.agent_open = Some(true);
+            let h = this.agent_panel.hub.insert(
+                project_key.clone(),
+                root.clone(),
+                profile_acp.clone(),
+                AgentEndpoint::Local,
+                driver.clone(),
+            );
+            this.agent_panel.run_state = AgentRunState::Starting;
+            this.agent_panel.session_loading = true;
+            this.session.agent_session_path = Some(PathBuf::from("live-ui-1"));
+            this.attach_agent_handle(h, window, cx);
+        });
+    });
+
+    wait(visual, "loading spinner visible", |visual| {
+        visual.debug_bounds("agent-session-loading").is_some()
+    })?;
+
+    driver.emit(AgentEvent::RunStateChanged(AgentRunState::Streaming));
+    driver.emit(AgentEvent::TranscriptReplaced(vec![
+        TranscriptItem::User {
+            id: "acp-replay-preview-user".into(),
+            text: "resume me".into(),
+            timestamp_ms: None,
+        },
+        TranscriptItem::Assistant {
+            id: "acp-replay-preview-assistant".into(),
+            blocks: vec![AssistantBlock::Text {
+                text: "partial live output".into(),
+            }],
+            model: None,
+            provider: None,
+            usage: None,
+            stop_reason: None,
+            error_message: None,
+            streaming: true,
+            timestamp_ms: None,
+        },
+    ]));
+    driver.emit(AgentEvent::InteractionRequested(
+        InteractionRequest::Permission {
+            id: "perm-ui-1".into(),
+            title: "Run cargo test".into(),
+            detail: Some("cargo test --locked".into()),
+            locations: Vec::new(),
+            options: vec![
+                PermissionOption {
+                    id: "allow_once".into(),
+                    label: "Allow".into(),
+                    kind: PermissionOptionKind::AllowOnce,
+                },
+                PermissionOption {
+                    id: "reject_once".into(),
+                    label: "Reject".into(),
+                    kind: PermissionOptionKind::RejectOnce,
+                },
+            ],
+            source_session_id: None,
+            source_session_title: None,
+        },
+    ));
+
+    wait(
+        visual,
+        "live preview clears spinner and shows permission",
+        |visual| {
+            visual.debug_bounds("agent-session-loading").is_none()
+                && visual.debug_bounds("agent-interaction-bar").is_some()
+                && visual.update(|_, cx| {
+                    let ws = workspace.read(cx);
+                    !ws.agent_panel.session_loading
+                        && matches!(ws.agent_panel.run_state, AgentRunState::Streaming)
+                        && ws.agent_panel.transcript.len() == 2
+                })
+        },
+    )?;
+
+    driver.emit(AgentEvent::Ready {
+        state: AgentSessionSnapshot {
+            session_id: Some("live-ui-1".into()),
+            ..Default::default()
+        },
+        models: Vec::new(),
+        thinking_levels: Vec::new(),
+        messages: vec![
+            TranscriptItem::User {
+                id: "m1".into(),
+                text: "resume me".into(),
+                timestamp_ms: None,
+            },
+            TranscriptItem::Assistant {
+                id: "m2".into(),
+                blocks: vec![AssistantBlock::Text {
+                    text: "complete output".into(),
+                }],
+                model: None,
+                provider: None,
+                usage: None,
+                stop_reason: None,
+                error_message: None,
+                streaming: false,
+                timestamp_ms: None,
+            },
+        ],
+    });
+    driver.emit(AgentEvent::RunStateChanged(AgentRunState::Idle));
+
+    wait(visual, "final Ready settles to Idle", |visual| {
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            !ws.agent_panel.session_loading
+                && matches!(ws.agent_panel.run_state, AgentRunState::Idle)
+                && ws.agent_panel.transcript.len() == 2
+                && matches!(
+                    ws.agent_panel.transcript.last(),
+                    Some(TranscriptItem::Assistant {
+                        blocks,
+                        streaming: false,
+                        ..
+                    }) if blocks.iter().any(|b| matches!(
+                        b,
+                        AssistantBlock::Text { text } if text == "complete output"
+                    ))
+                )
+        })
+    })?;
 
     Ok(())
 }

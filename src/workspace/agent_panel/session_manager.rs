@@ -3,11 +3,13 @@ use std::{path::PathBuf, time::Instant};
 use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{
     ActiveTheme as _, Disableable as _, MODAL_POPUP_PRIORITY, PopupFrame, Sizable as _, StyledExt,
+    ThemeStyled as _,
     button::{ButtonCustomVariant, ButtonVariants as _},
     checkbox::Checkbox,
     h_flex,
     input::{Enter as InputEnter, Escape as InputEscape, Input, MoveDown, MoveUp},
     spinner::Spinner,
+    text::TextViewState,
     v_flex,
 };
 use gpui_kit_assets::IconName;
@@ -23,10 +25,50 @@ use crate::{
 
 use super::{
     BackgroundSessionIndicator,
-    sessions::{PartitionedSession, compact_folder_badge, format_session_meta_text},
+    sessions::{
+        PartitionedSession, compact_folder_badge, format_session_meta_text, popover_markdown_style,
+        render_popover_markdown, session_row_key,
+    },
 };
 
 impl Workspace {
+    pub(super) fn sync_session_manager_selection(&mut self, cx: &App) {
+        let query = self
+            .agent_panel
+            .session_manager_filter
+            .read(cx)
+            .value()
+            .to_string();
+        let (mut current_project, other_projects) = self.partitioned_sessions_for_query(&query);
+        if self.agent_panel.session_manager_show_all_projects && !other_projects.is_empty() {
+            current_project.extend(other_projects);
+        }
+        let displayed = current_project;
+        if displayed.is_empty() {
+            self.agent_panel.session_manager_highlighted = None;
+            return;
+        }
+        if let Some(pinned) = &self.agent_panel.session_manager_pinned_key {
+            self.agent_panel.session_manager_highlighted = displayed
+                .iter()
+                .position(|item| session_row_key(&item.summary) == *pinned)
+                .or_else(|| {
+                    self.agent_panel
+                        .session_manager_highlighted
+                        .map(|idx| idx.min(displayed.len() - 1))
+                });
+        } else if query.trim().is_empty() {
+            self.agent_panel.session_manager_highlighted =
+                self.current_session_index_in(&displayed);
+        } else {
+            self.agent_panel.session_manager_highlighted = self
+                .agent_panel
+                .session_manager_highlighted
+                .map(|idx| idx.min(displayed.len() - 1))
+                .or(Some(0));
+        }
+    }
+
     pub(super) fn visible_manager_sessions(&self, cx: &App) -> Vec<PartitionedSession> {
         let query = self
             .agent_panel
@@ -61,25 +103,39 @@ impl Workspace {
         let current_count = current_project.len();
         let has_other_projects = !other_projects.is_empty();
         let show_all = self.agent_panel.session_manager_show_all_projects && has_other_projects;
-        let count = if show_all {
-            current_count + other_projects.len()
-        } else {
-            current_count
-        };
+        let mut displayed = current_project;
+        if show_all {
+            displayed.extend(other_projects);
+        }
+        let count = displayed.len();
         window.prevent_default();
         cx.stop_propagation();
         if count == 0 {
             return;
         }
-        let current = self.agent_panel.session_manager_highlighted.min(count - 1);
-        let next = if delta >= 0 {
-            (current + 1) % count
-        } else if current == 0 {
-            count - 1
-        } else {
-            current - 1
+        let next = match self.agent_panel.session_manager_highlighted {
+            None => {
+                if delta >= 0 {
+                    0
+                } else {
+                    count - 1
+                }
+            }
+            Some(current) => {
+                let current = current.min(count - 1);
+                if delta >= 0 {
+                    (current + 1) % count
+                } else if current == 0 {
+                    count - 1
+                } else {
+                    current - 1
+                }
+            }
         };
-        self.agent_panel.session_manager_highlighted = next;
+        self.agent_panel.session_manager_highlighted = Some(next);
+        self.agent_panel.session_manager_pinned_key = displayed
+            .get(next)
+            .map(|item| session_row_key(&item.summary));
         let scroll_idx = if show_all && has_other_projects && next >= current_count {
             next + 1
         } else {
@@ -100,7 +156,7 @@ impl Workspace {
     pub(in crate::workspace) fn agent_session_manager_overlay(
         &mut self,
         window: &Window,
-        cx: &Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let motion = self.agent_panel.session_manager_motion.as_ref()?;
         let (opacity, running) = motion.sample(cx.background_executor().now(), cx.reduce_motion());
@@ -146,10 +202,52 @@ impl Workspace {
         )
     }
 
+    fn ensure_session_manager_preview_views(
+        &mut self,
+        session_key: &str,
+        messages: &[crate::agent::session_index::SessionPreviewMessage],
+        cx: &mut Context<Self>,
+    ) {
+        let matches = self
+            .agent_panel
+            .session_manager_preview_views
+            .as_ref()
+            .is_some_and(|(key, views)| {
+                key == session_key
+                    && views.len() == messages.len()
+                    && views
+                        .iter()
+                        .zip(messages.iter())
+                        .all(|((cached_text, _), msg)| cached_text == &msg.text)
+            });
+        if matches {
+            return;
+        }
+        let views = messages
+            .iter()
+            .map(|msg| {
+                let weak = cx.weak_entity();
+                let state = cx.new(|cx| {
+                    crate::docs::build_panel_text_view(
+                        msg.text.clone(),
+                        move |cx| {
+                            let _ = weak.update(cx, |_, cx| cx.notify());
+                        },
+                        None,
+                        cx,
+                    )
+                    .0
+                });
+                (msg.text.clone(), state)
+            })
+            .collect();
+        self.agent_panel.session_manager_preview_views = Some((session_key.to_string(), views));
+    }
+
     fn render_agent_session_manager_dialog(
-        &self,
+        &mut self,
         window: &Window,
-        cx: &Context<Self>,
+        cx: &mut Context<Self>,
         colors: Palette,
     ) -> AnyElement {
         let viewport = window.viewport_size();
@@ -170,8 +268,6 @@ impl Workspace {
 
         let active_profile = self.active_agent_profile();
         let is_remote = self.repository.as_ref().is_some_and(|r| r.ssh.is_some());
-        let active_session_file = self.agent_panel.snapshot.session_file.as_deref();
-        let active_session_id = self.agent_panel.snapshot.session_id.as_deref();
         let active_running = self.agent_panel.is_streaming_or_active();
         let active_attention = self.agent_panel.needs_attention();
         let show_worktree_badge = self.agent_panel.picker_worktree_count > 1;
@@ -197,15 +293,15 @@ impl Workspace {
         let highlighted_idx = self
             .agent_panel
             .session_manager_highlighted
-            .min(displayed.len().saturating_sub(1));
+            .filter(|_| !displayed.is_empty())
+            .map(|idx| idx.min(displayed.len() - 1));
 
         let supports_delete = (!is_remote && active_profile.protocol == AgentProtocol::PiRpc)
             || self.agent_panel.capabilities.supports_session_delete;
 
         let row_can_delete = |item: &PartitionedSession| -> bool {
             let s = &item.summary;
-            let is_current = active_session_file.is_some_and(|p| p == s.path.as_path())
-                || active_session_id.is_some_and(|id| id == s.id);
+            let is_current = self.is_current_session_summary(s);
             let bg_status = (!is_current)
                 .then(|| self.background_session_status(&active_profile.id, s))
                 .flatten();
@@ -262,7 +358,7 @@ impl Workspace {
             || self.agent_panel.sessions_loading_more
             || self.agent_panel.sessions_indexing;
 
-        let highlighted_item = displayed.get(highlighted_idx);
+        let highlighted_item = highlighted_idx.and_then(|idx| displayed.get(idx));
 
         let list_scroll_ws = workspace.clone();
 
@@ -289,8 +385,11 @@ impl Workspace {
             }
 
             let summary = &item.summary;
-            let is_current = active_session_file.is_some_and(|p| p == summary.path.as_path())
-                || active_session_id.is_some_and(|id| id == summary.id);
+            let row_key = session_row_key(summary);
+            let row_key_for_click = row_key.clone();
+            let is_starred = self.is_agent_session_starred(summary);
+            let star_key = row_key.clone();
+            let is_current = self.is_current_session_summary(summary);
             let bg_status = (!is_current)
                 .then(|| self.background_session_status(&active_profile.id, summary))
                 .flatten();
@@ -316,7 +415,7 @@ impl Workspace {
                 .agent_panel
                 .session_manager_selected_ids
                 .contains(&summary.id);
-            let is_highlighted = idx == highlighted_idx;
+            let is_highlighted = highlighted_idx == Some(idx);
             let title = self.session_display_title(summary);
             let meta_text = format_session_meta_text(summary, now_secs);
             let worktree_badge = (!item.is_other_project && show_worktree_badge).then(|| {
@@ -336,6 +435,8 @@ impl Workspace {
             let sid_for_selector = sid.clone();
             let sid_for_check = sid.clone();
             let sid_for_check_sel = sid.clone();
+            let sid_for_star = sid.clone();
+            let sid_for_badge = sid.clone();
             let path_for_open = summary.path.clone();
             let del_path = summary.path.clone();
             let is_confirm_delete = self
@@ -346,12 +447,15 @@ impl Workspace {
 
             let row_ws = workspace.clone();
             let check_ws = workspace.clone();
+            let star_ws = workspace.clone();
             let del_ws = workspace.clone();
-            let group_id = SharedString::from(format!("agent-mgr-row-group:{idx}"));
+            let group_id = SharedString::from(format!("agent-mgr-row-group:{row_key}"));
 
             list_rows.push(
                 h_flex()
-                    .id(SharedString::from(format!("agent-session-manager-row:{idx}")))
+                    .id(SharedString::from(format!(
+                        "agent-session-manager-row:{row_key}"
+                    )))
                     .debug_selector(move || format!("agent-session-manager-row:{sid_for_selector}"))
                     .group(group_id.clone())
                     .flex_shrink_0()
@@ -377,7 +481,9 @@ impl Workspace {
                             });
                         } else {
                             _ = row_ws.update(cx, |this, cx| {
-                                this.agent_panel.session_manager_highlighted = idx;
+                                this.agent_panel.session_manager_highlighted = Some(idx);
+                                this.agent_panel.session_manager_pinned_key =
+                                    Some(row_key_for_click.clone());
                                 this.agent_panel
                                     .session_manager_preview_scroll
                                     .set_offset(point(px(0.), px(0.)));
@@ -391,7 +497,9 @@ impl Workspace {
                             .flex_shrink_0()
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .child(
-                                Checkbox::new(("agent-session-manager-check", idx))
+                                Checkbox::new(SharedString::from(format!(
+                                    "agent-session-manager-check:{row_key}"
+                                )))
                                     .debug_selector(move || {
                                         format!("agent-session-manager-check:{sid_for_check_sel}")
                                     })
@@ -457,16 +565,21 @@ impl Workspace {
                                         row.child(
                                             h_flex()
                                                 .flex_shrink_0()
+                                                .h(px(16.))
+                                                .items_center()
                                                 .gap_1()
                                                 .px_1p5()
-                                                .py(px(1.))
-                                                .rounded(px(5.))
-                                                .bg(colors.soft)
+                                                .rounded(px(4.))
+                                                .bg(colors.soft.opacity(0.38))
                                                 .text_size(micro_size)
                                                 .text_color(colors.muted)
                                                 .child(icon(IconName::Folder, colors.muted, 10.))
                                                 .child(
-                                                    div().max_w(px(90.)).truncate().child(folder),
+                                                    div()
+                                                        .max_w(px(90.))
+                                                        .line_height(relative(1.0))
+                                                        .truncate()
+                                                        .child(folder),
                                                 ),
                                         )
                                     })
@@ -478,12 +591,18 @@ impl Workspace {
                                         };
                                         row.child(
                                             h_flex()
+                                                .debug_selector(move || {
+                                                    format!(
+                                                        "agent-session-manager-worktree-badge:{sid_for_badge}"
+                                                    )
+                                                })
                                                 .flex_shrink_0()
+                                                .h(px(16.))
+                                                .items_center()
                                                 .gap_1()
                                                 .px_1p5()
-                                                .py(px(1.))
-                                                .rounded(px(5.))
-                                                .bg(colors.soft)
+                                                .rounded(px(4.))
+                                                .bg(colors.soft.opacity(0.38))
                                                 .text_size(micro_size)
                                                 .text_color(colors.muted)
                                                 .child(icon(badge_icon, colors.muted, 10.))
@@ -491,6 +610,7 @@ impl Workspace {
                                                     b.child(
                                                         div()
                                                             .max_w(px(80.))
+                                                            .line_height(relative(1.0))
                                                             .truncate()
                                                             .child(label),
                                                     )
@@ -529,17 +649,70 @@ impl Workspace {
                                                 .flex_shrink_0()
                                                 .px_1()
                                                 .rounded(px(4.))
-                                                .bg(colors.soft)
+                                                .bg(colors.soft.opacity(0.38))
                                                 .text_size(micro_size)
                                                 .text_color(colors.muted)
                                                 .child(t!("agent.title_only_badge")),
                                         )
                                     })
+                                    .child({
+                                        let star_label = if is_starred {
+                                            t!("agent.unstar_session")
+                                        } else {
+                                            t!("agent.star_session")
+                                        };
+                                        let star_fg = if is_starred {
+                                            colors.warning
+                                        } else {
+                                            colors.muted
+                                        };
+                                        compact_icon_button(
+                                            SharedString::from(format!("agent-mgr-star:{row_key}")),
+                                            IconName::Star,
+                                            star_label,
+                                        )
+                                        .debug_selector(move || {
+                                            format!("agent-mgr-star:{sid_for_star}")
+                                        })
+                                        .size(px(18.))
+                                        .flex_shrink_0()
+                                        .custom(
+                                            ButtonCustomVariant::new(cx)
+                                                .foreground(star_fg)
+                                                .hover(if is_starred {
+                                                    colors.warning.alpha(0.14)
+                                                } else {
+                                                    colors.hover
+                                                })
+                                                .active(if is_starred {
+                                                    colors.warning.alpha(0.22)
+                                                } else {
+                                                    colors.soft
+                                                }),
+                                        )
+                                        .when(!is_starred, |b| {
+                                            b.opacity(0.0).group_hover(group_id.clone(), |b| {
+                                                b.opacity(0.85)
+                                            })
+                                        })
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .on_click(move |_, _, cx| {
+                                            cx.stop_propagation();
+                                            _ = star_ws.update(cx, |this, cx| {
+                                                this.toggle_agent_session_star(
+                                                    star_key.clone(),
+                                                    cx,
+                                                );
+                                            });
+                                        })
+                                    })
                                     .when(can_delete, |row| {
                                         if is_confirm_delete {
                                             row.child(
                                                 action_button(SharedString::from(format!(
-                                                    "agent-mgr-delete-confirm:{idx}"
+                                                    "agent-mgr-delete-confirm:{row_key}"
                                                 )))
                                                 .danger()
                                                 .xsmall()
@@ -568,7 +741,7 @@ impl Workspace {
                                             row.child(
                                                 compact_icon_button(
                                                     SharedString::from(format!(
-                                                        "agent-mgr-delete:{idx}"
+                                                        "agent-mgr-delete:{row_key}"
                                                     )),
                                                     IconName::Trash,
                                                     t!("agent.delete_session"),
@@ -605,6 +778,25 @@ impl Workspace {
             );
         }
 
+        let highlighted_can_delete = highlighted_item.is_some_and(&row_can_delete);
+
+        // Ensure cached Markdown TextViewStates exist for the highlighted session's preview.
+        let preview_key = highlighted_item
+            .as_ref()
+            .map(|item| format!("{}:{}", item.summary.path.display(), item.summary.id));
+        if let (Some(item), Some(key)) = (&highlighted_item, &preview_key) {
+            self.ensure_session_manager_preview_views(key, &item.tail_messages, cx);
+        } else {
+            self.agent_panel.session_manager_preview_views = None;
+        }
+        let preview_views: Vec<Entity<TextViewState>> = self
+            .agent_panel
+            .session_manager_preview_views
+            .as_ref()
+            .map(|(_, views)| views.iter().map(|(_, state)| state.clone()).collect())
+            .unwrap_or_default();
+        let md_style = popover_markdown_style(small_size, cx);
+
         // Build right-pane preview panel.
         let right_pane = v_flex()
             .id("agent-session-manager-preview")
@@ -614,14 +806,13 @@ impl Workspace {
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
-            .bg(colors.bg)
             .when_some(highlighted_item, |pane, item| {
                 let summary = &item.summary;
                 let title = self.session_display_title(summary);
                 let meta_text = format_session_meta_text(summary, now_secs);
                 let cwd_display = (!summary.cwd.as_os_str().is_empty())
                     .then(|| crate::paths::display(&summary.cwd));
-                let can_delete = row_can_delete(item);
+                let can_delete = highlighted_can_delete;
                 let open_path = summary.path.clone();
                 let del_path = summary.path.clone();
                 let is_confirm_delete = self
@@ -865,7 +1056,11 @@ impl Workspace {
                                                                         .px_1p5()
                                                                         .py(px(2.))
                                                                         .rounded(px(4.))
-                                                                        .bg(colors.soft)
+                                                                        .bg(colors.soft.opacity(0.36))
+                                                                        .border_1()
+                                                                        .border_color(
+                                                                            colors.border.opacity(0.24),
+                                                                        )
                                                                         .text_size(micro_size)
                                                                         .text_color(colors.ink)
                                                                         .child(
@@ -918,6 +1113,7 @@ impl Workspace {
                                                                         colors.warning,
                                                                     ),
                                                                 };
+                                                            let preview_state = preview_views.get(i);
                                                             v_flex()
                                                                 .debug_selector(move || {
                                                                     format!(
@@ -931,15 +1127,15 @@ impl Workspace {
                                                                 .p_2p5()
                                                                 .rounded(px(6.))
                                                                 .bg(colors.soft.opacity(if is_last {
-                                                                    0.85
+                                                                    0.36
                                                                 } else {
-                                                                    0.5
+                                                                    0.20
                                                                 }))
                                                                 .border_1()
                                                                 .border_color(if is_last {
-                                                                    colors.border.opacity(0.65)
+                                                                    colors.border.opacity(0.36)
                                                                 } else {
-                                                                    colors.border.opacity(0.35)
+                                                                    colors.border.opacity(0.20)
                                                                 })
                                                                 .gap_1()
                                                                 .child(
@@ -955,9 +1151,20 @@ impl Workspace {
                                                                         .min_w_0()
                                                                         .overflow_hidden()
                                                                         .text_size(small_size)
-                                                                        .line_height(px(18.))
                                                                         .text_color(colors.ink)
-                                                                        .child(msg.text.clone()),
+                                                                        .map(|el| {
+                                                                            if let Some(state) = preview_state {
+                                                                                el.child(render_popover_markdown(
+                                                                                    state,
+                                                                                    small_size,
+                                                                                    true,
+                                                                                    &md_style,
+                                                                                    cx,
+                                                                                ))
+                                                                            } else {
+                                                                                el.child(msg.text.clone())
+                                                                            }
+                                                                        }),
                                                                 )
                                                         },
                                                     )),
@@ -971,7 +1178,9 @@ impl Workspace {
                                                     .flex_shrink_0()
                                                     .p_3()
                                                     .rounded(px(6.))
-                                                    .bg(colors.soft.opacity(0.45))
+                                                    .bg(colors.soft.opacity(0.24))
+                                                    .border_1()
+                                                    .border_color(colors.border.opacity(0.22))
                                                     .gap_2()
                                                     .items_start()
                                                     .child(
@@ -1041,11 +1250,7 @@ impl Workspace {
             .track_focus(&self.agent_panel.session_manager_focus)
             .w(width)
             .h(height)
-            .bg(cx.theme().popover)
-            .border_1()
-            .border_color(colors.border)
-            .rounded(px(10.))
-            .shadow_lg()
+            .popover_style(cx)
             .overflow_hidden()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .capture_key_down(move |event: &KeyDownEvent, window, cx| {
@@ -1085,11 +1290,11 @@ impl Workspace {
                 let opened = enter_ws
                     .update(cx, |this, cx| {
                         let visible = this.visible_manager_sessions(cx);
-                        let idx = this
+                        let item = this
                             .agent_panel
                             .session_manager_highlighted
-                            .min(visible.len().saturating_sub(1));
-                        if let Some(item) = visible.get(idx) {
+                            .and_then(|idx| visible.get(idx));
+                        if let Some(item) = item {
                             let path = item.summary.path.clone();
                             window.prevent_default();
                             cx.stop_propagation();
@@ -1147,7 +1352,7 @@ impl Workspace {
                                     .px_1p5()
                                     .py(px(1.))
                                     .rounded(px(4.))
-                                    .bg(colors.soft)
+                                    .bg(colors.soft.opacity(0.38))
                                     .text_size(micro_size)
                                     .text_color(colors.muted)
                                     .child(active_profile.label.clone()),
@@ -1192,8 +1397,9 @@ impl Workspace {
                                             _ = this_proj_ws.update(cx, |this, cx| {
                                                 this.agent_panel.session_manager_show_all_projects =
                                                     false;
-                                                this.agent_panel.session_manager_highlighted = 0;
+                                                this.agent_panel.session_manager_pinned_key = None;
                                                 this.agent_panel.sessions_auto_load_pages = 0;
+                                                this.sync_session_manager_selection(cx);
                                                 this.maybe_auto_load_more_agent_sessions(cx);
                                                 cx.notify();
                                             });
@@ -1211,8 +1417,9 @@ impl Workspace {
                                             _ = all_proj_ws.update(cx, |this, cx| {
                                                 this.agent_panel.session_manager_show_all_projects =
                                                     true;
-                                                this.agent_panel.session_manager_highlighted = 0;
+                                                this.agent_panel.session_manager_pinned_key = None;
                                                 this.agent_panel.sessions_auto_load_pages = 0;
+                                                this.sync_session_manager_selection(cx);
                                                 this.maybe_auto_load_more_agent_sessions(cx);
                                                 this.trigger_local_pi_all_projects_index(cx);
                                                 cx.notify();

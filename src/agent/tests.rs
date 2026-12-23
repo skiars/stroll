@@ -6610,8 +6610,10 @@ for raw in sys.stdin.buffer:
             .filter(|v| v.get("method").and_then(Value::as_str) == Some("session/close"))
             .filter_map(|v| v["params"]["sessionId"].as_str())
             .collect();
-        assert!(closed_sids.contains(&sid_a.as_str()), "{closed_sids:?}");
-        assert!(closed_sids.contains(&sid_b.as_str()), "{closed_sids:?}");
+        assert!(
+            closed_sids.is_empty(),
+            "Shutdown/shutdown_pooled_processes must not emit session/close, got {closed_sids:?}"
+        );
     }
 
     #[test]
@@ -11840,5 +11842,606 @@ for line in sys.stdin:
         }));
 
         pool.shutdown_all();
+    }
+
+    #[test]
+    fn acp_shutdown_and_drop_preserve_agy_proxy_active_turn_and_reconnect_streams_live() {
+        struct ProxyStopGuard {
+            proxy_script: PathBuf,
+            socket_path: PathBuf,
+        }
+
+        impl Drop for ProxyStopGuard {
+            fn drop(&mut self) {
+                _ = Command::new("python3")
+                    .arg(&self.proxy_script)
+                    .arg("stop")
+                    .arg("--socket")
+                    .arg(&self.socket_path)
+                    .output();
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let log_path = dir.path().join("proxy-live.jsonl");
+        let proxy_log = dir.path().join("proxy-live-daemon.log");
+        let socket_path = dir.path().join("live.sock");
+        let proxy_script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/agy-acp-proxy.py");
+        let _guard = ProxyStopGuard {
+            proxy_script: proxy_script.clone(),
+            socket_path: socket_path.clone(),
+        };
+
+        let mock_agy = write_python_script(
+            dir.path(),
+            "mock_agy_live",
+            r#"#!/usr/bin/env python3
+import json
+import os
+import sys
+import threading
+
+log_path = os.environ["MOCK_LIVE_LOG"]
+
+def log(obj):
+    with open(log_path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(obj, ensure_ascii=False) + "\n")
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+active_prompt_id = None
+active_sid = None
+
+for raw in sys.stdin.buffer:
+    line = raw.decode("utf-8").rstrip("\r\n")
+    if not line:
+        continue
+    msg = json.loads(line)
+    log(msg)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+
+    if method == "initialize":
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "Antigravity ACP Server", "version": "1.5.32"},
+                "agentCapabilities": {
+                    "loadSession": True,
+                    "sessionCapabilities": {"list": {}, "load": {}, "close": {}},
+                    "_meta": {"antigravity": {"tier": True}},
+                },
+                "authMethods": [],
+            },
+        })
+    elif method == "session/new":
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": "live-s1"}})
+    elif method == "session/close":
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {}})
+    elif method == "session/prompt":
+        active_prompt_id = req_id
+        active_sid = params.get("sessionId")
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": active_sid,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "part-1 "},
+                },
+            },
+        })
+        emit({
+            "jsonrpc": "2.0",
+            "id": "perm-live-1",
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": active_sid,
+                "toolCall": {"title": "Run shell check", "kind": "execute"},
+                "options": [
+                    {"optionId": "allow_once", "name": "Allow", "kind": "allow_once"},
+                    {"optionId": "reject_once", "name": "Reject", "kind": "reject_once"},
+                ],
+            },
+        })
+    elif method is None and req_id == "perm-live-1":
+        result = msg.get("result") or {}
+        outcome = (result.get("outcome") or {}).get("outcome")
+        if outcome == "selected" and active_prompt_id is not None:
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": active_sid,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "part-2"},
+                    },
+                },
+            })
+            def finish(pid=active_prompt_id):
+                import time
+                time.sleep(0.18)
+                emit({"jsonrpc": "2.0", "id": pid, "result": {"stopReason": "end_turn"}})
+            threading.Thread(target=finish, daemon=True).start()
+            active_prompt_id = None
+"#,
+        );
+
+        let mut env = BTreeMap::new();
+        env.insert(
+            "MOCK_LIVE_LOG".into(),
+            log_path.to_string_lossy().into_owned(),
+        );
+
+        let profile = AgentProfile {
+            id: "agy-live".into(),
+            label: "Antigravity Live".into(),
+            protocol: AgentProtocol::Acp,
+            command: proxy_script.to_string_lossy().into_owned(),
+            args: vec![
+                "attach".into(),
+                "--auto-start".into(),
+                "--socket".into(),
+                socket_path.to_string_lossy().into_owned(),
+                "--log-file".into(),
+                proxy_log.to_string_lossy().into_owned(),
+                "--agy-cmd".into(),
+                mock_agy.to_string_lossy().into_owned(),
+            ],
+            env,
+        };
+
+        let hub1 = ProjectAgentHub::default();
+        let handle1 = hub1
+            .start_session(
+                repo.clone(),
+                AgentEndpoint::Local,
+                AgentLaunch {
+                    repository: repo.clone(),
+                    cwd: repo.clone(),
+                    profile: profile.clone(),
+                    session_path: None,
+                },
+            )
+            .unwrap();
+        let events1 = handle1.driver.events();
+        let sid = recv_until(&events1, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready { state, .. } => state.session_id.clone(),
+            _ => None,
+        });
+        assert_eq!(sid, "live-s1");
+
+        handle1
+            .driver
+            .send(AgentCommand::Prompt {
+                text: "keep going".into(),
+                delivery: DeliveryMode::Normal,
+                images: Vec::new(),
+            })
+            .unwrap();
+        recv_until(&events1, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::InteractionRequested(InteractionRequest::Permission { id, .. }) => {
+                Some(id.clone())
+            }
+            _ => None,
+        });
+
+        drop(handle1);
+        hub1.shutdown_pooled_processes();
+        thread::sleep(Duration::from_millis(250));
+
+        // Verify upstream saw neither session/close nor a cancelled permission response.
+        let logged_before: Vec<Value> = fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .collect();
+        assert!(
+            !logged_before
+                .iter()
+                .any(|v| v.get("method").and_then(Value::as_str) == Some("session/close")),
+            "shutdown must not send session/close: {logged_before:?}"
+        );
+        assert!(
+            !logged_before.iter().any(|v| {
+                v.get("id").and_then(Value::as_str) == Some("perm-live-1")
+                    && v["result"]["outcome"]["outcome"].as_str() == Some("cancelled")
+            }),
+            "shutdown must not cancel pending permissions: {logged_before:?}"
+        );
+
+        let status_out = Command::new("python3")
+            .arg(&proxy_script)
+            .arg("status")
+            .arg("--json")
+            .arg("--socket")
+            .arg(&socket_path)
+            .output()
+            .unwrap();
+        assert!(status_out.status.success());
+        let status_json: Value = serde_json::from_slice(&status_out.stdout).unwrap();
+        let sess_info = status_json["workers"][0]["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["session_id"].as_str() == Some("live-s1"))
+            .expect("expected live-s1 preserved in daemon status");
+        assert_eq!(sess_info["in_flight"], true);
+        assert_eq!(sess_info["pending_permissions"], 1);
+
+        // Client 2 reconnects while the turn is active and blocked on permission.
+        let hub2 = ProjectAgentHub::default();
+        let handle2 = hub2
+            .start_session(
+                repo.clone(),
+                AgentEndpoint::Local,
+                AgentLaunch {
+                    repository: repo.clone(),
+                    cwd: repo,
+                    profile,
+                    session_path: Some(PathBuf::from("live-s1")),
+                },
+            )
+            .unwrap();
+        let events2 = handle2.driver.events();
+
+        let mut saw_streaming = false;
+        let mut saw_part1_preview = false;
+        let mut perm_id = None;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && perm_id.is_none() {
+            match events2.recv_blocking() {
+                Ok(AgentEvent::RunStateChanged(AgentRunState::Streaming)) => {
+                    saw_streaming = true;
+                }
+                Ok(AgentEvent::TranscriptReplaced(items)) => {
+                    let has_user = items.iter().any(|item| match item {
+                        TranscriptItem::User { text, .. } => text.contains("keep going"),
+                        _ => false,
+                    });
+                    let has_part1 = items.iter().any(|item| match item {
+                        TranscriptItem::Assistant {
+                            blocks,
+                            streaming: true,
+                            ..
+                        } => blocks.iter().any(|b| match b {
+                            AssistantBlock::Text { text } => text.contains("part-1"),
+                            _ => false,
+                        }),
+                        _ => false,
+                    });
+                    if has_user && has_part1 {
+                        saw_part1_preview = true;
+                    }
+                }
+                Ok(AgentEvent::InteractionRequested(InteractionRequest::Permission {
+                    id, ..
+                })) => {
+                    perm_id = Some(id);
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        assert!(
+            saw_streaming,
+            "expected live preview Streaming state before permission"
+        );
+        assert!(
+            saw_part1_preview,
+            "expected TranscriptReplaced with user prompt and streaming part-1 before permission"
+        );
+        let perm_id = perm_id.expect("expected pending permission replayed on reconnect");
+
+        handle2
+            .driver
+            .send(AgentCommand::RespondInteraction(
+                InteractionResponse::Value {
+                    id: perm_id,
+                    value: "allow_once".into(),
+                },
+            ))
+            .unwrap();
+
+        let mut saw_part2_preview = false;
+        let mut ready_messages = None;
+        let mut settled_idle = false;
+        let finish_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < finish_deadline && !(ready_messages.is_some() && settled_idle) {
+            match events2.recv_blocking() {
+                Ok(AgentEvent::TranscriptReplaced(items)) => {
+                    if items.iter().any(|item| match item {
+                        TranscriptItem::Assistant {
+                            blocks,
+                            streaming: true,
+                            ..
+                        } => blocks.iter().any(|b| match b {
+                            AssistantBlock::Text { text } => text.contains("part-1 part-2"),
+                            _ => false,
+                        }),
+                        _ => false,
+                    }) {
+                        saw_part2_preview = true;
+                    }
+                }
+                Ok(AgentEvent::Ready { messages, .. }) => {
+                    ready_messages = Some(messages);
+                }
+                Ok(AgentEvent::RunStateChanged(AgentRunState::Idle)) => {
+                    settled_idle = true;
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        assert!(
+            saw_part2_preview,
+            "expected live TranscriptReplaced preview with part-1 part-2 before turn finished"
+        );
+        let final_msgs = ready_messages.expect("expected Ready after active turn finished");
+        assert!(final_msgs.iter().any(|item| match item {
+            TranscriptItem::Assistant { blocks, .. } => blocks.iter().any(|b| match b {
+                AssistantBlock::Text { text } => text.contains("part-1 part-2"),
+                _ => false,
+            }),
+            _ => false,
+        }));
+        assert!(settled_idle, "expected final RunStateChanged(Idle)");
+
+        hub2.shutdown_pooled_processes();
+    }
+
+    #[test]
+    fn acp_deferred_load_live_preview_timer_and_abort_reconciles_to_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let log_path = dir.path().join("generic-deferred.jsonl");
+        let script_path = write_python_script(
+            dir.path(),
+            "mock_acp_deferred_load.py",
+            r#"#!/usr/bin/env python3
+import json
+import os
+import sys
+
+log_path = os.environ["MOCK_DEFERRED_LOG"]
+
+def log(obj):
+    with open(log_path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(obj, ensure_ascii=False) + "\n")
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+deferred_load = None
+
+for raw in sys.stdin.buffer:
+    line = raw.decode("utf-8").rstrip("\r\n")
+    if not line:
+        continue
+    msg = json.loads(line)
+    log(msg)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+
+    if method == "initialize":
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {"loadSession": True},
+                "authMethods": [],
+            },
+        })
+    elif method == "session/load":
+        sid = params.get("sessionId")
+        if sid == "fast-idle":
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "user_message_chunk",
+                        "content": {"type": "text", "text": "hello"},
+                    },
+                },
+            })
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "done quickly"},
+                    },
+                },
+            })
+            emit({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": sid}})
+        elif sid == "slow-active":
+            deferred_load = (req_id, sid)
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "user_message_chunk",
+                        "content": {"type": "text", "text": "long task"},
+                    },
+                },
+            })
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "tc-run-1",
+                        "title": "Running checks",
+                        "status": "in_progress",
+                    },
+                },
+            })
+    elif method == "session/cancel":
+        if deferred_load is not None and params.get("sessionId") == deferred_load[1]:
+            load_id, sid = deferred_load
+            deferred_load = None
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "tc-run-1",
+                        "status": "completed",
+                    },
+                },
+            })
+            emit({"jsonrpc": "2.0", "id": load_id, "result": {"sessionId": sid}})
+"#,
+        );
+
+        let mut env = BTreeMap::new();
+        env.insert(
+            "MOCK_DEFERRED_LOG".into(),
+            log_path.to_string_lossy().into_owned(),
+        );
+        let profile = AgentProfile {
+            id: "acp-deferred".into(),
+            label: "ACP Deferred".into(),
+            protocol: AgentProtocol::Acp,
+            command: script_path.to_string_lossy().into_owned(),
+            args: Vec::new(),
+            env,
+        };
+
+        // 1. Fast idle session/load must NOT emit spurious Streaming.
+        let fast_driver = AgentEndpoint::Local
+            .start_driver(AgentLaunch {
+                repository: repo.clone(),
+                cwd: repo.clone(),
+                profile: profile.clone(),
+                session_path: Some(PathBuf::from("fast-idle")),
+            })
+            .unwrap();
+        let fast_events = fast_driver.events();
+        let mut fast_saw_streaming = false;
+        let mut fast_ready = false;
+        let mut fast_idle = false;
+        let fast_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < fast_deadline && !(fast_ready && fast_idle) {
+            match fast_events.recv_blocking() {
+                Ok(AgentEvent::RunStateChanged(AgentRunState::Streaming)) => {
+                    fast_saw_streaming = true;
+                }
+                Ok(AgentEvent::Ready { .. }) => fast_ready = true,
+                Ok(AgentEvent::RunStateChanged(AgentRunState::Idle)) => fast_idle = true,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        assert!(fast_ready && fast_idle);
+        assert!(
+            !fast_saw_streaming,
+            "fast idle session/load must not emit spurious Streaming"
+        );
+        drop(fast_driver);
+
+        // 2. Slow/deferred session/load triggers live preview via timer, supports Abort, and reconciles to Idle.
+        let slow_driver = AgentEndpoint::Local
+            .start_driver(AgentLaunch {
+                repository: repo.clone(),
+                cwd: repo,
+                profile,
+                session_path: Some(PathBuf::from("slow-active")),
+            })
+            .unwrap();
+        let slow_events = slow_driver.events();
+        let mut saw_streaming = false;
+        let mut saw_running_tool = false;
+        let slow_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < slow_deadline && !(saw_streaming && saw_running_tool) {
+            match slow_events.recv_blocking() {
+                Ok(AgentEvent::RunStateChanged(AgentRunState::Streaming)) => {
+                    saw_streaming = true;
+                }
+                Ok(AgentEvent::TranscriptReplaced(items)) => {
+                    if items.iter().any(|item| match item {
+                        TranscriptItem::Assistant {
+                            blocks,
+                            streaming: true,
+                            ..
+                        } => blocks.iter().any(|b| {
+                            matches!(
+                                b,
+                                AssistantBlock::ToolCall {
+                                    id,
+                                    status: ToolCallStatus::Running,
+                                    ..
+                                } if id == "tc-run-1"
+                            )
+                        }),
+                        _ => false,
+                    }) {
+                        saw_running_tool = true;
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        assert!(saw_streaming, "expected timer-triggered Streaming preview");
+        assert!(
+            saw_running_tool,
+            "expected TranscriptReplaced with running tool call during deferred load"
+        );
+
+        slow_driver.send(AgentCommand::Abort).unwrap();
+
+        let mut slow_ready = false;
+        let mut slow_idle = false;
+        let abort_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < abort_deadline && !(slow_ready && slow_idle) {
+            match slow_events.recv_blocking() {
+                Ok(AgentEvent::Ready { .. }) => slow_ready = true,
+                Ok(AgentEvent::RunStateChanged(AgentRunState::Idle)) => slow_idle = true,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        assert!(
+            slow_ready && slow_idle,
+            "expected deferred load to reconcile to Idle"
+        );
+
+        let logged: Vec<Value> = fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .collect();
+        assert!(
+            logged.iter().any(|v| {
+                v.get("method").and_then(Value::as_str) == Some("session/cancel")
+                    && v["params"]["sessionId"].as_str() == Some("slow-active")
+            }),
+            "expected Abort during deferred load to send session/cancel for slow-active: {logged:?}"
+        );
     }
 }

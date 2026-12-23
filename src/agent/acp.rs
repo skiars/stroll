@@ -31,6 +31,8 @@ use super::{
 };
 
 const ACP_PROTOCOL_VERSION: u32 = 1;
+const REPLAY_LIVE_PREVIEW_DELAY: Duration = Duration::from_millis(250);
+const REPLAY_LIVE_PREVIEW_INTERVAL: Duration = Duration::from_millis(100);
 
 /// JSON-RPC 2.0 request envelope for the Agent Client Protocol.
 #[allow(dead_code)]
@@ -736,6 +738,67 @@ struct ReplayState {
     session_messages: HashMap<String, usize>,
     subagents: BTreeMap<String, ReplaySubagentState>,
     subagent_order: Vec<String>,
+    allow_live_preview: bool,
+    first_update_at: Option<Instant>,
+    live_preview_active: bool,
+    preview_dirty: bool,
+    last_preview_emitted_at: Option<Instant>,
+    plan_dirty: bool,
+    usage_dirty: bool,
+    title_dirty: bool,
+    subagents_dirty: bool,
+}
+
+impl ReplayState {
+    fn note_update(&mut self, kind: &str, is_subagent: bool, now: Instant) {
+        if !self.allow_live_preview {
+            return;
+        }
+        let is_visible_update = is_subagent
+            || !matches!(
+                kind,
+                "cursor_update"
+                    | "available_commands_update"
+                    | "config_option_update"
+                    | "config_options_update"
+                    | "current_mode_update"
+            );
+        if is_visible_update {
+            self.first_update_at.get_or_insert(now);
+            self.preview_dirty = true;
+        }
+        match kind {
+            "plan" => self.plan_dirty = true,
+            "usage_update" => self.usage_dirty = true,
+            "session_info_update" => self.title_dirty = true,
+            "subagent_update" => self.subagents_dirty = true,
+            _ => {}
+        }
+        if is_subagent {
+            self.subagents_dirty = true;
+        }
+    }
+
+    fn next_preview_deadline(&self) -> Option<Instant> {
+        if !self.allow_live_preview {
+            return None;
+        }
+        if !self.live_preview_active {
+            return self.first_update_at.map(|t| t + REPLAY_LIVE_PREVIEW_DELAY);
+        }
+        if self.preview_dirty
+            || self.plan_dirty
+            || self.usage_dirty
+            || self.title_dirty
+            || self.subagents_dirty
+        {
+            return Some(
+                self.last_preview_emitted_at
+                    .map_or_else(Instant::now, |t| t + REPLAY_LIVE_PREVIEW_INTERVAL),
+            );
+        }
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1061,7 +1124,6 @@ struct AcpHostLoop {
     endpoint: AgentEndpoint,
     launch: AgentLaunch,
     host_inputs: Sender<HostInput>,
-    pooled: bool,
     alive: Arc<AtomicBool>,
     draining_flag: Arc<AtomicBool>,
     draining: bool,
@@ -1113,7 +1175,6 @@ impl AcpHostLoop {
             endpoint,
             launch,
             host_inputs,
-            pooled,
             alive,
             draining_flag,
             draining: !pooled,
@@ -1141,7 +1202,23 @@ impl AcpHostLoop {
             return;
         }
 
-        while let Ok(input) = inputs.recv() {
+        loop {
+            let input = if let Some(deadline) = self.next_replay_preview_deadline() {
+                let timeout = deadline.saturating_duration_since(Instant::now());
+                match inputs.recv_timeout(timeout) {
+                    Ok(input) => input,
+                    Err(RecvTimeoutError::Timeout) => {
+                        self.flush_due_replay_previews(Instant::now());
+                        continue;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            } else {
+                match inputs.recv() {
+                    Ok(input) => input,
+                    Err(_) => break,
+                }
+            };
             match input {
                 HostInput::AttachSlot {
                     slot_id,
@@ -1186,7 +1263,7 @@ impl AcpHostLoop {
                     }
                 }
                 HostInput::ShutdownSlot { slot_id } | HostInput::DropSlot { slot_id } => {
-                    self.close_slot(slot_id, self.pooled);
+                    self.close_slot(slot_id);
                     if self.draining && self.slots.is_empty() {
                         self.drain_close_sessions_and_exit(&inputs);
                         return;
@@ -1207,7 +1284,7 @@ impl AcpHostLoop {
                     self.remove_from_pool();
                     let slot_ids: Vec<u64> = self.slots.keys().copied().collect();
                     for slot_id in slot_ids {
-                        self.close_slot(slot_id, true);
+                        self.close_slot(slot_id);
                     }
                     self.drain_close_sessions_and_exit(&inputs);
                     return;
@@ -1220,6 +1297,7 @@ impl AcpHostLoop {
                         self.rpc.transport.close_stdin();
                         return;
                     }
+                    self.flush_due_replay_previews(Instant::now());
                 }
                 HostInput::Transport(TransportEvent::Line(line)) => {
                     let lines = if let Some(bridge) = &self.agy_bridge {
@@ -1236,6 +1314,7 @@ impl AcpHostLoop {
                             return;
                         }
                     }
+                    self.flush_due_replay_previews(Instant::now());
                 }
                 HostInput::Transport(TransportEvent::Disconnected(error)) => {
                     self.shutdown_agy_bridge();
@@ -1260,23 +1339,25 @@ impl AcpHostLoop {
         }
     }
 
-    fn close_slot(&mut self, slot_id: u64, send_close_if_active: bool) {
-        let Some(mut slot) = self.slots.remove(&slot_id) else {
-            return;
-        };
-        slot.cancel_all_pending_permissions(&self.rpc);
-        if send_close_if_active
-            && self.caps.supports_session_close
-            && let Some(sid) = slot.session_id.take()
-        {
-            self.rpc.send_rpc_request(
-                None,
-                PendingRpc::CloseSession,
-                "session/close",
-                json!({ "sessionId": sid }),
-                None,
-            );
+    fn next_replay_preview_deadline(&self) -> Option<Instant> {
+        self.slots
+            .values()
+            .filter_map(|slot| {
+                slot.replay_buffer
+                    .as_ref()
+                    .and_then(ReplayState::next_preview_deadline)
+            })
+            .min()
+    }
+
+    fn flush_due_replay_previews(&mut self, now: Instant) {
+        for slot in self.slots.values_mut() {
+            slot.emit_replay_live_preview(now, false);
         }
+    }
+
+    fn close_slot(&mut self, slot_id: u64) {
+        self.slots.remove(&slot_id);
     }
 
     fn drain_close_sessions_and_exit(&mut self, inputs: &mpsc::Receiver<HostInput>) {
@@ -1568,6 +1649,13 @@ impl AcpHostLoop {
                     session_id: msg_sid.map(ToOwned::to_owned),
                 },
             );
+            if slot
+                .replay_buffer
+                .as_ref()
+                .is_some_and(|replay| replay.allow_live_preview)
+            {
+                slot.emit_replay_live_preview(Instant::now(), true);
+            }
             slot.emit(AgentEvent::InteractionRequested(
                 InteractionRequest::Permission {
                     id: interaction_id,
@@ -1864,18 +1952,6 @@ impl AcpHostLoop {
                 &self.caps,
                 &self.deleted_session_ids,
             );
-        } else if error.is_none()
-            && self.caps.supports_session_close
-            && !self.draining
-            && let Some(orphan_sid) = orphan_session_id(&kind, result)
-        {
-            self.rpc.send_rpc_request(
-                None,
-                PendingRpc::CloseSession,
-                "session/close",
-                json!({ "sessionId": orphan_sid }),
-                None,
-            );
         }
         false
     }
@@ -1963,27 +2039,6 @@ impl AcpHostLoop {
                 )),
             });
         }
-    }
-}
-
-fn orphan_session_id(kind: &PendingRpc, result: Option<&Value>) -> Option<String> {
-    let from_result = || {
-        result
-            .and_then(|r| r.get("sessionId"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-    };
-    match kind {
-        PendingRpc::NewSession
-        | PendingRpc::ForkSession
-        | PendingRpc::ForkViaNew { .. }
-        | PendingRpc::ForkAtMessage { .. } => from_result(),
-        PendingRpc::LoadSession { requested_id, .. } => {
-            from_result().or_else(|| Some(requested_id.clone()))
-        }
-        _ => None,
     }
 }
 
@@ -2116,6 +2171,7 @@ impl AcpSessionSlot {
         caps: &HostCapabilities,
     ) {
         if caps.supports_session_close
+            && !self.is_streaming
             && let Some(prev_sid) = previous_session_id
             && !prev_sid.is_empty()
             && Some(prev_sid.as_str()) != current_session_id
@@ -2153,6 +2209,7 @@ impl AcpSessionSlot {
     ) {
         self.replay_buffer = Some(ReplayState {
             requested_session_id: session_id.clone(),
+            allow_live_preview: true,
             ..Default::default()
         });
         rpc.send_rpc_request(
@@ -2235,6 +2292,29 @@ impl AcpSessionSlot {
         rpc: &mut RpcMessenger,
         caps: &HostCapabilities,
     ) {
+        if self
+            .replay_buffer
+            .as_ref()
+            .is_some_and(|replay| replay.allow_live_preview)
+        {
+            let error = "Session is still loading; please wait or stop the active turn.".to_owned();
+            if is_compaction {
+                self.emit(AgentEvent::CompactionEnded {
+                    reason: "manual".into(),
+                    summary: None,
+                    aborted: false,
+                    will_retry: false,
+                    error_message: Some(error.clone()),
+                });
+            } else {
+                self.emit(AgentEvent::PromptRejected {
+                    message: text,
+                    error: error.clone(),
+                });
+            }
+            self.emit(AgentEvent::Error(error));
+            return;
+        }
         let Some(session_id) = self.session_id.clone() else {
             let error = "ACP session is not initialized yet".to_owned();
             if is_compaction {
@@ -2378,7 +2458,13 @@ impl AcpSessionSlot {
             }
             AgentCommand::Abort => {
                 self.cancel_all_pending_permissions(rpc);
-                if let Some(session_id) = &self.session_id {
+                let target_session_id = self
+                    .replay_buffer
+                    .as_ref()
+                    .filter(|replay| replay.allow_live_preview)
+                    .map(|replay| replay.requested_session_id.as_str())
+                    .or(self.session_id.as_deref());
+                if let Some(session_id) = target_session_id {
                     rpc.send_rpc_notification(
                         "session/cancel",
                         json!({ "sessionId": session_id }),
@@ -2388,9 +2474,12 @@ impl AcpSessionSlot {
             }
             AgentCommand::NewSession => {
                 self.cancel_all_pending_permissions(rpc);
+                let was_streaming = self.is_streaming;
                 let previous_session_id = self.session_id.clone();
                 self.reset_conversation_state(caps);
-                self.close_previous_session_if_needed(previous_session_id, None, rpc, caps);
+                if !was_streaming {
+                    self.close_previous_session_if_needed(previous_session_id, None, rpc, caps);
+                }
                 self.emit(AgentEvent::PlanUpdated(Vec::new()));
                 self.send_new_session(rpc);
             }
@@ -3378,7 +3467,10 @@ impl AcpSessionSlot {
                 previous_session_id,
             } => {
                 if let Some(err) = error {
-                    self.replay_buffer = None;
+                    let was_live_preview = self
+                        .replay_buffer
+                        .take()
+                        .is_some_and(|replay| replay.live_preview_active);
                     if initial_restore && is_session_not_found_error(&err) {
                         self.emit(AgentEvent::Notification {
                             message: "Previous session was not found; started a new session."
@@ -3407,6 +3499,9 @@ impl AcpSessionSlot {
                         return;
                     }
                     if !initial_restore {
+                        if was_live_preview {
+                            self.emit(AgentEvent::RunStateChanged(AgentRunState::Idle));
+                        }
                         self.emit(AgentEvent::SwitchSessionAborted {
                             error: Some(msg.clone()),
                         });
@@ -4368,6 +4463,159 @@ impl AcpSessionSlot {
         ));
     }
 
+    fn emit_replay_live_preview(&mut self, now: Instant, force: bool) {
+        let model_id = self.current_model.as_ref().map(|m| m.id.clone());
+        let provider = self
+            .current_model
+            .as_ref()
+            .map(|m| m.provider.clone())
+            .filter(|p| !p.is_empty());
+        let (
+            was_active,
+            preview_messages,
+            plan_to_emit,
+            usage_to_emit,
+            title_to_emit,
+            subagents_to_emit,
+        ) = {
+            let Some(replay) = self.replay_buffer.as_mut() else {
+                return;
+            };
+            if !replay.allow_live_preview {
+                return;
+            }
+            if !force && !replay.next_preview_deadline().is_some_and(|d| now >= d) {
+                return;
+            }
+            let was_active = replay.live_preview_active;
+            let mut preview_messages = replay.messages.clone();
+            if !replay.pending_user_text.is_empty() {
+                preview_messages.push(TranscriptItem::User {
+                    id: "acp-replay-preview-user".into(),
+                    text: replay.pending_user_text.clone(),
+                    timestamp_ms: None,
+                });
+            }
+            if let Some(blocks) = &replay.pending_assistant
+                && !blocks.is_empty()
+            {
+                preview_messages.push(TranscriptItem::Assistant {
+                    id: "acp-replay-preview-assistant".into(),
+                    blocks: blocks.clone(),
+                    model: model_id,
+                    provider,
+                    usage: None,
+                    stop_reason: None,
+                    error_message: None,
+                    streaming: true,
+                    timestamp_ms: None,
+                });
+            }
+            let plan_to_emit = replay.plan_dirty.then(|| replay.plan_entries.clone());
+            let usage_to_emit = if replay.usage_dirty {
+                replay.last_usage.clone()
+            } else {
+                None
+            };
+            let title_to_emit = if replay.title_dirty {
+                replay
+                    .title
+                    .clone()
+                    .map(|name| (name, replay.requested_session_id.clone()))
+            } else {
+                None
+            };
+            let subagents_to_emit = if replay.subagents_dirty {
+                replay
+                    .subagent_order
+                    .iter()
+                    .filter_map(|sid| {
+                        let sub = replay.subagents.get(sid)?;
+                        let mut messages = sub.messages.clone();
+                        if !sub.pending_user_text.is_empty() {
+                            messages.push(TranscriptItem::User {
+                                id: format!("acp-replay-preview-sub-user-{sid}"),
+                                text: sub.pending_user_text.clone(),
+                                timestamp_ms: None,
+                            });
+                        }
+                        if let Some(blocks) = &sub.pending_assistant
+                            && !blocks.is_empty()
+                        {
+                            messages.push(TranscriptItem::Assistant {
+                                id: format!("acp-replay-preview-sub-assistant-{sid}"),
+                                blocks: blocks.clone(),
+                                model: sub.info.model.as_ref().map(|m| m.id.clone()),
+                                provider: sub
+                                    .info
+                                    .model
+                                    .as_ref()
+                                    .map(|m| m.provider.clone())
+                                    .filter(|p| !p.is_empty()),
+                                usage: None,
+                                stop_reason: None,
+                                error_message: None,
+                                streaming: true,
+                                timestamp_ms: None,
+                            });
+                        }
+                        Some((
+                            sub.info.clone(),
+                            messages,
+                            sub.plan_entries.clone(),
+                            sub.last_usage.clone(),
+                        ))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            replay.live_preview_active = true;
+            replay.preview_dirty = false;
+            replay.plan_dirty = false;
+            replay.usage_dirty = false;
+            replay.title_dirty = false;
+            replay.subagents_dirty = false;
+            replay.last_preview_emitted_at = Some(now);
+            (
+                was_active,
+                preview_messages,
+                plan_to_emit,
+                usage_to_emit,
+                title_to_emit,
+                subagents_to_emit,
+            )
+        };
+
+        if !was_active {
+            self.emit(AgentEvent::RunStateChanged(AgentRunState::Streaming));
+        }
+        if !preview_messages.is_empty() || was_active {
+            self.emit(AgentEvent::TranscriptReplaced(preview_messages));
+        }
+        if let Some(plan) = plan_to_emit {
+            self.emit(AgentEvent::PlanUpdated(plan));
+        }
+        if let Some(usage) = usage_to_emit {
+            self.emit(AgentEvent::UsageUpdated(usage));
+        }
+        if let Some((name, sid)) = title_to_emit {
+            self.emit(AgentEvent::SessionInfoChanged {
+                name: Some(name),
+                session_id: Some(sid),
+                session_file: None,
+            });
+        }
+        for (info, messages, plan, usage) in subagents_to_emit {
+            self.emit(AgentEvent::SubagentHistoryLoaded {
+                info,
+                messages,
+                plan,
+                usage,
+            });
+        }
+    }
+
     fn take_replayed_state(&mut self) -> ReplayedSessionState {
         let Some(mut replay) = self.replay_buffer.take() else {
             self.user_turns.clear();
@@ -4428,6 +4676,9 @@ impl AcpSessionSlot {
                 .as_ref()
                 .is_some_and(|replay| replay.subagents.contains_key(sid))
             {
+                if let Some(replay) = self.replay_buffer.as_mut() {
+                    replay.note_update(kind, true, Instant::now());
+                }
                 self.handle_replay_subagent_update(sid, update, kind);
                 return;
             }
@@ -4435,6 +4686,9 @@ impl AcpSessionSlot {
                 self.handle_live_subagent_update(sid, update, kind);
                 return;
             }
+        }
+        if let Some(replay) = self.replay_buffer.as_mut() {
+            replay.note_update(kind, false, Instant::now());
         }
 
         let msg_id = update
@@ -5193,6 +5447,7 @@ impl AcpSessionSlot {
             if let Some(entries) = parse_update_steps_plan_entries(update) {
                 if let Some(replay) = self.replay_buffer.as_mut() {
                     replay.plan_entries = entries;
+                    replay.plan_dirty = replay.allow_live_preview;
                 } else {
                     self.emit(AgentEvent::PlanUpdated(entries));
                 }

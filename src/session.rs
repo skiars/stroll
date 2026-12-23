@@ -109,6 +109,8 @@ pub(crate) struct WorktreeSession {
     pub agent_profile: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub agent_session_titles: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub agent_starred_sessions: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub agent_last_sessions: BTreeMap<String, PathBuf>,
     pub source_history: SourceHistory,
@@ -453,6 +455,7 @@ mod tests {
         assert_eq!(legacy.agent_session_path, None);
         assert_eq!(legacy.agent_profile, None);
         assert!(legacy.agent_session_titles.is_empty());
+        assert!(legacy.agent_starred_sessions.is_empty());
         assert!(legacy.agent_last_sessions.is_empty());
 
         let serialized = serde_json::to_string(&legacy).unwrap();
@@ -466,6 +469,7 @@ mod tests {
             "agent_session_path",
             "agent_profile",
             "agent_session_titles",
+            "agent_starred_sessions",
             "agent_last_sessions",
         ] {
             assert!(!serialized.contains(key), "unexpected key {key}");
@@ -481,6 +485,7 @@ mod tests {
             agent_session_path: Some(PathBuf::from("/tmp/session.jsonl")),
             agent_profile: Some("pi".into()),
             agent_session_titles: BTreeMap::from([("acp-session-1".into(), "Saved Title".into())]),
+            agent_starred_sessions: std::collections::BTreeSet::from(["acp-session-1".into()]),
             agent_last_sessions: BTreeMap::from([("pi".into(), PathBuf::from("/tmp/last.jsonl"))]),
             ..Default::default()
         };

@@ -74,6 +74,7 @@ macro_rules! session_fields {
             agent_session_path,
             agent_profile,
             agent_session_titles,
+            agent_starred_sessions,
             agent_last_sessions
         )
     };
@@ -810,6 +811,9 @@ mod tests {
             .agent_session_titles
             .insert("acp-session-1".into(), "Investigate persistence".into());
         session
+            .agent_starred_sessions
+            .insert("acp-session-1".into());
+        session
             .agent_last_sessions
             .insert("pi".into(), PathBuf::from("/tmp/pi-last.jsonl"));
         session
@@ -821,6 +825,10 @@ mod tests {
         let reopened = Store::new(state)?;
         let restored = reopened.read_worktree_session(&repo)?;
         assert_eq!(restored.agent_session_titles, session.agent_session_titles);
+        assert_eq!(
+            restored.agent_starred_sessions,
+            session.agent_starred_sessions
+        );
         assert_eq!(restored.agent_last_sessions, session.agent_last_sessions);
         Ok(())
     }

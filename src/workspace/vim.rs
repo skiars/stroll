@@ -132,7 +132,6 @@ enum Command {
     AgentFocus,
     AgentNewSession,
     AgentSendSelection,
-    AgentAttachCurrent,
     AgentSendLeanGoal,
     AgentSessions,
     AgentToggleExpand,
@@ -290,18 +289,13 @@ const LEADER_BINDINGS: &[Binding] = &[
     },
     Binding {
         keys: "ac",
-        command: Command::AgentAttachCurrent,
-        label: "vim.agent_attach_current",
+        command: Command::AgentSessions,
+        label: "vim.agent_sessions",
     },
     Binding {
         keys: "al",
         command: Command::AgentSendLeanGoal,
         label: "shortcut.command.workspace.send_lean_goal_to_agent",
-    },
-    Binding {
-        keys: "ao",
-        command: Command::AgentSessions,
-        label: "agent.sessions",
     },
     Binding {
         keys: "ax",
@@ -1385,11 +1379,6 @@ impl Workspace {
                     && self.repository.is_some()
                     && self.active_editor_has_selection(cx)
             }
-            Command::AgentAttachCurrent => {
-                !self.standalone_state.standalone
-                    && self.repository.is_some()
-                    && self.vim_agent_attach_target(window, cx).is_some()
-            }
             Command::AgentSendLeanGoal => {
                 !self.standalone_state.standalone
                     && self.repository.is_some()
@@ -1483,11 +1472,6 @@ impl Workspace {
             Command::AgentSendSelection => {
                 self.attach_active_selection_to_agent(true, window, cx);
             }
-            Command::AgentAttachCurrent => {
-                if let Some(path) = self.vim_agent_attach_target(window, cx) {
-                    self.attach_path_to_agent(&path, true, window, cx);
-                }
-            }
             Command::AgentSendLeanGoal => {
                 if let Some((path, line, text)) = self.live_lean_goal_for_agent() {
                     self.send_lean_goal_to_agent(path, line, text, window, cx);
@@ -1507,34 +1491,6 @@ impl Workspace {
             }
             Command::Go(_) => unreachable!("g commands are dispatched by scope"),
         }
-    }
-
-    fn vim_agent_attach_target(&self, window: &Window, cx: &App) -> Option<PathBuf> {
-        if self.tree.tree_focus.is_focused(window) && self.tree.tree_edit.is_none() {
-            let path = &self.tree.tree_keyboard_path;
-            return (!path.as_os_str().is_empty()).then(|| path.clone());
-        }
-        if self.view == WorkspaceView::Git {
-            return self
-                .git
-                .as_ref()
-                .and_then(|panel| panel.read(cx).vim_agent_attach_target(window, cx));
-        }
-        if self.view == WorkspaceView::Docs {
-            return self
-                .doc
-                .as_ref()
-                .map(|doc| doc.read(cx).path.clone())
-                .filter(|path| !super::untitled::is_untitled(path));
-        }
-        if self.view == WorkspaceView::Editor {
-            return self
-                .tabs
-                .active()
-                .filter(|path| !super::untitled::is_untitled(path))
-                .map(std::path::Path::to_owned);
-        }
-        None
     }
 
     fn vim_path_and_line(&self, window: &Window, cx: &App) -> Option<CopyPathAndLine> {

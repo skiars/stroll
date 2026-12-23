@@ -363,49 +363,6 @@ impl GitPanel {
         Some(path)
     }
 
-    pub(in crate::workspace) fn vim_agent_attach_target(
-        &self,
-        window: &Window,
-        cx: &App,
-    ) -> Option<PathBuf> {
-        if self.vim.focus.is_focused(window) {
-            let review = self.review.as_ref()?;
-            return match self.vim.path.as_deref() {
-                Some(path) => {
-                    let is_file = review.detail.files.iter().any(|file| file.path == path);
-                    if !is_file && !path.is_empty() && !path.ends_with('/') {
-                        Some(PathBuf::from(format!("{path}/")))
-                    } else {
-                        Some(PathBuf::from(path))
-                    }
-                }
-                None => review
-                    .detail
-                    .files
-                    .get(self.active_file(cx)?)
-                    .map(|file| PathBuf::from(&file.path)),
-            };
-        }
-        if self.snapshot.is_none()
-            && let Some(path) = self.conflict.file.as_deref()
-        {
-            return Some(PathBuf::from(path));
-        }
-        if let Some(snapshot) = &self.snapshot {
-            return snapshot
-                .detail
-                .files
-                .get(snapshot.file)
-                .map(|file| PathBuf::from(&file.path));
-        }
-        let review = self.review.as_ref()?;
-        review
-            .detail
-            .files
-            .get(self.active_file(cx)?)
-            .map(|file| PathBuf::from(&file.path))
-    }
-
     fn vim_diff_file(
         &self,
         window: &Window,

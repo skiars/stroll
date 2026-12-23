@@ -799,8 +799,10 @@ pub(in crate::workspace) struct AgentPanelState {
     pub(crate) picker_worktree_count: usize,
     pub(crate) picker_worktree_roots: Vec<(PathBuf, Option<String>, bool)>,
     pub(crate) session_picker_open: bool,
-    pub(crate) session_picker_selected: usize,
+    pub(crate) session_picker_selected: Option<usize>,
+    pub(crate) session_picker_pinned_key: Option<String>,
     pub(crate) session_picker_scroll: ScrollHandle,
+    pub(crate) session_picker_keyboard_preview: sessions::SessionPickerKeyboardPreview,
     pub(crate) session_filter: Entity<InputState>,
 
     pub(crate) indexed_sessions: HashMap<String, IndexedSessionRecord>,
@@ -816,12 +818,17 @@ pub(in crate::workspace) struct AgentPanelState {
     pub(crate) session_manager_filter: Entity<InputState>,
     pub(crate) session_manager_scroll: ScrollHandle,
     pub(crate) session_manager_preview_scroll: ScrollHandle,
-    pub(crate) session_manager_highlighted: usize,
+    pub(crate) session_manager_highlighted: Option<usize>,
+    pub(crate) session_manager_pinned_key: Option<String>,
     pub(crate) session_manager_selected_ids: BTreeSet<String>,
     pub(crate) session_manager_last_checked_idx: Option<usize>,
     pub(crate) session_manager_confirm_batch_delete: bool,
     pub(crate) session_manager_show_all_projects: bool,
     pub(crate) session_manager_focus: FocusHandle,
+    pub(crate) session_manager_preview_views: Option<(
+        String,
+        Vec<(String, Entity<gpui_component::text::TextViewState>)>,
+    )>,
 
     pub(crate) pending_acp_delete_queue: VecDeque<PathBuf>,
     pub(crate) acp_delete_in_flight: bool,
@@ -924,10 +931,20 @@ impl AgentPanelState {
 
         let filter_sub = cx.subscribe(&session_filter, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
-                this.agent_panel.session_picker_selected = 0;
+                this.agent_panel.session_picker_pinned_key = None;
+                this.agent_panel.session_picker_keyboard_preview.clear();
+                let has_query = !this
+                    .agent_panel
+                    .session_filter
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .is_empty();
+                this.agent_panel.session_picker_selected = if has_query { Some(0) } else { None };
                 this.agent_panel.sessions_auto_load_pages = 0;
                 this.run_agent_session_search(cx);
                 this.maybe_auto_load_more_agent_sessions(cx);
+                this.sync_session_picker_selection(cx);
                 cx.notify();
             }
         });
@@ -935,11 +952,21 @@ impl AgentPanelState {
             &session_manager_filter,
             |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
-                    this.agent_panel.session_manager_highlighted = 0;
+                    this.agent_panel.session_manager_pinned_key = None;
+                    let has_query = !this
+                        .agent_panel
+                        .session_manager_filter
+                        .read(cx)
+                        .value()
+                        .trim()
+                        .is_empty();
+                    this.agent_panel.session_manager_highlighted =
+                        if has_query { Some(0) } else { None };
                     this.agent_panel.session_manager_confirm_batch_delete = false;
                     this.agent_panel.sessions_auto_load_pages = 0;
                     this.run_agent_session_search(cx);
                     this.maybe_auto_load_more_agent_sessions(cx);
+                    this.sync_session_manager_selection(cx);
                     cx.notify();
                 }
             },
@@ -1081,8 +1108,10 @@ impl AgentPanelState {
             picker_worktree_count: 1,
             picker_worktree_roots: Vec::new(),
             session_picker_open: false,
-            session_picker_selected: 0,
+            session_picker_selected: None,
+            session_picker_pinned_key: None,
             session_picker_scroll: ScrollHandle::new(),
+            session_picker_keyboard_preview: sessions::SessionPickerKeyboardPreview::default(),
             session_filter,
             indexed_sessions: HashMap::new(),
             indexed_catalog: Vec::new(),
@@ -1096,12 +1125,14 @@ impl AgentPanelState {
             session_manager_filter,
             session_manager_scroll: ScrollHandle::new(),
             session_manager_preview_scroll: ScrollHandle::new(),
-            session_manager_highlighted: 0,
+            session_manager_highlighted: None,
+            session_manager_pinned_key: None,
             session_manager_selected_ids: BTreeSet::new(),
             session_manager_last_checked_idx: None,
             session_manager_confirm_batch_delete: false,
             session_manager_show_all_projects: false,
             session_manager_focus: cx.focus_handle(),
+            session_manager_preview_views: None,
             pending_acp_delete_queue: VecDeque::new(),
             acp_delete_in_flight: false,
             acp_delete_batch_had_work: false,
@@ -2783,10 +2814,13 @@ impl Workspace {
         self.agent_panel.sessions_indexing = false;
         self.agent_panel.session_index_task = Task::ready(());
         self.agent_panel.session_search_task = Task::ready(());
+        self.agent_panel.session_picker_selected = None;
+        self.agent_panel.session_picker_pinned_key = None;
         self.agent_panel.session_manager_selected_ids.clear();
         self.agent_panel.session_manager_last_checked_idx = None;
         self.agent_panel.session_manager_confirm_batch_delete = false;
-        self.agent_panel.session_manager_highlighted = 0;
+        self.agent_panel.session_manager_highlighted = None;
+        self.agent_panel.session_manager_pinned_key = None;
         self.agent_panel.pending_acp_delete_queue.clear();
         self.agent_panel.acp_delete_in_flight = false;
         self.agent_panel.acp_delete_batch_had_work = false;
@@ -2891,6 +2925,8 @@ impl Workspace {
         if !self.active_session_search_query(cx).is_empty() {
             self.run_agent_session_search(cx);
         }
+        self.sync_session_picker_selection(cx);
+        self.sync_session_manager_selection(cx);
     }
 
     fn refresh_acp_session_index(&mut self, cx: &mut Context<Self>) {
@@ -3434,6 +3470,8 @@ impl Workspace {
                         }
                     }
                 }
+                this.sync_session_picker_selection(cx);
+                this.sync_session_manager_selection(cx);
                 cx.notify();
             });
         });
@@ -4032,6 +4070,8 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.agent_panel.session_picker_open = false;
+        self.agent_panel.session_picker_selected = None;
+        self.agent_panel.session_picker_pinned_key = None;
         if self
             .agent_panel
             .pending_edit
@@ -4050,8 +4090,22 @@ impl Workspace {
         self.reset_or_respawn_new_agent_session(window, cx);
     }
 
+    /// Returns the active agent handle's worktree root when it differs from the open repository root.
+    pub(super) fn mismatched_agent_cwd(&self) -> Option<&Path> {
+        let repo = self.repository.as_ref()?;
+        let handle = self.agent_panel.active_handle.as_ref()?;
+        (handle.worktree_root != repo.root).then_some(handle.worktree_root.as_path())
+    }
+
     fn reset_or_respawn_new_agent_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(handle) = self.agent_panel.active_handle.clone()
+        let same_worktree = self
+            .agent_panel
+            .active_handle
+            .as_ref()
+            .zip(self.repository.as_ref())
+            .is_some_and(|(handle, repo)| handle.worktree_root == repo.root);
+        if same_worktree
+            && let Some(handle) = self.agent_panel.active_handle.clone()
             && handle.driver.capabilities().supports_session_switching
             && !matches!(
                 self.agent_panel.run_state,
@@ -4081,57 +4135,24 @@ impl Workspace {
         self.focus_agent_composer(window, cx);
     }
 
-    fn current_session_picker_index(&self) -> usize {
-        let is_remote = self.repository.as_ref().is_some_and(|r| r.ssh.is_some());
-        let raw_roots: Vec<PathBuf> = if !self.agent_panel.picker_worktree_roots.is_empty() {
-            self.agent_panel
-                .picker_worktree_roots
-                .iter()
-                .map(|(root, _, _)| root.clone())
-                .collect()
-        } else if let Some(repo) = &self.repository {
-            vec![repo.root.clone()]
-        } else {
-            Vec::new()
-        };
-        let norm_roots: Vec<PathBuf> = raw_roots
-            .iter()
-            .map(|root| normalize_picker_session_path(root, is_remote))
-            .collect();
-
-        let mut current_project = Vec::new();
-        let mut other_projects = Vec::new();
-        for summary in &self.agent_panel.sessions {
-            let is_current_project = if summary.cwd.as_os_str().is_empty() {
-                false
-            } else {
-                let norm_cwd = normalize_picker_session_path(&summary.cwd, is_remote);
-                norm_roots
-                    .iter()
-                    .any(|root| norm_cwd == *root || norm_cwd.starts_with(root))
-            };
-            if is_current_project {
-                current_project.push(summary);
-            } else {
-                other_projects.push(summary);
-            }
-        }
+    fn current_session_picker_index(&self, show_all_projects: bool) -> (Option<usize>, usize) {
+        let (current_project, other_projects) = self.partitioned_sessions_for_query("");
+        let current_count = current_project.len();
+        let has_other_projects = !other_projects.is_empty();
+        let show_all = show_all_projects && has_other_projects;
         let mut displayed = current_project;
-        if self.agent_panel.sessions_show_all_projects && !other_projects.is_empty() {
+        if show_all {
             displayed.extend(other_projects);
         }
-
-        let active_session_file = self.agent_panel.snapshot.session_file.as_deref();
-        let active_session_id = self.agent_panel.snapshot.session_id.as_deref();
-        let active_session_key = self.agent_panel.active_session_key.as_deref();
-        displayed
-            .iter()
-            .position(|summary| {
-                active_session_file.is_some_and(|p| p == summary.path.as_path())
-                    || active_session_key.is_some_and(|p| p == summary.path.as_path())
-                    || active_session_id.is_some_and(|id| id == summary.id)
-            })
-            .unwrap_or(0)
+        let selected = self.current_session_index_in(&displayed);
+        let scroll_idx = selected.map(|idx| {
+            if show_all && has_other_projects && idx >= current_count {
+                idx + 1
+            } else {
+                idx
+            }
+        });
+        (selected, scroll_idx.unwrap_or(0))
     }
 
     pub(in crate::workspace) fn set_agent_session_picker_open(
@@ -4141,6 +4162,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.agent_panel.session_picker_open = open;
+        self.agent_panel.session_picker_keyboard_preview.clear();
         self.agent_panel.pending_delete_session = None;
         self.agent_panel.pending_delete_timer = Task::ready(());
         if open {
@@ -4148,16 +4170,22 @@ impl Workspace {
             self.agent_panel.sessions_auto_load_pages = 0;
             self.agent_panel.session_search_results = None;
             self.agent_panel.session_search_query_applied.clear();
+            self.agent_panel.session_picker_pinned_key = None;
             self.agent_panel.session_filter.update(cx, |state, cx| {
                 state.set_value("", window, cx);
                 state.focus(window, cx);
             });
-            let selected = self.current_session_picker_index();
+            let (selected, scroll_idx) =
+                self.current_session_picker_index(self.agent_panel.sessions_show_all_projects);
             self.agent_panel.session_picker_selected = selected;
-            if selected > 0 {
+            if selected.is_some() {
                 self.agent_panel
                     .session_picker_scroll
-                    .scroll_to_item(selected);
+                    .scroll_to_item(scroll_idx);
+            } else {
+                self.agent_panel
+                    .session_picker_scroll
+                    .set_offset(point(px(0.), px(0.)));
             }
             self.refresh_agent_sessions(window, cx);
         }
@@ -4171,6 +4199,7 @@ impl Workspace {
     ) {
         self.close_locator(false, window, cx);
         self.agent_panel.session_picker_open = false;
+        self.agent_panel.session_picker_keyboard_preview.clear();
         self.agent_panel.completion = None;
         self.agent_panel.pending_delete_session = None;
         self.agent_panel.pending_delete_timer = Task::ready(());
@@ -4178,11 +4207,13 @@ impl Workspace {
         self.agent_panel.session_manager_confirm_batch_delete = false;
         self.agent_panel.session_manager_selected_ids.clear();
         self.agent_panel.session_manager_last_checked_idx = None;
+        self.agent_panel.session_manager_pinned_key = None;
         self.agent_panel.session_manager_show_all_projects =
             self.agent_panel.sessions_show_all_projects;
         self.agent_panel.sessions_auto_load_pages = 0;
         self.agent_panel.session_search_results = None;
         self.agent_panel.session_search_query_applied.clear();
+        self.agent_panel.session_manager_preview_views = None;
         let now = cx.background_executor().now();
         self.agent_panel
             .session_manager_motion
@@ -4194,7 +4225,18 @@ impl Workspace {
                 state.set_value("", window, cx);
                 state.focus(window, cx);
             });
-        self.agent_panel.session_manager_highlighted = self.current_session_picker_index();
+        let (highlighted, scroll_idx) =
+            self.current_session_picker_index(self.agent_panel.session_manager_show_all_projects);
+        self.agent_panel.session_manager_highlighted = highlighted;
+        if highlighted.is_some() {
+            self.agent_panel
+                .session_manager_scroll
+                .scroll_to_item(scroll_idx);
+        } else {
+            self.agent_panel
+                .session_manager_scroll
+                .set_offset(point(px(0.), px(0.)));
+        }
         self.refresh_agent_sessions(window, cx);
         cx.notify();
     }
@@ -4213,6 +4255,7 @@ impl Workspace {
         self.agent_panel.pending_delete_timer = Task::ready(());
         self.agent_panel.session_search_results = None;
         self.agent_panel.session_search_query_applied.clear();
+        self.agent_panel.session_manager_preview_views = None;
         let now = cx.background_executor().now();
         if let Some(motion) = self.agent_panel.session_manager_motion.as_mut() {
             motion.retarget(false, now);
@@ -4289,6 +4332,10 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.agent_panel.session_picker_open = false;
+        self.agent_panel.session_picker_selected = None;
+        self.agent_panel.session_picker_pinned_key = None;
+        self.agent_panel.session_manager_highlighted = None;
+        self.agent_panel.session_manager_pinned_key = None;
         if self
             .agent_panel
             .pending_edit
@@ -6704,6 +6751,18 @@ impl Workspace {
             }
             for id in matching_bg_ids {
                 if let Some(bg) = self.agent_panel.background_sessions.remove(&id) {
+                    if bg.capabilities.supports_session_close
+                        && let Some(session_id) = bg
+                            .snapshot
+                            .session_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    {
+                        _ = bg.handle.driver.send(AgentCommand::CloseSession {
+                            session_id: session_id.to_owned(),
+                        });
+                    }
                     _ = bg.handle.driver.send(AgentCommand::Shutdown);
                     self.agent_panel.hub.remove(id);
                 }
@@ -6756,6 +6815,13 @@ impl Workspace {
             .agent_last_sessions
             .retain(|_, last| !path_set.contains(last.as_path()));
         if self.session.agent_last_sessions.len() != prev_len {
+            self.window_session.session_revision += 1;
+        }
+        let prev_starred_len = self.session.agent_starred_sessions.len();
+        self.session
+            .agent_starred_sessions
+            .retain(|key| !key_set.contains(key.as_str()));
+        if self.session.agent_starred_sessions.len() != prev_starred_len {
             self.window_session.session_revision += 1;
         }
 
@@ -7322,7 +7388,7 @@ impl Workspace {
             }
             AgentTargetResolution::Invalid => {
                 if !href.trim().is_empty() {
-                    toast::warning(window, cx, t!("workspace.link_failed"));
+                    toast::link_failed(href, window, cx);
                 }
             }
         }
@@ -7482,7 +7548,7 @@ impl Workspace {
                         .icon(IconName::Copy)
                         .on_click(move |_, window, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
-                            toast::info(window, cx, t!("messages.copied"));
+                            toast::copied(&copy_url, window, cx);
                         }),
                 );
                 menu
@@ -7578,7 +7644,7 @@ impl Workspace {
                             .icon(IconName::Copy)
                             .on_click(move |_, window, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(display.clone()));
-                                toast::info(window, cx, t!("messages.copied"));
+                                toast::copied(&display, window, cx);
                             }),
                     );
                 }
@@ -7604,7 +7670,7 @@ impl Workspace {
                     menu = menu.item(PopupMenuItem::new(label).icon(IconName::Copy).on_click(
                         move |_, window, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(display.clone()));
-                            toast::info(window, cx, t!("messages.copied"));
+                            toast::copied(&display, window, cx);
                         },
                     ));
                 }
@@ -7630,7 +7696,7 @@ impl Workspace {
                             .icon(IconName::Copy)
                             .on_click(move |_, window, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(raw.clone()));
-                                toast::info(window, cx, t!("messages.copied"));
+                                toast::copied(&raw, window, cx);
                             }),
                     );
                 }
@@ -7824,9 +7890,17 @@ impl Workspace {
                 }
                 if matches!(
                     run_state,
-                    AgentRunState::Idle | AgentRunState::Closed | AgentRunState::Failed(_)
+                    AgentRunState::Streaming
+                        | AgentRunState::Idle
+                        | AgentRunState::Closed
+                        | AgentRunState::Failed(_)
                 ) {
                     self.agent_panel.session_loading = false;
+                }
+                if matches!(
+                    run_state,
+                    AgentRunState::Idle | AgentRunState::Closed | AgentRunState::Failed(_)
+                ) {
                     self.agent_panel.abort_in_flight = false;
                 }
                 self.agent_panel.snapshot.is_streaming = is_streaming;
@@ -8420,6 +8494,8 @@ impl Workspace {
                 self.agent_panel.sessions_loading_more = false;
                 self.agent_panel.sessions_error = None;
                 self.agent_panel.sessions_last_fetched = Some(Instant::now());
+                self.sync_session_picker_selection(cx);
+                self.sync_session_manager_selection(cx);
                 if !newly_listed.is_empty() {
                     let endpoint_key = self.active_endpoint_key();
                     let profile_id = self.active_agent_profile().id;
@@ -9086,9 +9162,17 @@ impl Workspace {
                 }
                 if matches!(
                     run_state,
-                    AgentRunState::Idle | AgentRunState::Closed | AgentRunState::Failed(_)
+                    AgentRunState::Streaming
+                        | AgentRunState::Idle
+                        | AgentRunState::Closed
+                        | AgentRunState::Failed(_)
                 ) {
                     bg.session_loading = false;
+                }
+                if matches!(
+                    run_state,
+                    AgentRunState::Idle | AgentRunState::Closed | AgentRunState::Failed(_)
+                ) {
                     bg.abort_in_flight = false;
                 }
                 bg.snapshot.is_streaming = is_streaming;
@@ -11276,33 +11360,6 @@ fn collect_worktree_roots(
             .collect()
     };
     (roots, worktree_count)
-}
-
-fn normalize_picker_string_path(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other),
-        }
-    }
-    out
-}
-
-fn normalize_picker_session_path(path: &Path, is_remote: bool) -> PathBuf {
-    if is_remote {
-        let raw = crate::remote::SshTarget::parse(path)
-            .ok()
-            .flatten()
-            .map_or_else(|| path.to_path_buf(), |target| target.path);
-        normalize_picker_string_path(&raw)
-    } else {
-        let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        crate::paths::simplified(&canonical)
-    }
 }
 
 fn resolve_session_locator(

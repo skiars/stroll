@@ -727,6 +727,7 @@ impl Workspace {
             session.agent_session_path = self.session.agent_session_path.clone();
             session.agent_profile = self.session.agent_profile.clone();
             session.agent_session_titles = self.session.agent_session_titles.clone();
+            session.agent_starred_sessions = self.session.agent_starred_sessions.clone();
             session.agent_last_sessions = self.session.agent_last_sessions.clone();
         }
         session.source_history.normalize();

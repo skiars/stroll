@@ -2150,7 +2150,7 @@ impl AgentTranscriptView {
                                             cx.write_to_clipboard(ClipboardItem::new_string(
                                                 copy_uri.to_string(),
                                             ));
-                                            toast::info(window, cx, t!("messages.copied"));
+                                            toast::copied(copy_uri.as_ref(), window, cx);
                                         }),
                                 );
                             }
@@ -3278,7 +3278,7 @@ impl CachedRowSnapshot {
                                 cx.write_to_clipboard(ClipboardItem::new_string(
                                     copy_text.to_string(),
                                 ));
-                                toast::info(window, cx, t!("messages.copied"));
+                                toast::copied(copy_text.as_ref(), window, cx);
                             }),
                         )
                     }),
@@ -3538,7 +3538,7 @@ impl CachedRowSnapshot {
                                     cx.write_to_clipboard(ClipboardItem::new_string(
                                         text.to_string(),
                                     ));
-                                    toast::info(window, cx, t!("messages.copied"));
+                                    toast::copied(text.as_ref(), window, cx);
                                 }),
                             )
                         }),
@@ -3793,7 +3793,7 @@ impl CachedRowSnapshot {
                                     .filter(|s| !s.is_empty())
                                     .unwrap_or_else(|| fallback_text.to_string());
                                 cx.write_to_clipboard(ClipboardItem::new_string(full));
-                                toast::info(window, cx, t!("messages.copied"));
+                                toast::copied(fallback_text.as_ref(), window, cx);
                             }),
                         ),
                 )
@@ -3915,7 +3915,7 @@ impl CachedRowSnapshot {
                                 cx.write_to_clipboard(ClipboardItem::new_string(
                                     copy_text.to_string(),
                                 ));
-                                toast::info(window, cx, t!("messages.copied"));
+                                toast::copied(copy_text.as_ref(), window, cx);
                             }),
                         )
                     }),
@@ -4250,10 +4250,10 @@ impl CachedRowSnapshot {
                                                         cx.write_to_clipboard(
                                                             ClipboardItem::new_string(full),
                                                         );
-                                                        toast::info(
+                                                        toast::copied(
+                                                            fallback_out.as_ref(),
                                                             window,
                                                             cx,
-                                                            t!("messages.copied"),
                                                         );
                                                     }),
                                                 ),
@@ -4372,7 +4372,7 @@ impl CachedRowSnapshot {
                         .on_click(move |_, window, cx| {
                             cx.stop_propagation();
                             cx.write_to_clipboard(ClipboardItem::new_string(copy_text.to_string()));
-                            toast::info(window, cx, t!("messages.copied"));
+                            toast::copied(copy_text.as_ref(), window, cx);
                         }),
                     ),
             )

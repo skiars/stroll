@@ -10,6 +10,7 @@ use gpui_component::{
     menu::{DropdownMenu as _, PopupMenuItem},
     popover::{Popover, PopoverState},
     spinner::Spinner,
+    tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit_assets::IconName;
@@ -79,6 +80,7 @@ impl Workspace {
         let plan_strip = self.render_agent_plan_strip(cx, colors);
         let interaction = self.render_agent_interaction_bar(window, cx, colors);
         let queue_strip = self.render_agent_queue_strip(cx, colors);
+        let context_strip = self.render_agent_context_strip(cx, colors);
         let status_strip = self.render_agent_extension_statuses(cx, colors);
         let run_status_banner = self.render_agent_status_banner(cx, colors);
         let above_widgets = self.render_agent_widgets(WidgetPlacement::AboveEditor, cx, colors);
@@ -97,6 +99,7 @@ impl Workspace {
             .when_some(plan_strip, |panel, strip| panel.child(strip))
             .when_some(interaction, |panel, bar| panel.child(bar))
             .when_some(queue_strip, |panel, strip| panel.child(strip))
+            .when_some(context_strip, |panel, strip| panel.child(strip))
             .child(composer)
             .when_some(below_widgets, |panel, w| panel.child(w))
             .into_any_element()
@@ -396,7 +399,7 @@ impl Workspace {
                                         let popup = cx.weak_entity();
                                         let picker_ws = picker_ws.clone();
                                         picker_ws
-                                            .read_with(cx, |this, cx| {
+                                            .update(cx, |this, cx| {
                                                 this.render_agent_session_picker(
                                                     picker_ws.clone(),
                                                     popup,
@@ -1490,6 +1493,174 @@ impl Workspace {
             .into_any_element()
     }
 
+    fn render_agent_context_strip(
+        &self,
+        cx: &Context<Self>,
+        colors: Palette,
+    ) -> Option<AnyElement> {
+        if self.agent_panel.focused_subagent().is_some() {
+            return None;
+        }
+        let repo = self.repository.as_ref()?;
+        let mismatched_cwd = self.mismatched_agent_cwd();
+        let show_for_new_session = self.agent_panel.transcript.is_empty()
+            && !self.agent_panel.session_loading
+            && !self.has_agent_diagnostic();
+        if mismatched_cwd.is_none() && !show_for_new_session {
+            return None;
+        }
+
+        let micro_size = (cx.theme().font_size - px(1.5)).max(px(10.5));
+        let branch = repo.branch.trim();
+        let repo_root_display = crate::paths::display(&repo.root);
+
+        if let Some(agent_cwd) = mismatched_cwd {
+            let agent_cwd_name = file_name(agent_cwd).to_owned();
+            let agent_cwd_display = crate::paths::display(agent_cwd);
+            let tooltip_text = t!(
+                "agent.cwd_mismatch_tooltip",
+                agent_cwd = agent_cwd_display,
+                repo_root = repo_root_display
+            )
+            .into_owned();
+            let current_label = if branch.is_empty() {
+                repo.name.clone()
+            } else {
+                branch.to_owned()
+            };
+            let current_icon = if branch.is_empty() {
+                IconName::FolderGit2
+            } else {
+                IconName::GitBranch
+            };
+
+            return Some(
+                h_flex()
+                    .id("agent-context-strip")
+                    .debug_selector(|| "agent-context-strip-mismatch".into())
+                    .mx_2()
+                    .mb_1p5()
+                    .px_2p5()
+                    .py_1()
+                    .gap_2()
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_between()
+                    .rounded(px(8.))
+                    .bg(colors.warning.opacity(0.10))
+                    .border_1()
+                    .border_color(colors.warning.opacity(0.28))
+                    .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1p5()
+                            .items_center()
+                            .child(icon(IconName::TriangleAlert, colors.warning, 11.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(micro_size)
+                                    .font_medium()
+                                    .text_color(colors.ink)
+                                    .child(t!("agent.cwd_mismatch_label", cwd = agent_cwd_name)),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .max_w(px(120.))
+                            .gap_1()
+                            .items_center()
+                            .child(icon(current_icon, colors.muted, 10.))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(micro_size)
+                                    .text_color(colors.muted)
+                                    .child(current_label),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        let is_remote = repo.ssh.is_some();
+        let tooltip_text = repo_root_display;
+        Some(
+            h_flex()
+                .id("agent-context-strip")
+                .debug_selector(|| "agent-context-strip".into())
+                .mx_2()
+                .mb_1p5()
+                .px_2p5()
+                .py_1()
+                .gap_2()
+                .flex_shrink_0()
+                .items_center()
+                .justify_between()
+                .rounded(px(8.))
+                .bg(colors.soft.opacity(0.45))
+                .border_1()
+                .border_color(colors.border.opacity(0.35))
+                .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1p5()
+                        .items_center()
+                        .child(icon(IconName::FolderGit2, colors.muted, 11.))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .max_w(px(150.))
+                                .truncate()
+                                .text_size(micro_size)
+                                .font_medium()
+                                .text_color(colors.ink.opacity(0.88))
+                                .child(repo.name.clone()),
+                        )
+                        .when(!branch.is_empty(), |row| {
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(micro_size)
+                                    .text_color(colors.muted.opacity(0.6))
+                                    .child("·"),
+                            )
+                            .child(icon(IconName::GitBranch, colors.muted, 11.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(micro_size)
+                                    .text_color(colors.muted)
+                                    .child(branch.to_owned()),
+                            )
+                        }),
+                )
+                .when(is_remote, |row| {
+                    row.child(
+                        div()
+                            .flex_shrink_0()
+                            .px_1()
+                            .py(px(0.5))
+                            .rounded(px(4.))
+                            .bg(colors.soft)
+                            .text_size((micro_size - px(0.5)).max(px(9.5)))
+                            .text_color(colors.muted)
+                            .child("SSH"),
+                    )
+                })
+                .into_any_element(),
+        )
+    }
+
     fn render_agent_extension_statuses(
         &self,
         cx: &Context<Self>,
@@ -1987,9 +2158,8 @@ impl Workspace {
             .filter(|e| matches!(e.status.as_str(), "completed" | "done"))
             .count();
         let total = entries.len();
-        let meta_size = (cx.theme().font_size - px(1.)).max(px(11.));
-        let micro_size = (cx.theme().font_size - px(1.5)).max(px(10.5));
-        let row_line_height = (micro_size * 1.4).max(px(16.));
+        let font_size = cx.theme().font_size;
+        let row_line_height = (font_size * 1.4).max(px(16.));
 
         Some(
             v_flex()
@@ -2036,7 +2206,7 @@ impl Workspace {
                         ))
                         .child(
                             div()
-                                .text_size(meta_size)
+                                .text_size(font_size)
                                 .font_medium()
                                 .text_color(colors.ink)
                                 .child(t!(
@@ -2094,7 +2264,7 @@ impl Workspace {
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .text_size(micro_size)
+                                        .text_size(font_size)
                                         .line_height(row_line_height)
                                         .text_color(match entry.status.as_str() {
                                             "completed" | "done" | "skipped" => colors.muted,

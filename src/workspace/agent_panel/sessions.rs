@@ -1,17 +1,20 @@
 use std::{
+    cell::RefCell,
     collections::HashSet,
     path::{Path, PathBuf},
-    time::Instant,
+    rc::Rc,
+    time::{Duration, Instant},
 };
 
 use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{
-    ActiveTheme as _, Placement, Sizable as _, StyledExt,
+    ActiveTheme as _, ElementExt as _, Placement, Sizable as _, StyledExt,
     button::{ButtonCustomVariant, ButtonVariants as _},
     h_flex,
     input::{Enter as InputEnter, Escape as InputEscape, Input, MoveDown, MoveUp},
     popover::{Popover, PopoverState},
     spinner::Spinner,
+    text::{TextView, TextViewState, TextViewStyle},
     tooltip::{ManagedTooltipExt as _, Positioner, TooltipRequest},
     v_flex,
 };
@@ -32,6 +35,48 @@ use crate::{
 use super::BackgroundSessionIndicator;
 
 const SESSION_PICKER_LOAD_MORE_THRESHOLD: Pixels = px(48.);
+const SESSION_PICKER_KEYBOARD_PREVIEW_DELAY: Duration = Duration::from_millis(80);
+
+pub(crate) struct SessionPickerKeyboardPreview {
+    active_key: Option<String>,
+    visible_key: Option<String>,
+    row_bounds: Rc<RefCell<Option<(String, Bounds<Pixels>)>>>,
+    cached: Option<(SessionPreviewCacheKey, Entity<SessionHoverPreview>)>,
+    timer: Task<()>,
+}
+
+impl Default for SessionPickerKeyboardPreview {
+    fn default() -> Self {
+        Self {
+            active_key: None,
+            visible_key: None,
+            row_bounds: Rc::new(RefCell::new(None)),
+            cached: None,
+            timer: Task::ready(()),
+        }
+    }
+}
+
+impl SessionPickerKeyboardPreview {
+    pub(crate) fn clear(&mut self) {
+        self.active_key = None;
+        self.visible_key = None;
+        self.row_bounds.borrow_mut().take();
+        self.cached = None;
+        self.timer = Task::ready(());
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct SessionPreviewCacheKey {
+    row_key: String,
+    title: SharedString,
+    match_snippet: Option<SharedString>,
+    tail_len: usize,
+    edited_len: usize,
+    content_indexed: bool,
+    bg: Hsla,
+}
 const HOVER_PREVIEW_MARGIN: Pixels = px(8.);
 const HOVER_PREVIEW_GAP: Pixels = px(10.);
 const HOVER_PREVIEW_WIDTH: Pixels = px(340.);
@@ -72,6 +117,14 @@ fn normalize_session_path(path: &Path, is_remote: bool) -> PathBuf {
     } else {
         let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         crate::paths::simplified(&canonical)
+    }
+}
+
+pub(super) fn session_row_key(summary: &AgentSessionSummary) -> String {
+    if !summary.id.trim().is_empty() {
+        summary.id.clone()
+    } else {
+        summary.path.to_string_lossy().into_owned()
     }
 }
 
@@ -123,6 +176,26 @@ pub(super) fn format_session_meta_text(summary: &AgentSessionSummary, now_secs: 
 }
 
 impl Workspace {
+    pub(super) fn is_agent_session_starred(&self, summary: &AgentSessionSummary) -> bool {
+        let key = session_row_key(summary);
+        self.session.agent_starred_sessions.contains(&key)
+            || (!summary.id.trim().is_empty()
+                && summary
+                    .path
+                    .to_str()
+                    .is_some_and(|p| self.session.agent_starred_sessions.contains(p)))
+    }
+
+    pub(super) fn toggle_agent_session_star(&mut self, row_key: String, cx: &mut Context<Self>) {
+        if !self.session.agent_starred_sessions.remove(&row_key) {
+            self.session.agent_starred_sessions.insert(row_key);
+        }
+        self.window_session.session_revision += 1;
+        self.sync_session_picker_selection(cx);
+        self.sync_session_manager_selection(cx);
+        cx.notify();
+    }
+
     pub(super) fn session_display_title(&self, summary: &AgentSessionSummary) -> String {
         self.session
             .agent_session_titles
@@ -365,6 +438,9 @@ impl Workspace {
             }
         }
 
+        current_project.sort_by_key(|item| !self.is_agent_session_starred(&item.summary));
+        other_projects.sort_by_key(|item| !self.is_agent_session_starred(&item.summary));
+
         (current_project, other_projects)
     }
 
@@ -374,6 +450,60 @@ impl Workspace {
     ) -> (Vec<PartitionedSession>, Vec<PartitionedSession>) {
         let query = self.agent_panel.session_filter.read(cx).value().to_string();
         self.partitioned_sessions_for_query(&query)
+    }
+
+    pub(super) fn is_current_session_summary(&self, summary: &AgentSessionSummary) -> bool {
+        let active_session_file = self.agent_panel.snapshot.session_file.as_deref();
+        let active_session_id = self
+            .agent_panel
+            .snapshot
+            .session_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty());
+        let active_session_key = self.agent_panel.active_session_key.as_deref();
+        active_session_file.is_some_and(|p| p == summary.path.as_path())
+            || active_session_key.is_some_and(|p| p == summary.path.as_path())
+            || active_session_id.is_some_and(|id| id == summary.id)
+    }
+
+    pub(super) fn current_session_index_in(
+        &self,
+        displayed: &[PartitionedSession],
+    ) -> Option<usize> {
+        displayed
+            .iter()
+            .position(|item| self.is_current_session_summary(&item.summary))
+    }
+
+    pub(super) fn sync_session_picker_selection(&mut self, cx: &App) {
+        let query = self.agent_panel.session_filter.read(cx).value().to_string();
+        let (mut current_project, other_projects) = self.partitioned_sessions_for_query(&query);
+        if self.agent_panel.sessions_show_all_projects && !other_projects.is_empty() {
+            current_project.extend(other_projects);
+        }
+        let displayed = current_project;
+        if displayed.is_empty() {
+            self.agent_panel.session_picker_selected = None;
+            return;
+        }
+        if let Some(pinned) = &self.agent_panel.session_picker_pinned_key {
+            self.agent_panel.session_picker_selected = displayed
+                .iter()
+                .position(|item| session_row_key(&item.summary) == *pinned)
+                .or_else(|| {
+                    self.agent_panel
+                        .session_picker_selected
+                        .map(|idx| idx.min(displayed.len() - 1))
+                });
+        } else if query.trim().is_empty() {
+            self.agent_panel.session_picker_selected = self.current_session_index_in(&displayed);
+        } else {
+            self.agent_panel.session_picker_selected = self
+                .agent_panel
+                .session_picker_selected
+                .map(|idx| idx.min(displayed.len() - 1))
+                .or(Some(0));
+        }
     }
 
     fn visible_agent_sessions(&self, cx: &App) -> Vec<PartitionedSession> {
@@ -400,23 +530,39 @@ impl Workspace {
         let show_all = self.agent_panel.sessions_show_all_projects && has_other_projects;
         window.prevent_default();
         cx.stop_propagation();
-        let count = if show_all {
-            current_count + other_projects.len()
-        } else {
-            current_count
-        };
+        let mut displayed = current_project;
+        if show_all {
+            displayed.extend(other_projects);
+        }
+        let count = displayed.len();
         if count == 0 {
             return;
         }
-        let current = self.agent_panel.session_picker_selected.min(count - 1);
-        let next = if delta >= 0 {
-            (current + 1) % count
-        } else if current == 0 {
-            count - 1
-        } else {
-            current - 1
+        let next = match self.agent_panel.session_picker_selected {
+            None => {
+                if delta >= 0 {
+                    0
+                } else {
+                    count - 1
+                }
+            }
+            Some(current) => {
+                let current = current.min(count - 1);
+                if delta >= 0 {
+                    (current + 1) % count
+                } else if current == 0 {
+                    count - 1
+                } else {
+                    current - 1
+                }
+            }
         };
-        self.agent_panel.session_picker_selected = next;
+        self.agent_panel.session_picker_selected = Some(next);
+        let row_key = displayed
+            .get(next)
+            .map(|item| session_row_key(&item.summary));
+        self.agent_panel.session_picker_pinned_key = row_key.clone();
+        self.schedule_session_picker_keyboard_preview(row_key, cx);
         let scroll_idx = if show_all && has_other_projects && next >= current_count {
             next + 1
         } else {
@@ -431,19 +577,47 @@ impl Workspace {
         cx.notify();
     }
 
+    fn schedule_session_picker_keyboard_preview(
+        &mut self,
+        row_key: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let preview = &mut self.agent_panel.session_picker_keyboard_preview;
+        preview.active_key = row_key.clone();
+        preview.visible_key = None;
+        preview.row_bounds.borrow_mut().take();
+        let Some(target_key) = row_key else {
+            preview.cached = None;
+            preview.timer = Task::ready(());
+            return;
+        };
+        preview.timer = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(SESSION_PICKER_KEYBOARD_PREVIEW_DELAY)
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let preview = &mut this.agent_panel.session_picker_keyboard_preview;
+                if this.agent_panel.session_picker_open
+                    && preview.active_key.as_deref() == Some(target_key.as_str())
+                {
+                    preview.visible_key = Some(target_key);
+                    cx.notify();
+                }
+            });
+        });
+    }
+
     pub(super) fn render_agent_session_picker(
-        &self,
+        &mut self,
         workspace: WeakEntity<Self>,
         popup: WeakEntity<PopoverState>,
         window: &Window,
-        cx: &App,
+        cx: &mut Context<Self>,
         colors: Palette,
     ) -> AnyElement {
         let show_worktree_badge = self.agent_panel.picker_worktree_count > 1;
         let active_profile = self.active_agent_profile();
         let is_remote = self.repository.as_ref().is_some_and(|r| r.ssh.is_some());
-        let active_session_file = self.agent_panel.snapshot.session_file.as_deref();
-        let active_session_id = self.agent_panel.snapshot.session_id.as_deref();
         let active_running = self.agent_panel.is_streaming_or_active();
         let active_attention = self.agent_panel.needs_attention();
         let now_secs = git_time::unix_now();
@@ -468,7 +642,8 @@ impl Workspace {
         let selected_idx = self
             .agent_panel
             .session_picker_selected
-            .min(displayed.len().saturating_sub(1));
+            .filter(|_| !displayed.is_empty())
+            .map(|idx| idx.min(displayed.len() - 1));
 
         let move_down_ws = workspace.clone();
         let move_up_ws = workspace.clone();
@@ -485,10 +660,30 @@ impl Workspace {
         let scroll_canvas_ws = workspace.clone();
         let scroll_wheel_ws = workspace.clone();
 
-        let render_row = |idx: usize, item: PartitionedSession| {
+        let keyboard_active_key = self
+            .agent_panel
+            .session_picker_keyboard_preview
+            .active_key
+            .clone();
+        let keyboard_visible_key = self
+            .agent_panel
+            .session_picker_keyboard_preview
+            .visible_key
+            .clone();
+        let keyboard_bounds_cell = self
+            .agent_panel
+            .session_picker_keyboard_preview
+            .row_bounds
+            .clone();
+        let mut keyboard_preview_payload: Option<(String, SessionHoverPreviewContent)> = None;
+
+        let mut render_row = |idx: usize, item: PartitionedSession| {
             let summary = &item.summary;
-            let is_current = active_session_file.is_some_and(|p| p == summary.path.as_path())
-                || active_session_id.is_some_and(|id| id == summary.id);
+            let row_key = session_row_key(summary);
+            let is_starred = self.is_agent_session_starred(summary);
+            let star_key = row_key.clone();
+            let star_sid = summary.id.clone();
+            let is_current = self.is_current_session_summary(summary);
             let bg_status = (!is_current)
                 .then(|| self.background_session_status(&active_profile.id, summary))
                 .flatten();
@@ -522,6 +717,7 @@ impl Workspace {
                 .is_some_and(|(p, exp)| *p == del_path && *exp > Instant::now());
             let path = summary.path.clone();
             let session_id = summary.id.clone();
+            let badge_sid = summary.id.clone();
             let title = self.session_display_title(summary);
             let worktree_badge = (!item.is_other_project && show_worktree_badge).then(|| {
                 let label = if item.is_main_worktree {
@@ -547,12 +743,20 @@ impl Workspace {
                 content_indexed: item.content_indexed,
             };
 
-            let is_selected = idx == selected_idx;
-            let group_id = SharedString::from(format!("agent-session-row-group:{idx}"));
+            let is_selected = selected_idx == Some(idx);
+            let track_keyboard_bounds =
+                is_selected && keyboard_active_key.as_deref() == Some(row_key.as_str());
+            if is_selected && keyboard_visible_key.as_deref() == Some(row_key.as_str()) {
+                keyboard_preview_payload = Some((row_key.clone(), preview_content.clone()));
+            }
+            let group_id = SharedString::from(format!("agent-session-row-group:{row_key}"));
             let row_ws = workspace.clone();
+            let hover_ws = workspace.clone();
             let row_popup = popup.clone();
+            let bounds_cell = keyboard_bounds_cell.clone();
+            let prepaint_key = row_key.clone();
             let row = h_flex()
-                .id(SharedString::from(format!("agent-session-row:{idx}")))
+                .id(SharedString::from(format!("agent-session-row:{row_key}")))
                 .debug_selector(move || format!("agent-session-row:{session_id}"))
                 .group(group_id.clone())
                 .w_full()
@@ -567,6 +771,11 @@ impl Workspace {
                     row.bg(colors.current_bg())
                 })
                 .when(!is_selected, |row| row.hover(|s| s.bg(colors.hover)))
+                .when(track_keyboard_bounds, |row| {
+                    row.on_prepaint(move |bounds, _, _| {
+                        *bounds_cell.borrow_mut() = Some((prepaint_key.clone(), bounds));
+                    })
+                })
                 .on_click(move |_, window, cx| {
                     _ = row_ws.update(cx, |this, cx| {
                         this.switch_agent_session(path.clone(), window, cx);
@@ -608,15 +817,22 @@ impl Workspace {
                                     row.child(
                                         h_flex()
                                             .flex_shrink_0()
+                                            .h(px(16.))
+                                            .items_center()
                                             .gap_1()
                                             .px_1p5()
-                                            .py(px(1.))
-                                            .rounded(px(5.))
+                                            .rounded(px(4.))
                                             .bg(colors.soft)
                                             .text_size(micro_size)
                                             .text_color(colors.muted)
                                             .child(icon(IconName::Folder, colors.muted, 10.))
-                                            .child(div().max_w(px(100.)).truncate().child(folder)),
+                                            .child(
+                                                div()
+                                                    .max_w(px(100.))
+                                                    .line_height(relative(1.0))
+                                                    .truncate()
+                                                    .child(folder),
+                                            ),
                                     )
                                 })
                                 .when_some(worktree_badge, |row, (is_main, label)| {
@@ -627,18 +843,26 @@ impl Workspace {
                                     };
                                     row.child(
                                         h_flex()
+                                            .debug_selector(move || {
+                                                format!("agent-session-worktree-badge:{badge_sid}")
+                                            })
                                             .flex_shrink_0()
+                                            .h(px(16.))
+                                            .items_center()
                                             .gap_1()
                                             .px_1p5()
-                                            .py(px(1.))
-                                            .rounded(px(5.))
+                                            .rounded(px(4.))
                                             .bg(colors.soft)
                                             .text_size(micro_size)
                                             .text_color(colors.muted)
                                             .child(icon(badge_icon, colors.muted, 10.))
                                             .when(!label.is_empty(), |b| {
                                                 b.child(
-                                                    div().max_w(px(90.)).truncate().child(label),
+                                                    div()
+                                                        .max_w(px(90.))
+                                                        .line_height(relative(1.0))
+                                                        .truncate()
+                                                        .child(label),
                                                 )
                                             }),
                                     )
@@ -669,12 +893,67 @@ impl Workspace {
                                         .text_color(colors.muted)
                                         .child(meta_text),
                                 )
+                                .child({
+                                    let star_ws = workspace.clone();
+                                    let star_label = if is_starred {
+                                        t!("agent.unstar_session")
+                                    } else {
+                                        t!("agent.star_session")
+                                    };
+                                    let star_fg = if is_starred {
+                                        colors.warning
+                                    } else {
+                                        colors.muted
+                                    };
+                                    compact_icon_button(
+                                        SharedString::from(format!("agent-session-star:{row_key}")),
+                                        IconName::Star,
+                                        star_label,
+                                    )
+                                    .debug_selector(move || {
+                                        format!("agent-session-star:{star_sid}")
+                                    })
+                                    .size(px(18.))
+                                    .flex_shrink_0()
+                                    .custom(
+                                        ButtonCustomVariant::new(cx)
+                                            .foreground(star_fg)
+                                            .hover(if is_starred {
+                                                colors.warning.alpha(0.14)
+                                            } else {
+                                                colors.hover
+                                            })
+                                            .active(if is_starred {
+                                                colors.warning.alpha(0.22)
+                                            } else {
+                                                colors.soft
+                                            }),
+                                    )
+                                    .when(!is_starred, |b| {
+                                        b.opacity(0.0)
+                                            .group_hover(group_id.clone(), |b| b.opacity(0.85))
+                                    })
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            cx.stop_propagation();
+                                            _ = star_ws.update(cx, |this, cx| {
+                                                this.toggle_agent_session_star(
+                                                    star_key.clone(),
+                                                    cx,
+                                                );
+                                            });
+                                        },
+                                    )
+                                })
                                 .when(can_delete, |row| {
                                     let del_ws = workspace.clone();
                                     if is_confirm_delete {
                                         row.child(
                                             action_button(SharedString::from(format!(
-                                                "agent-session-delete-confirm:{idx}"
+                                                "agent-session-delete-confirm:{row_key}"
                                             )))
                                             .debug_selector(move || {
                                                 format!("agent-session-delete-confirm:{idx}")
@@ -703,7 +982,7 @@ impl Workspace {
                                         row.child(
                                             compact_icon_button(
                                                 SharedString::from(format!(
-                                                    "agent-session-delete:{idx}"
+                                                    "agent-session-delete:{row_key}"
                                                 )),
                                                 IconName::Trash,
                                                 t!("agent.delete_session"),
@@ -741,7 +1020,24 @@ impl Workspace {
                                 }),
                         ),
                 );
-            attach_session_hover_preview(row, colors, move || preview_content.clone())
+            let row = attach_session_hover_preview(row, colors, move || preview_content.clone());
+            div()
+                .id(SharedString::from(format!(
+                    "agent-session-row-hover:{row_key}"
+                )))
+                .w_full()
+                .on_hover(move |hovered, _, cx| {
+                    if *hovered {
+                        _ = hover_ws.update(cx, |this, cx| {
+                            let preview = &mut this.agent_panel.session_picker_keyboard_preview;
+                            if preview.active_key.is_some() || preview.visible_key.is_some() {
+                                preview.clear();
+                                cx.notify();
+                            }
+                        });
+                    }
+                })
+                .child(row)
         };
 
         let mut list_children: Vec<AnyElement> = Vec::new();
@@ -765,6 +1061,59 @@ impl Workspace {
             list_children.push(render_row(idx, item).into_any_element());
         }
         let has_rows = !list_children.is_empty();
+
+        let keyboard_preview_element = keyboard_preview_payload.and_then(|(row_key, content)| {
+            let bounds = self
+                .agent_panel
+                .session_picker_keyboard_preview
+                .row_bounds
+                .borrow()
+                .as_ref()
+                .filter(|(key, _)| key == &row_key)
+                .map(|(_, bounds)| *bounds)?;
+            let (placement, width, target, corner, position) =
+                compute_session_preview_layout(bounds, window)?;
+            let cache_key = SessionPreviewCacheKey {
+                row_key,
+                title: content.title.clone(),
+                match_snippet: content.match_snippet.clone(),
+                tail_len: content.tail_messages.len(),
+                edited_len: content.edited_files.len(),
+                content_indexed: content.content_indexed,
+                bg: colors.bg,
+            };
+            let view = if let Some((existing_key, existing_view)) = self
+                .agent_panel
+                .session_picker_keyboard_preview
+                .cached
+                .as_ref()
+                && existing_key == &cache_key
+            {
+                let view = existing_view.clone();
+                view.update(cx, |preview, _| {
+                    preview.placement = placement;
+                    preview.width = width;
+                    preview.target = target;
+                });
+                view
+            } else {
+                let view =
+                    build_session_hover_preview(content, colors, placement, width, target, cx);
+                self.agent_panel.session_picker_keyboard_preview.cached =
+                    Some((cache_key, view.clone()));
+                view
+            };
+            Some(
+                deferred(
+                    anchored()
+                        .position(position)
+                        .anchor(corner)
+                        .snap_to_window_with_margin(HOVER_PREVIEW_MARGIN)
+                        .child(view),
+                )
+                .with_priority(1),
+            )
+        });
 
         let nav_down_ws = workspace.clone();
         let nav_up_ws = workspace.clone();
@@ -820,11 +1169,11 @@ impl Workspace {
                 let switched = enter_ws
                     .update(cx, |this, cx| {
                         let visible = this.visible_agent_sessions(cx);
-                        let idx = this
+                        let item = this
                             .agent_panel
                             .session_picker_selected
-                            .min(visible.len().saturating_sub(1));
-                        if let Some(item) = visible.get(idx) {
+                            .and_then(|idx| visible.get(idx));
+                        if let Some(item) = item {
                             let path = item.summary.path.clone();
                             window.prevent_default();
                             cx.stop_propagation();
@@ -917,8 +1266,9 @@ impl Workspace {
                                 .on_click(move |_, _, cx| {
                                     _ = this_proj_ws.update(cx, |this, cx| {
                                         this.agent_panel.sessions_show_all_projects = false;
-                                        this.agent_panel.session_picker_selected = 0;
+                                        this.agent_panel.session_picker_pinned_key = None;
                                         this.agent_panel.sessions_auto_load_pages = 0;
+                                        this.sync_session_picker_selection(cx);
                                         this.maybe_auto_load_more_agent_sessions(cx);
                                         cx.notify();
                                     });
@@ -935,8 +1285,9 @@ impl Workspace {
                                 .on_click(move |_, _, cx| {
                                     _ = all_proj_ws.update(cx, |this, cx| {
                                         this.agent_panel.sessions_show_all_projects = true;
-                                        this.agent_panel.session_picker_selected = 0;
+                                        this.agent_panel.session_picker_pinned_key = None;
                                         this.agent_panel.sessions_auto_load_pages = 0;
+                                        this.sync_session_picker_selection(cx);
                                         this.maybe_auto_load_more_agent_sessions(cx);
                                         this.trigger_local_pi_all_projects_index(cx);
                                         cx.notify();
@@ -1102,8 +1453,94 @@ impl Workspace {
                     })
                     .child(pane_scrollbar(&self.agent_panel.session_picker_scroll)),
             )
+            .when_some(keyboard_preview_element, |picker, preview| {
+                picker.child(preview)
+            })
             .into_any_element()
     }
+}
+
+#[derive(Clone)]
+pub(super) struct PopoverMarkdownStyle {
+    pub(super) style: TextViewStyle,
+    pub(super) inline_code: StyleRefinement,
+}
+
+/// Shared translucent Markdown style for session popovers, modeled on LSP hover docs.
+pub(super) fn popover_markdown_style(body_size: Pixels, cx: &App) -> PopoverMarkdownStyle {
+    let theme = cx.theme();
+    let colors = Palette::for_mode(theme.mode);
+    let dark = theme.is_dark();
+    let code_font = crate::workspace::ui_code_font(cx);
+    let code_size = (body_size - px(0.5)).max(px(10.5));
+    let rem_size = f32::from(theme.font_size).max(1.0);
+    let paragraph_gap = rems(0.35 * f32::from(body_size) / rem_size);
+    let inline_code_bg = colors.ink.opacity(if dark { 0.09 } else { 0.06 });
+
+    let mut inline_code = StyleRefinement::default()
+        .bg(inline_code_bg)
+        .border_0()
+        .rounded(px(3.))
+        .px(px(3.))
+        .font_family(code_font.clone());
+    inline_code.text.font_size = Some(code_size.into());
+
+    let code_block = StyleRefinement::default()
+        .bg(theme.transparent)
+        .border_0()
+        .p_0()
+        .whitespace_normal()
+        .text_size(code_size)
+        .line_height(relative(1.5))
+        .font_family(code_font);
+
+    let style = TextViewStyle {
+        heading_base_font_size: body_size,
+        highlight_theme: theme.highlight_theme.clone(),
+        inline_code: HighlightStyle {
+            background_color: Some(inline_code_bg),
+            ..HighlightStyle::default()
+        },
+        is_dark: dark,
+        ..TextViewStyle::default()
+    }
+    .paragraph_gap(paragraph_gap)
+    .rule_spacing(px(6.))
+    .heading_top_gap(px(8.))
+    .heading_bottom_gap(px(0.))
+    .heading_font_size(|level, base| match level {
+        1..=3 => base * 1.04,
+        4 => base * 0.96,
+        _ => base * 0.9,
+    })
+    .table(StyleRefinement::default().rounded(px(6.)))
+    .table_head(
+        StyleRefinement::default()
+            .bg(colors.hover.opacity(0.32))
+            .text_color(colors.ink),
+    )
+    .table_cell(StyleRefinement::default().border_color(colors.border.opacity(0.28)))
+    .code_block(code_block);
+
+    PopoverMarkdownStyle { style, inline_code }
+}
+
+pub(super) fn render_popover_markdown(
+    state: &Entity<TextViewState>,
+    body_size: Pixels,
+    selectable: bool,
+    popover_style: &PopoverMarkdownStyle,
+    cx: &App,
+) -> TextView {
+    let theme = cx.theme();
+    TextView::new(state)
+        .style(popover_style.style.clone())
+        .font_family(theme.font_family.clone())
+        .text_size(body_size)
+        .line_height(relative(1.5))
+        .inline_code_style(popover_style.inline_code.clone())
+        .code_block_actions(|_, _, _| div().into_any_element())
+        .selectable(selectable)
 }
 
 #[derive(Clone)]
@@ -1116,50 +1553,90 @@ struct SessionHoverPreviewContent {
     content_indexed: bool,
 }
 
+fn compute_session_preview_layout(
+    row: Bounds<Pixels>,
+    window: &Window,
+) -> Option<(Placement, Pixels, Point<Pixels>, Anchor, Point<Pixels>)> {
+    let viewport = Positioner::viewport_bounds(window, HOVER_PREVIEW_MARGIN);
+    if viewport.size.height < px(160.) {
+        return None;
+    }
+    let left_width =
+        (row.left() - viewport.left() - HOVER_PREVIEW_GAP - px(1.)).min(HOVER_PREVIEW_WIDTH);
+    let right_width =
+        (viewport.right() - row.right() - HOVER_PREVIEW_GAP - px(1.)).min(HOVER_PREVIEW_WIDTH);
+
+    if left_width >= px(220.) {
+        let target = point(
+            row.left(),
+            row.top() + HOVER_PREVIEW_ARROW_INSET.min(row.size.height * 0.5),
+        );
+        let pos = point(target.x - HOVER_PREVIEW_GAP, row.top() - px(4.));
+        Some((Placement::Left, left_width, target, Anchor::TopRight, pos))
+    } else if right_width >= px(200.) {
+        let target = point(
+            row.right(),
+            row.top() + HOVER_PREVIEW_ARROW_INSET.min(row.size.height * 0.5),
+        );
+        let pos = point(target.x + HOVER_PREVIEW_GAP, row.top() - px(4.));
+        Some((Placement::Right, right_width, target, Anchor::TopLeft, pos))
+    } else {
+        None
+    }
+}
+
+fn build_session_hover_preview(
+    content: SessionHoverPreviewContent,
+    colors: Palette,
+    placement: Placement,
+    width: Pixels,
+    target: Point<Pixels>,
+    cx: &mut App,
+) -> Entity<SessionHoverPreview> {
+    cx.new(|cx| {
+        let total = content.tail_messages.len();
+        let tail_start = total.saturating_sub(4);
+        let tail_views = content.tail_messages[tail_start..]
+            .iter()
+            .map(|msg| {
+                let weak = cx.weak_entity();
+                cx.new(|cx| {
+                    crate::docs::build_panel_text_view(
+                        msg.text.clone(),
+                        move |cx| {
+                            let _ = weak.update(cx, |_, cx| cx.notify());
+                        },
+                        None,
+                        cx,
+                    )
+                    .0
+                })
+            })
+            .collect();
+        SessionHoverPreview {
+            content,
+            tail_views,
+            colors,
+            placement,
+            width,
+            target,
+        }
+    })
+}
+
 fn attach_session_hover_preview(
     row: Stateful<Div>,
     colors: Palette,
     content: impl Fn() -> SessionHoverPreviewContent + 'static,
 ) -> Stateful<Div> {
     row.managed_tooltip_request(true, move |row, window, _| {
-        let viewport = Positioner::viewport_bounds(window, HOVER_PREVIEW_MARGIN);
-        if viewport.size.height < px(160.) {
-            return None;
-        }
-        let left_width =
-            (row.left() - viewport.left() - HOVER_PREVIEW_GAP - px(1.)).min(HOVER_PREVIEW_WIDTH);
-        let right_width =
-            (viewport.right() - row.right() - HOVER_PREVIEW_GAP - px(1.)).min(HOVER_PREVIEW_WIDTH);
-
-        let (placement, width, target, corner, position) = if left_width >= px(220.) {
-            let target = point(
-                row.left(),
-                row.top() + HOVER_PREVIEW_ARROW_INSET.min(row.size.height * 0.5),
-            );
-            let pos = point(target.x - HOVER_PREVIEW_GAP, row.top() - px(4.));
-            (Placement::Left, left_width, target, Anchor::TopRight, pos)
-        } else if right_width >= px(200.) {
-            let target = point(
-                row.right(),
-                row.top() + HOVER_PREVIEW_ARROW_INSET.min(row.size.height * 0.5),
-            );
-            let pos = point(target.x + HOVER_PREVIEW_GAP, row.top() - px(4.));
-            (Placement::Right, right_width, target, Anchor::TopLeft, pos)
-        } else {
-            return None;
-        };
-
+        let (placement, width, target, corner, position) =
+            compute_session_preview_layout(row, window)?;
         let content = content();
         Some(
             TooltipRequest::new(row, move |_, cx| {
-                cx.new(|_| SessionHoverPreview {
-                    content: content.clone(),
-                    colors,
-                    placement,
-                    width,
-                    target,
-                })
-                .into()
+                build_session_hover_preview(content.clone(), colors, placement, width, target, cx)
+                    .into()
             })
             .with_positioner(move || {
                 Positioner::corner(corner, position).margin(HOVER_PREVIEW_MARGIN)
@@ -1171,6 +1648,7 @@ fn attach_session_hover_preview(
 
 struct SessionHoverPreview {
     content: SessionHoverPreviewContent,
+    tail_views: Vec<Entity<TextViewState>>,
     colors: Palette,
     placement: Placement,
     width: Pixels,
@@ -1183,6 +1661,7 @@ impl Render for SessionHoverPreview {
         let body_size = cx.theme().font_size;
         let small_size = (body_size - px(1.)).max(px(11.));
         let micro_size = (body_size - px(2.)).max(px(10.5));
+        let md_style = popover_markdown_style(small_size, cx);
 
         let total = self.content.tail_messages.len();
         let tail_start = total.saturating_sub(4);
@@ -1245,10 +1724,10 @@ impl Render for SessionHoverPreview {
                         .w_full()
                         .px_2()
                         .py_1()
-                        .rounded(px(5.))
-                        .bg(colors.accent.opacity(0.10))
+                        .rounded(px(6.))
+                        .bg(colors.accent.opacity(0.08))
                         .border_1()
-                        .border_color(colors.accent.opacity(0.25))
+                        .border_color(colors.accent.opacity(0.22))
                         .gap(px(2.))
                         .child(
                             div()
@@ -1287,12 +1766,19 @@ impl Render for SessionHoverPreview {
                                     (t!("agent.preview_role_summary"), colors.warning)
                                 }
                             };
+                            let view = self.tail_views.get(i);
                             v_flex()
                                 .w_full()
                                 .px_2()
-                                .py_1()
-                                .rounded(px(5.))
-                                .bg(colors.soft.opacity(0.65))
+                                .py_1p5()
+                                .rounded(px(6.))
+                                .bg(colors.soft.opacity(if is_last { 0.34 } else { 0.20 }))
+                                .border_1()
+                                .border_color(colors.border.opacity(if is_last {
+                                    0.32
+                                } else {
+                                    0.18
+                                }))
                                 .gap(px(2.))
                                 .child(
                                     div()
@@ -1304,12 +1790,20 @@ impl Render for SessionHoverPreview {
                                 .child(
                                     div()
                                         .w_full()
+                                        .min_w_0()
+                                        .max_h(if is_last { px(78.) } else { px(38.) })
+                                        .overflow_hidden()
                                         .text_size(small_size)
-                                        .line_height(px(16.))
-                                        .line_clamp(if is_last { 4 } else { 2 })
-                                        .text_ellipsis()
                                         .text_color(colors.ink)
-                                        .child(msg.text.clone()),
+                                        .map(|el| {
+                                            if let Some(state) = view {
+                                                el.child(render_popover_markdown(
+                                                    state, small_size, false, &md_style, cx,
+                                                ))
+                                            } else {
+                                                el.child(msg.text.clone())
+                                            }
+                                        }),
                                 )
                         })),
                 )
