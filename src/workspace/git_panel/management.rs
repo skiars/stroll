@@ -2645,9 +2645,7 @@ impl ManagementDialog {
             }
             _ => None,
         };
-        let label = if self.pending {
-            t!("git.management_running")
-        } else if matches!(form, Form::Tree(_)) {
+        let label = if matches!(form, Form::Tree(_)) {
             t!("git.worktree_create")
         } else if let Form::CleanBranches(clean) = form {
             let count = clean.selected_count();
@@ -3019,9 +3017,6 @@ impl Render for ManagementDialog {
             .when_some(self.error.as_ref(), |body, error| {
                 body.child(message(error.clone(), colors.danger))
             })
-            .when(self.loading, |body| {
-                body.child(message(t!("git.management_loading"), colors.muted))
-            })
             .when_some(form, |body, form| {
                 body.child(self.form_body(form, colors, viewport_height, window, cx))
             })
@@ -3221,7 +3216,7 @@ impl Render for UpstreamDialog {
                 }
             }
             Some(Err(error)) => content = content.child(message(error.clone(), colors.danger)),
-            None => content = content.child(message(t!("git.management_loading"), colors.muted)),
+            None => {}
         }
         content.max_h(px(350.)).overflow_y_scroll()
     }

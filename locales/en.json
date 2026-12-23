@@ -735,8 +735,6 @@
   "git.management_changed": "The Git state changed. Refresh and try again.",
   "git.management_finished": "Git operation completed",
   "git.management_failed": "The operation couldn't be completed. Check the repository and try again.",
-  "git.management_loading": "Loading Git information…",
-  "git.management_running": "Running Git operation…",
   "git.management_unavailable": "Couldn't load worktrees, branches, or remotes. Refresh and try again.",
   "git.missing_worktree": "Directory unavailable",
   "git.new_worktree": "New worktree",

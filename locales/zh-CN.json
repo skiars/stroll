@@ -735,8 +735,6 @@
   "git.management_changed": "Git 状态已变化，请刷新后重试。",
   "git.management_finished": "已完成 Git 操作",
   "git.management_failed": "操作未完成。请检查仓库状态后重试。",
-  "git.management_loading": "正在读取 Git 信息…",
-  "git.management_running": "正在执行 Git 操作…",
   "git.management_unavailable": "无法加载工作树、分支或远程。请刷新后重试。",
   "git.missing_worktree": "目录不可用",
   "git.new_worktree": "新建工作树",
