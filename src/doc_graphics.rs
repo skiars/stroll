@@ -559,7 +559,7 @@ impl GraphicPlugin {
                     .on_click(move |_, window, cx| {
                         cx.stop_propagation();
                         cx.write_to_clipboard(ClipboardItem::new_string(raw_source.to_string()));
-                        crate::workspace::toast::info(window, cx, t!("messages.copied"));
+                        crate::workspace::toast::copied(raw_source.as_ref(), window, cx);
                     });
                     let preview_btn =
                         preview_fn
@@ -716,7 +716,7 @@ fn graphic_error(
     .on_click(move |_, window, cx| {
         cx.stop_propagation();
         cx.write_to_clipboard(ClipboardItem::new_string(source_owned.to_string()));
-        crate::workspace::toast::info(window, cx, t!("messages.copied"));
+        crate::workspace::toast::copied(source_owned.as_ref(), window, cx);
     });
 
     let tooltip_text: SharedString = format!(
@@ -744,7 +744,7 @@ fn graphic_error(
     .on_click(move |_, window, cx| {
         cx.stop_propagation();
         cx.write_to_clipboard(ClipboardItem::new_string(error.to_string()));
-        crate::workspace::toast::info(window, cx, t!("messages.copied"));
+        crate::workspace::toast::copied(error.as_ref(), window, cx);
     });
 
     let overlay = h_flex()
@@ -861,7 +861,7 @@ impl MarkdownPlugin for GraphicPlugin {
                 .on_click(move |_, window, cx| {
                     cx.stop_propagation();
                     cx.write_to_clipboard(ClipboardItem::new_string(raw_source.to_string()));
-                    crate::workspace::toast::info(window, cx, t!("messages.copied"));
+                    crate::workspace::toast::copied(raw_source.as_ref(), window, cx);
                 });
                 let overlay = h_flex()
                     .id(("doc-math-overlay", offset))

@@ -588,7 +588,11 @@ impl Workspace {
                 SourcePosition::MarkdownFragment(fragment) => {
                     let offset = docs::fragment_source_offset(&text.to_string(), &fragment);
                     if offset.is_none() {
-                        toast::info(window, cx, t!("docs.fragment_missing", fragment = fragment));
+                        toast::transient_info(
+                            window,
+                            cx,
+                            t!("docs.fragment_missing", fragment = fragment),
+                        );
                     }
                     offset
                 }
@@ -639,7 +643,7 @@ impl Workspace {
                 true
             });
             if !applied {
-                toast::info(window, cx, t!("locator.stale"));
+                toast::transient_info(window, cx, t!("locator.stale"));
             }
         }
         if let Some((index, position, preview)) = replay {

@@ -2819,7 +2819,7 @@ pub(crate) fn code_block_overlay(
             cx.stop_propagation();
             cx.write_to_clipboard(ClipboardItem::new_string(code.to_string()));
             if show_toast {
-                crate::workspace::toast::info(window, cx, t!("messages.copied"));
+                crate::workspace::toast::copied(code.as_ref(), window, cx);
             }
         });
 

@@ -3240,7 +3240,7 @@ impl Workspace {
                             cx.write_to_clipboard(ClipboardItem::new_string(
                                 copy_info_text.clone(),
                             ));
-                            toast::info(window, cx, t!("messages.copied"));
+                            toast::copied(&copy_info_text, window, cx);
                         }),
                     ),
             )

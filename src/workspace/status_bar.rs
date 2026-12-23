@@ -512,7 +512,7 @@ impl Workspace {
             .when_some(click_copy, |el, text| {
                 el.on_click(move |_, window, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-                    toast::info(window, cx, format!("{}: {text}", t!("messages.copied")));
+                    toast::copied(&text, window, cx);
                 })
             })
             .child(file_icon)
@@ -565,11 +565,7 @@ impl Workspace {
                                         cx.write_to_clipboard(ClipboardItem::new_string(
                                             rel.clone(),
                                         ));
-                                        toast::info(
-                                            window,
-                                            cx,
-                                            format!("{}: {rel}", t!("messages.copied")),
-                                        );
+                                        toast::copied(&rel, window, cx);
                                     },
                                 ),
                             );
@@ -584,11 +580,7 @@ impl Workspace {
                                         cx.write_to_clipboard(ClipboardItem::new_string(
                                             abs.clone(),
                                         ));
-                                        toast::info(
-                                            window,
-                                            cx,
-                                            format!("{}: {abs}", t!("messages.copied")),
-                                        );
+                                        toast::copied(&abs, window, cx);
                                     }),
                             );
                         }

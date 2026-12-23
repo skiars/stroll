@@ -13,7 +13,7 @@ pub(super) fn is_image(entry: &ClipboardEntry) -> bool {
 }
 
 pub(super) fn show_paste_hint(window: &mut Window, cx: &mut App) {
-    toast::info(window, cx, t!("workspace.clipboard_image_paste_hint"));
+    toast::transient_info(window, cx, t!("workspace.clipboard_image_paste_hint"));
 }
 
 struct ImagePaste;

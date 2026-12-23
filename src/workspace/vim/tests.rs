@@ -3742,7 +3742,7 @@ fn latest_toast(
             .read(cx)
             .messages
             .read(cx)
-            .latest()
+            .latest_posted()
             .map(|(kind, text)| (kind, text.to_owned()))
     })
 }

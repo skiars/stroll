@@ -961,7 +961,7 @@ impl Workspace {
             return;
         };
         let Some(server) = &file.language_server else {
-            toast::info(window, cx, t!("lsp.format_unavailable"));
+            toast::transient_info(window, cx, t!("lsp.format_unavailable"));
             return;
         };
         let source = ActionSource {
@@ -996,7 +996,7 @@ impl Workspace {
                         }
                         workspace.flush_file_diagnostics(&source.path, cx);
                     }
-                    Ok(None) => toast::info(window, cx, t!("lsp.format_unavailable")),
+                    Ok(None) => toast::transient_info(window, cx, t!("lsp.format_unavailable")),
                     Err(error) => workspace.show_error(
                         error.context(t!("lsp.format_failed").into_owned()),
                         window,

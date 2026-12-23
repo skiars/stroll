@@ -270,6 +270,8 @@ pub(super) struct Messages {
     document_loading: bool,
     copied: Option<u64>,
     copy_feedback: Option<Task<()>>,
+    #[cfg(test)]
+    last_posted: Option<(NotificationType, SharedString)>,
 }
 
 impl Messages {
@@ -317,6 +319,13 @@ impl Messages {
             .map(|entry| (entry.message.kind, entry.message.text.as_ref()))
     }
 
+    #[cfg(test)]
+    pub(in crate::workspace) fn latest_posted(&self) -> Option<(NotificationType, &str)> {
+        self.last_posted
+            .as_ref()
+            .map(|(kind, text)| (*kind, text.as_ref()))
+    }
+
     fn copy_message(&mut self, id: u64, cx: &mut Context<Self>) {
         let Some(entry) = self.entries.iter().find(|entry| entry.id == id) else {
             return;
@@ -355,6 +364,28 @@ impl Messages {
             entry.repeats += 1;
             entry.last_seen = now;
             entry.message.detail = message.detail;
+            self.entries.push_back(entry);
+            return None;
+        }
+        if message.file_failure.is_none()
+            && message.actions.is_empty()
+            && message.key.is_none()
+            && let Some(index) = self.entries.iter().rposition(|entry| {
+                entry.message.file_failure.is_none()
+                    && entry.message.actions.is_empty()
+                    && entry.message.key.is_none()
+                    && std::mem::discriminant(&entry.message.kind)
+                        == std::mem::discriminant(&message.kind)
+                    && entry.message.title == message.title
+                    && entry.message.text == message.text
+                    && entry.message.detail == message.detail
+                    && now.duration_since(entry.last_seen) < REPEAT_INTERVAL
+            })
+        {
+            let mut entry = self.entries.remove(index).unwrap();
+            entry.unread = !self.open;
+            entry.repeats += 1;
+            entry.last_seen = now;
             self.entries.push_back(entry);
             return None;
         }
@@ -414,6 +445,66 @@ impl Messages {
 
 pub(crate) fn info(window: &mut Window, cx: &mut App, text: impl Into<SharedString>) {
     post(Message::new(NotificationType::Info, text), window, cx);
+}
+
+pub(super) fn summary(text: &str, limit: usize) -> String {
+    let mut words = text.split_whitespace();
+    let Some(first) = words.next() else {
+        return String::new();
+    };
+    let mut chars = first
+        .chars()
+        .chain(words.flat_map(|word| std::iter::once(' ').chain(word.chars())))
+        .filter(|ch| !ch.is_control());
+    let mut result: String = chars.by_ref().take(limit).collect();
+    if chars.next().is_some() {
+        result.pop();
+        result.truncate(result.trim_end().len());
+        result.push('…');
+    }
+    result
+}
+
+pub(super) fn transient_info(window: &mut Window, cx: &mut App, text: impl Into<SharedString>) {
+    post(
+        Message::new(NotificationType::Info, text)
+            .occlude_background(false)
+            .without_history(),
+        window,
+        cx,
+    );
+}
+
+pub(crate) fn copied(subject: impl AsRef<str>, window: &mut Window, cx: &mut App) {
+    let preview = summary(subject.as_ref(), 48);
+    let text = if preview.is_empty() {
+        t!("messages.copied").into_owned()
+    } else {
+        format!("{} · {preview}", t!("messages.copied"))
+    };
+    post(
+        Message::new(NotificationType::Info, text)
+            .key("copied".into())
+            .occlude_background(false)
+            .without_history(),
+        window,
+        cx,
+    );
+}
+
+pub(super) fn link_failed(target: impl AsRef<str>, window: &mut Window, cx: &mut App) {
+    let raw = target.as_ref().trim();
+    let preview = summary(raw, 48);
+    let text = if preview.is_empty() {
+        t!("workspace.link_failed").into_owned()
+    } else {
+        format!("{} · {preview}", t!("workspace.link_failed"))
+    };
+    let mut message = Message::new(NotificationType::Warning, text);
+    if !raw.is_empty() && raw != preview {
+        message = message.detail(raw.to_owned());
+    }
+    post(message, window, cx);
 }
 
 pub(super) fn path_and_line_copied(path: &str, window: &mut Window, cx: &mut App) {
@@ -520,6 +611,14 @@ pub(super) fn file_failure(
 pub(super) fn post(message: Message, window: &mut Window, cx: &mut App) {
     let entity = Messages::for_window(window, cx);
     if message.skips_history() {
+        #[cfg(test)]
+        if let Some(entity) = entity.as_ref() {
+            let kind = message.kind;
+            let text = message.text.clone();
+            entity.update(cx, |messages, _| {
+                messages.last_posted = Some((kind, text));
+            });
+        }
         if entity
             .as_ref()
             .is_some_and(|entity| !entity.read(cx).should_show_toast(&message))
@@ -546,6 +645,10 @@ pub(super) fn post(message: Message, window: &mut Window, cx: &mut App) {
     };
     let now = cx.background_executor().now();
     let recorded = entity.update(cx, |messages, cx| {
+        #[cfg(test)]
+        {
+            messages.last_posted = Some((message.kind, message.text.clone()));
+        }
         let recorded = messages.record(message.clone(), now);
         cx.notify();
         recorded
@@ -845,11 +948,14 @@ fn message_row(entry: &Entry, messages: &Entity<Messages>, cx: &App, colors: Pal
                         .items_start()
                         .gap_1()
                         .child(
-                            div()
+                            v_flex()
                                 .flex_1()
                                 .min_w_0()
-                                .text_sm()
-                                .child(entry.message.text.clone()),
+                                .gap_0p5()
+                                .when_some(entry.message.title.clone(), |col, title| {
+                                    col.child(div().text_sm().font_medium().child(title))
+                                })
+                                .child(div().text_sm().child(entry.message.text.clone())),
                         )
                         .child(
                             icon_button(("copy-message", id), copy_icon, copy_label)

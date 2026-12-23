@@ -440,7 +440,7 @@ impl Workspace {
                     self.open_document_source_line(resolved, line, window, cx);
                 }
             }
-            None => toast::warning(window, cx, t!("workspace.link_failed")),
+            None => toast::link_failed(target, window, cx),
         }
     }
 

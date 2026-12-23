@@ -500,7 +500,7 @@ impl Workspace {
         let text = editor.read(cx).text().clone();
         let Some(server) = file.language_server.clone() else {
             if let Some(window) = window {
-                toast::info(window, cx, t!("lean_infoview.no_server"));
+                toast::transient_info(window, cx, t!("lean_infoview.no_server"));
             }
             return;
         };
@@ -1176,7 +1176,7 @@ impl Workspace {
                                 cx,
                             );
                         } else {
-                            toast::info(window, cx, t!("lean_infoview.no_definition"));
+                            toast::transient_info(window, cx, t!("lean_infoview.no_definition"));
                         }
                     }
                     Err(error) => {
@@ -1884,7 +1884,7 @@ impl Workspace {
                                     cx.write_to_clipboard(ClipboardItem::new_string(
                                         copy_text.clone(),
                                     ));
-                                    toast::info(window, cx, t!("messages.copied"));
+                                    toast::copied(&copy_text, window, cx);
                                 }),
                             )
                         }),
@@ -2133,7 +2133,7 @@ impl Workspace {
                                                             copy_text_clip.clone(),
                                                         ),
                                                     );
-                                                    toast::info(window, cx, t!("messages.copied"));
+                                                    toast::copied(&copy_text_clip, window, cx);
                                                 },
                                             ),
                                         )
@@ -2367,7 +2367,7 @@ impl Workspace {
                             )
                             .on_click(move |_, window, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
-                                toast::info(window, cx, t!("messages.copied"));
+                                toast::copied(&copy_text, window, cx);
                             }),
                         )
                     });

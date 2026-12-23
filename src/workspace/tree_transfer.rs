@@ -325,7 +325,7 @@ impl Workspace {
             return;
         }
         if can_import && native_files {
-            toast::info(window, cx, t!("workspace.tree_clipboard_empty"));
+            toast::transient_info(window, cx, t!("workspace.tree_clipboard_empty"));
         }
     }
 

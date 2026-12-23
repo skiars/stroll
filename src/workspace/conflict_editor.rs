@@ -1581,7 +1581,7 @@ impl Workspace {
             ConflictChoice::Auto,
         );
         if edits.is_empty() {
-            toast::info(window, cx, t!("conflict.magic_wand_none"));
+            toast::transient_info(window, cx, t!("conflict.magic_wand_none"));
             return;
         }
         let removed: Vec<usize> = parse

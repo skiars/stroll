@@ -989,7 +989,7 @@ impl Workspace {
                     Err(error) => self.show_error(error, window, cx),
                 }
             }
-            None => toast::info(window, cx, t!("workspace.link_failed")),
+            None => toast::link_failed(target, window, cx),
         }
     }
 
@@ -999,7 +999,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        toast::info(window, cx, t!("docs.fragment_missing", fragment = fragment));
+        toast::transient_info(window, cx, t!("docs.fragment_missing", fragment = fragment));
     }
 }
 

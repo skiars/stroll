@@ -144,7 +144,7 @@ impl Workspace {
                 return;
             };
             let display_path = self.ex_display_path(path);
-            toast::info(window, cx, format!("\"{display_path}\" [readonly]"));
+            toast::transient_info(window, cx, format!("\"{display_path}\" [readonly]"));
             return;
         };
         let display_path = if untitled::is_untitled(&file.path)
@@ -170,7 +170,7 @@ impl Workspace {
         let editor = file.editor.read(cx);
         let text = editor.text();
         if text.len() == 0 {
-            toast::info(
+            toast::transient_info(
                 window,
                 cx,
                 format!("\"{display_path}\"{flags} --No lines in buffer--"),
@@ -182,7 +182,7 @@ impl Workspace {
         let line = caret.line as usize + 1;
         let col = caret.character as usize + 1;
         let percent = (line * 100 / total_lines).min(100);
-        toast::info(
+        toast::transient_info(
             window,
             cx,
             format!(
@@ -624,7 +624,7 @@ impl Workspace {
                         {
                             this.refresh_tree_paths([parent.to_owned()], window, cx);
                         }
-                        toast::info(window, cx, format!("\"{display_target}\" written"));
+                        toast::transient_info(window, cx, format!("\"{display_target}\" written"));
                     }
                     Err(error) => {
                         toast::error(window, cx, format!("{error:#}"));
@@ -915,7 +915,7 @@ impl Workspace {
                 SetOptionOp::FileTypeQuery => {
                     if let Some(file) = self.files.get(&path) {
                         let effective_id = self.effective_language_id(file, cx);
-                        toast::info(window, cx, format!("  filetype={effective_id}"));
+                        toast::transient_info(window, cx, format!("  filetype={effective_id}"));
                     }
                 }
                 SetOptionOp::Wrap(choice) => {
@@ -926,7 +926,11 @@ impl Workspace {
                 }
                 SetOptionOp::WrapQuery => {
                     if let Some(file) = self.files.get(&path) {
-                        toast::info(window, cx, if file.wrap { "  wrap" } else { "nowrap" });
+                        toast::transient_info(
+                            window,
+                            cx,
+                            if file.wrap { "  wrap" } else { "nowrap" },
+                        );
                     }
                 }
                 SetOptionOp::LineNumbers(choice) => {
@@ -940,7 +944,7 @@ impl Workspace {
                 }
                 SetOptionOp::LineNumbersQuery => {
                     if let Some(file) = self.files.get(&path) {
-                        toast::info(
+                        toast::transient_info(
                             window,
                             cx,
                             if file.line_numbers {
@@ -968,13 +972,13 @@ impl Workspace {
                 SetOptionOp::TabStopQuery => {
                     if let Some(file) = self.files.get(&path) {
                         let tab = file.editor.read(cx).tab_settings();
-                        toast::info(window, cx, format!("  tabstop={}", tab.tab_size));
+                        toast::transient_info(window, cx, format!("  tabstop={}", tab.tab_size));
                     }
                 }
                 SetOptionOp::ShiftWidthQuery => {
                     if let Some(file) = self.files.get(&path) {
                         let tab = file.editor.read(cx).tab_settings();
-                        toast::info(window, cx, format!("  shiftwidth={}", tab.tab_size));
+                        toast::transient_info(window, cx, format!("  shiftwidth={}", tab.tab_size));
                     }
                 }
                 SetOptionOp::ExpandTab(choice) => {
@@ -995,7 +999,7 @@ impl Workspace {
                 SetOptionOp::ExpandTabQuery => {
                     if let Some(file) = self.files.get(&path) {
                         let tab = file.editor.read(cx).tab_settings();
-                        toast::info(
+                        toast::transient_info(
                             window,
                             cx,
                             if !tab.hard_tabs {
