@@ -23889,3 +23889,427 @@ fn agent_drafts_are_isolated_per_worktree_in_same_repo() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn agent_panel_collapsed_plan_and_subagents_live_ticker() -> Result<()> {
+    use crate::agent::protocol::{
+        AgentPlanEntry, SubagentCapabilities, SubagentInfo, SubagentState,
+    };
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(&root)?;
+    fs::write(root.join("README.md"), "# Ticker test\n")?;
+    init_git_repo(&root)?;
+
+    let (app, workspace, handle) = setup_workspace(&root, "[lsp]\nenabled = false\n", None)?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    wait(visual, "repo opened", |v| {
+        v.update(|_, cx| workspace.read(cx).repository.is_some())
+    })?;
+
+    let chrome_entity = visual.update(|_, cx| {
+        cx.set_reduce_motion(false);
+        workspace.update(cx, |this, cx| {
+            this.session.agent_open = Some(true);
+            this.agent_panel.snapshot.session_id = Some("root-ticker".into());
+            this.agent_panel.plan_entries = vec![
+                AgentPlanEntry {
+                    content: "Completed setup".into(),
+                    status: "completed".into(),
+                    priority: None,
+                },
+                AgentPlanEntry {
+                    content: "Indexing files".into(),
+                    status: "in_progress".into(),
+                    priority: None,
+                },
+                AgentPlanEntry {
+                    content: "Running lints".into(),
+                    status: "in_progress".into(),
+                    priority: None,
+                },
+                AgentPlanEntry {
+                    content: "Final summary".into(),
+                    status: "pending".into(),
+                    priority: None,
+                },
+            ];
+            this.agent_panel.plan_collapsed = true;
+            cx.notify();
+            this.agent_panel.bottom_chrome_view.clone()
+        })
+    });
+    frame(visual);
+
+    // 1. Plan collapsed with 2 in_progress steps starts ticker timer and shows counter.
+    assert!(visual.debug_bounds("agent-plan-collapsed-status").is_some());
+    assert!(visual.debug_bounds("agent-plan-ticker-counter").is_some());
+    visual.update(|_, cx| {
+        let (key, idx, has_timer, has_transition, hovered) =
+            chrome_entity.read(cx).plan_ticker_state();
+        assert_eq!(key.as_deref(), Some("Indexing files"));
+        assert_eq!(idx, 0);
+        assert!(has_timer, "timer must be armed when 2+ active items rotate");
+        assert!(!has_transition);
+        assert!(!hovered);
+    });
+
+    // Advance past 3.5s -> rotates to item 1 with active transition.
+    visual.executor().advance_clock(Duration::from_millis(3600));
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.draw(cx).clear(cx);
+    });
+    visual.update(|_, cx| {
+        let (key, idx, has_timer, has_transition, _) = chrome_entity.read(cx).plan_ticker_state();
+        assert_eq!(key.as_deref(), Some("Running lints"));
+        assert_eq!(idx, 1);
+        assert!(has_timer);
+        assert!(
+            has_transition,
+            "slide transition should be active right after advance"
+        );
+    });
+
+    // Advance past 220ms -> transition settles cleanly.
+    visual.executor().advance_clock(Duration::from_millis(250));
+    frame(visual);
+    visual.update(|_, cx| {
+        let (_, idx, _, has_transition, _) = chrome_entity.read(cx).plan_ticker_state();
+        assert_eq!(idx, 1);
+        assert!(!has_transition, "transition should settle after 220ms");
+    });
+
+    // 2. Hover pauses rotation and disarms timer.
+    let plan_toggle = visual
+        .debug_bounds("agent-plan-toggle")
+        .expect("plan toggle bounds");
+    visual.simulate_mouse_move(plan_toggle.center(), None, Modifiers::none());
+    frame(visual);
+    visual.update(|_, cx| {
+        let (_, _, has_timer, _, hovered) = chrome_entity.read(cx).plan_ticker_state();
+        assert!(hovered);
+        assert!(!has_timer, "hovering must pause and disarm ticker timer");
+    });
+    visual.executor().advance_clock(Duration::from_millis(4000));
+    frame(visual);
+    visual.update(|_, cx| {
+        let (_, idx, has_timer, _, _) = chrome_entity.read(cx).plan_ticker_state();
+        assert_eq!(idx, 1, "index must not advance while hovered");
+        assert!(!has_timer);
+    });
+
+    // Move mouse away -> resumes timer and advances.
+    visual.simulate_mouse_move(point(px(2.), px(2.)), None, Modifiers::none());
+    frame(visual);
+    visual.update(|_, cx| {
+        let (_, _, has_timer, _, hovered) = chrome_entity.read(cx).plan_ticker_state();
+        assert!(!hovered);
+        assert!(has_timer, "unhovering should re-arm timer");
+    });
+    visual.executor().advance_clock(Duration::from_millis(3600));
+    frame(visual);
+    visual.update(|_, cx| {
+        let (key, idx, _, _, _) = chrome_entity.read(cx).plan_ticker_state();
+        assert_eq!(idx, 0);
+        assert_eq!(key.as_deref(), Some("Indexing files"));
+    });
+
+    // 3. Expanding plan disarms timer completely (zero idle overhead).
+    let plan_toggle = visual.debug_bounds("agent-plan-toggle").unwrap();
+    visual.simulate_click(plan_toggle.center(), Modifiers::none());
+    frame(visual);
+    visual.update(|_, cx| {
+        assert!(!workspace.read(cx).agent_panel.plan_collapsed);
+        let (key, _, has_timer, has_transition, hovered) =
+            chrome_entity.read(cx).plan_ticker_state();
+        assert!(key.is_none());
+        assert!(!has_timer);
+        assert!(!has_transition);
+        assert!(!hovered);
+    });
+
+    // 4. Reduce motion skips transition animation (move cursor off toggle so hover does not pause).
+    visual.simulate_mouse_move(point(px(2.), px(2.)), None, Modifiers::none());
+    visual.update(|_, cx| {
+        cx.set_reduce_motion(true);
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.plan_collapsed = true;
+            cx.notify();
+        });
+    });
+    frame(visual);
+    visual.executor().advance_clock(Duration::from_millis(3600));
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.draw(cx).clear(cx);
+    });
+    visual.update(|_, cx| {
+        let (_, idx, _, has_transition, _) = chrome_entity.read(cx).plan_ticker_state();
+        assert_eq!(idx, 1);
+        assert!(
+            !has_transition,
+            "reduce_motion must skip slide transition animation"
+        );
+        cx.set_reduce_motion(false);
+    });
+
+    // 5. Single in_progress item renders statically without counter or timer.
+    visual.update(|_, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.plan_entries[2].status = "completed".into();
+            cx.notify();
+        });
+    });
+    frame(visual);
+    assert!(visual.debug_bounds("agent-plan-collapsed-status").is_some());
+    assert!(visual.debug_bounds("agent-plan-ticker-counter").is_none());
+    visual.update(|_, cx| {
+        let (_, _, has_timer, _, _) = chrome_entity.read(cx).plan_ticker_state();
+        assert!(!has_timer, "single item must not arm a rotation timer");
+    });
+
+    // 6. All completed hides ticker slot with zero timer.
+    visual.update(|_, cx| {
+        workspace.update(cx, |this, cx| {
+            for entry in &mut this.agent_panel.plan_entries {
+                entry.status = "completed".into();
+            }
+            cx.notify();
+        });
+    });
+    frame(visual);
+    assert!(visual.debug_bounds("agent-plan-collapsed-status").is_none());
+    visual.update(|_, cx| {
+        let (_, _, has_timer, _, _) = chrome_entity.read(cx).plan_ticker_state();
+        assert!(!has_timer);
+    });
+
+    // 7. Failed plan step shows static status with zero timer.
+    visual.update(|_, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.plan_entries[3].status = "failed".into();
+            cx.notify();
+        });
+    });
+    frame(visual);
+    assert!(visual.debug_bounds("agent-plan-collapsed-status").is_some());
+    assert!(visual.debug_bounds("agent-plan-ticker-counter").is_none());
+    visual.update(|_, cx| {
+        let (key, _, has_timer, _, _) = chrome_entity.read(cx).plan_ticker_state();
+        assert_eq!(key.as_deref(), Some("Final summary"));
+        assert!(!has_timer);
+    });
+
+    // 8. Subagents: RequiresAction ordered first, rotates, anti-misclick expands without drill-in.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.apply_agent_event(
+                AgentEvent::SubagentUpdated(SubagentInfo {
+                    session_id: "sub-run".into(),
+                    parent_session_id: "root-ticker".into(),
+                    title: Some("Code Scout".into()),
+                    description: None,
+                    cwd: Some(root.clone()),
+                    state: SubagentState::Running,
+                    capabilities: SubagentCapabilities {
+                        can_cancel: false,
+                        can_prompt: false,
+                    },
+                    model: None,
+                    thinking_level: None,
+                }),
+                window,
+                cx,
+            );
+            this.apply_agent_event(
+                AgentEvent::SubagentUpdated(SubagentInfo {
+                    session_id: "sub-attn".into(),
+                    parent_session_id: "root-ticker".into(),
+                    title: Some("Reviewer".into()),
+                    description: None,
+                    cwd: Some(root.clone()),
+                    state: SubagentState::RequiresAction,
+                    capabilities: SubagentCapabilities {
+                        can_cancel: false,
+                        can_prompt: false,
+                    },
+                    model: None,
+                    thinking_level: None,
+                }),
+                window,
+                cx,
+            );
+            this.apply_agent_event(
+                AgentEvent::SubagentUpdated(SubagentInfo {
+                    session_id: "sub-idle".into(),
+                    parent_session_id: "root-ticker".into(),
+                    title: Some("Archiver".into()),
+                    description: None,
+                    cwd: Some(root.clone()),
+                    state: SubagentState::Idle {
+                        stop_reason: None,
+                        error_message: None,
+                    },
+                    capabilities: SubagentCapabilities {
+                        can_cancel: false,
+                        can_prompt: false,
+                    },
+                    model: None,
+                    thinking_level: None,
+                }),
+                window,
+                cx,
+            );
+            if let Some(sub) = this.agent_panel.subagents.get_mut("sub-run") {
+                sub.latest_activity = Some("Reading thread.rs".into());
+            }
+            if let Some(sub) = this.agent_panel.subagents.get_mut("sub-attn") {
+                sub.latest_activity = Some("Waiting for approval".into());
+            }
+            this.agent_panel.subagents_strip_collapsed = true;
+            cx.notify();
+        });
+    });
+    frame(visual);
+
+    assert!(
+        visual
+            .debug_bounds("agent-subagents-collapsed-status")
+            .is_some()
+    );
+    assert!(
+        visual
+            .debug_bounds("agent-subagents-ticker-counter")
+            .is_some()
+    );
+    visual.update(|_, cx| {
+        let (key, idx, has_timer, _, _) = chrome_entity.read(cx).subagents_ticker_state();
+        assert_eq!(
+            key.as_deref(),
+            Some("sub-attn"),
+            "RequiresAction subagent must take priority first"
+        );
+        assert_eq!(idx, 0);
+        assert!(has_timer);
+    });
+
+    visual.executor().advance_clock(Duration::from_millis(3600));
+    frame(visual);
+    visual.update(|_, cx| {
+        let (key, idx, _, _, _) = chrome_entity.read(cx).subagents_ticker_state();
+        assert_eq!(key.as_deref(), Some("sub-run"));
+        assert_eq!(idx, 1);
+    });
+
+    // Clicking directly on the collapsed ticker area expands the strip (anti-misclick).
+    let ticker_bounds = visual
+        .debug_bounds("agent-subagents-collapsed-status")
+        .expect("subagents collapsed status bounds");
+    visual.simulate_click(ticker_bounds.center(), Modifiers::none());
+    frame(visual);
+    visual.update(|_, cx| {
+        let ws = workspace.read(cx);
+        assert!(
+            !ws.agent_panel.subagents_strip_collapsed,
+            "clicking collapsed ticker must expand strip"
+        );
+        assert!(
+            ws.agent_panel.focused_subagent_id.is_none(),
+            "clicking collapsed ticker must not drill into a subagent"
+        );
+        let (_, _, has_timer, _, _) = chrome_entity.read(cx).subagents_ticker_state();
+        assert!(!has_timer);
+    });
+
+    // All idle healthy -> auto-collapses, hides ticker slot, zero timer.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            for (sid, title) in [("sub-run", "Code Scout"), ("sub-attn", "Reviewer")] {
+                this.apply_agent_event(
+                    AgentEvent::SubagentUpdated(SubagentInfo {
+                        session_id: sid.into(),
+                        parent_session_id: "root-ticker".into(),
+                        title: Some(title.into()),
+                        description: None,
+                        cwd: Some(root.clone()),
+                        state: SubagentState::Idle {
+                            stop_reason: None,
+                            error_message: None,
+                        },
+                        capabilities: SubagentCapabilities {
+                            can_cancel: false,
+                            can_prompt: false,
+                        },
+                        model: None,
+                        thinking_level: None,
+                    }),
+                    window,
+                    cx,
+                );
+            }
+        });
+    });
+    frame(visual);
+    assert!(
+        visual
+            .debug_bounds("agent-subagents-collapsed-status")
+            .is_none()
+    );
+    visual.update(|_, cx| {
+        let (_, _, has_timer, _, _) = chrome_entity.read(cx).subagents_ticker_state();
+        assert!(!has_timer);
+    });
+
+    // Errored idle subagent while collapsed -> static warning slot, zero timer.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.apply_agent_event(
+                AgentEvent::SubagentUpdated(SubagentInfo {
+                    session_id: "sub-run".into(),
+                    parent_session_id: "root-ticker".into(),
+                    title: Some("Code Scout".into()),
+                    description: None,
+                    cwd: Some(root.clone()),
+                    state: SubagentState::Idle {
+                        stop_reason: Some("error".into()),
+                        error_message: Some("boom".into()),
+                    },
+                    capabilities: SubagentCapabilities {
+                        can_cancel: false,
+                        can_prompt: false,
+                    },
+                    model: None,
+                    thinking_level: None,
+                }),
+                window,
+                cx,
+            );
+            this.agent_panel.subagents_strip_collapsed = true;
+            cx.notify();
+        });
+    });
+    frame(visual);
+    assert!(
+        visual
+            .debug_bounds("agent-subagents-collapsed-status")
+            .is_some()
+    );
+    assert!(
+        visual
+            .debug_bounds("agent-subagents-ticker-counter")
+            .is_none()
+    );
+    visual.update(|_, cx| {
+        let (key, _, has_timer, _, _) = chrome_entity.read(cx).subagents_ticker_state();
+        assert_eq!(key.as_deref(), Some("sub-run"));
+        assert!(!has_timer);
+    });
+
+    Ok(())
+}

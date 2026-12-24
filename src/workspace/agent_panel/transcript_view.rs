@@ -39,9 +39,9 @@ use crate::{
 };
 
 use super::{
-    attach_agent_path_hover,
+    append_selection_copy_item, attach_agent_path_hover, mark_agent_context_menu_target,
     search::{AgentSearchState, PlainField, RowSearchHighlights, render_highlighted_text},
-    show_agent_link_context_menu,
+    show_agent_link_context_menu, show_agent_selection_context_menu,
 };
 
 pub(super) const TRANSCRIPT_OVERDRAW: Pixels = px(240.);
@@ -2057,6 +2057,8 @@ impl AgentTranscriptView {
                     let position = event.position();
                     let images = menu_images.clone();
                     let ws = menu_ws.clone();
+                    mark_agent_context_menu_target();
+                    let selected = gpui_base::TextSelection::selected_text(window, cx);
                     window.defer(cx, move |window, cx| {
                         use gpui_component::menu::{PopupMenu, PopupMenuItem};
 
@@ -2160,7 +2162,7 @@ impl AgentTranscriptView {
                             for item in image_items {
                                 menu = menu.item(item);
                             }
-                            menu
+                            append_selection_copy_item(menu, &selected)
                         });
                         if !menu.read(cx).is_empty() {
                             PopupMenu::show_at(menu, position, window, cx);
@@ -4521,7 +4523,10 @@ impl Render for AgentTranscriptView {
                     .partial_scroll(move |_| scroll_list.painted_scroll_offset())
                     .child(scroll_viewport_background(colors.bg))
             })
-            .child(list_el);
+            .child(list_el)
+            .on_mouse_up(MouseButton::Right, |event, window, cx| {
+                show_agent_selection_context_menu(event.position, window, cx);
+            });
 
         v_flex()
             .id("agent-transcript-container")

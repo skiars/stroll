@@ -681,8 +681,32 @@ impl GitPanel {
                             .min_w_0()
                             .font_semibold()
                             .text_size(px(16.))
-                            .when(commit.is_none(), |title| title.truncate())
-                            .child(title),
+                            .when(commit.is_none(), |el| el.truncate().child(title.clone()))
+                            .when_some(commit, |el, commit| {
+                                let oid = SharedString::from(commit.oid.clone());
+                                let short = SharedString::from(commit.short.clone());
+                                let subject = SharedString::from(commit.subject.clone());
+                                let body = SharedString::from(commit.body.clone());
+                                el.child(gpui_base::SelectableText::new(
+                                    (ElementId::from("git-review-subject-text"), oid.clone()),
+                                    title.clone(),
+                                ))
+                                .on_mouse_up(
+                                    MouseButton::Right,
+                                    move |event, window, cx| {
+                                        cx.stop_propagation();
+                                        show_commit_text_context_menu(
+                                            subject.clone(),
+                                            body.clone(),
+                                            oid.clone(),
+                                            short.clone(),
+                                            event.position,
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                )
+                            }),
                     )
                     .when_some(stash, |row, entry| {
                         let apply_selector = entry.selector.clone();
@@ -819,13 +843,34 @@ impl GitPanel {
             .when_some(commit, |panel, commit| {
                 panel
                     .when(!commit.body.is_empty(), |panel| {
-                        panel.child(commit_message(
-                            &commit.oid,
-                            StyledText::new(commit.body.clone()),
-                            colors,
-                            !self.layout.show_details,
-                            cx,
-                        ))
+                        let oid = SharedString::from(commit.oid.clone());
+                        let short = SharedString::from(commit.short.clone());
+                        let subject = SharedString::from(commit.subject.clone());
+                        let body = SharedString::from(commit.body.clone());
+                        panel.child(
+                            commit_message(
+                                &commit.oid,
+                                body.clone(),
+                                colors,
+                                !self.layout.show_details,
+                                cx,
+                            )
+                            .on_mouse_up(
+                                MouseButton::Right,
+                                move |event, window, cx| {
+                                    cx.stop_propagation();
+                                    show_commit_text_context_menu(
+                                        subject.clone(),
+                                        body.clone(),
+                                        oid.clone(),
+                                        short.clone(),
+                                        event.position,
+                                        window,
+                                        cx,
+                                    );
+                                },
+                            ),
+                        )
                     })
                     .when(self.layout.show_details, |panel| {
                         panel.child(self.commit_details(commit, cx, colors))
@@ -1805,9 +1850,8 @@ impl GitPanel {
 
 pub(super) const MESSAGE_PREVIEW_LINES: usize = 8;
 
-pub(super) fn commit_message(
+pub(super) fn commit_message_box(
     oid: &str,
-    body: StyledText,
     colors: Palette,
     preview: bool,
     cx: &App,
@@ -1839,7 +1883,91 @@ pub(super) fn commit_message(
                 .text_ellipsis()
                 .max_h(line_height * MESSAGE_PREVIEW_LINES)
         })
-        .child(body)
+}
+
+pub(super) fn commit_message(
+    oid: &str,
+    body: SharedString,
+    colors: Palette,
+    preview: bool,
+    cx: &App,
+) -> Stateful<Div> {
+    let text_id = ElementId::from(if preview {
+        "git-commit-message-text"
+    } else {
+        "git-full-commit-message-text"
+    });
+    commit_message_box(oid, colors, preview, cx).child(gpui_base::SelectableText::new(
+        (text_id, SharedString::from(oid.to_owned())),
+        body,
+    ))
+}
+
+fn show_commit_text_context_menu(
+    subject: SharedString,
+    body: SharedString,
+    oid: SharedString,
+    short: SharedString,
+    position: Point<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let selected = gpui_base::TextSelection::selected_text(window, cx);
+    window.defer(cx, move |window, cx| {
+        let menu = gpui_component::menu::PopupMenu::build(window, cx, move |mut menu, _, _| {
+            if !selected.trim().is_empty() {
+                let text = selected.clone();
+                menu = menu
+                    .item(
+                        PopupMenuItem::new(t!("menu.copy"))
+                            .icon(IconName::Copy)
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                            }),
+                    )
+                    .separator();
+            }
+            let full_message = if body.is_empty() {
+                subject.to_string()
+            } else {
+                format!("{subject}\n\n{body}")
+            };
+            menu = menu
+                .item(
+                    PopupMenuItem::new(t!("git.copy_commit_message"))
+                        .icon(IconName::FileText)
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(full_message.clone()));
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new(t!("git.copy_commit_subject"))
+                        .icon(IconName::Type)
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(subject.to_string()));
+                        }),
+                )
+                .separator()
+                .item(
+                    PopupMenuItem::new(t!("git.copy_commit_id"))
+                        .icon(IconName::Hash)
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(oid.to_string()));
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new(t!("git.copy_short_commit_id"))
+                        .icon(IconName::Hash)
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(short.to_string()));
+                        }),
+                );
+            menu
+        });
+        if !menu.read(cx).is_empty() {
+            gpui_component::menu::PopupMenu::show_at(menu, position, window, cx);
+        }
+    });
 }
 
 pub(in crate::workspace::git_panel) fn display_date(date: &str) -> String {

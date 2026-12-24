@@ -1225,6 +1225,7 @@ pub struct DocReader {
     pending_position: Option<DocumentPosition>,
     restoring_line: bool,
     navigate_saved_position: bool,
+    context_menu_target_seq: usize,
 }
 
 impl DocReader {
@@ -1725,6 +1726,7 @@ impl DocReader {
             pending_position: None,
             restoring_line: false,
             navigate_saved_position: false,
+            context_menu_target_seq: 0,
         };
         if let Some(fragment) = fragment {
             reader.jump_to_fragment_with_motion(&fragment, false, cx);
@@ -2697,6 +2699,18 @@ impl Render for DocReader {
                     .child(scroll_viewport_background(colors.bg))
             })
             .child(body)
+            .on_mouse_up(MouseButton::Right, {
+                let reader = reader.clone();
+                move |event, window, cx| {
+                    context_menu::show(
+                        reader.clone(),
+                        context_menu::Target::default(),
+                        event.position,
+                        window,
+                        cx,
+                    );
+                }
+            })
             .when(!self.document.headings.is_empty(), |viewport| {
                 viewport.child(
                     canvas(

@@ -18,7 +18,7 @@ use crate::{
     agent::{AgentProtocol, session_index::PreviewRole},
     workspace::{
         Palette, Workspace, action_button, compact_icon_button, icon, pane_scrollbar, quiet_button,
-        search_field_background,
+        search_field_background, topbar_segment, topbar_segments,
     },
 };
 
@@ -1394,45 +1394,64 @@ impl Workspace {
                             .items_center()
                             .when(has_other_projects || show_all, |hdr| {
                                 hdr.child(
-                                    quiet_button("agent-mgr-this-project")
+                                    topbar_segments(colors)
                                         .flex_shrink_0()
-                                        .h(px(22.))
-                                        .px_2()
-                                        .label_size(micro_size)
-                                        .toggled(!show_all)
-                                        .label(t!("agent.this_project", count = current_count))
-                                        .on_click(move |_, _, cx| {
-                                            _ = this_proj_ws.update(cx, |this, cx| {
-                                                this.agent_panel.session_manager_show_all_projects =
-                                                    false;
-                                                this.agent_panel.session_manager_pinned_key = None;
-                                                this.agent_panel.sessions_auto_load_pages = 0;
-                                                this.sync_session_manager_selection(cx);
-                                                this.maybe_auto_load_more_agent_sessions(cx);
-                                                cx.notify();
-                                            });
-                                        }),
-                                )
-                                .child(
-                                    quiet_button("agent-mgr-all-projects")
-                                        .flex_shrink_0()
-                                        .h(px(22.))
-                                        .px_2()
-                                        .label_size(micro_size)
-                                        .toggled(show_all)
-                                        .label(t!("agent.all_projects", count = total_count))
-                                        .on_click(move |_, _, cx| {
-                                            _ = all_proj_ws.update(cx, |this, cx| {
-                                                this.agent_panel.session_manager_show_all_projects =
-                                                    true;
-                                                this.agent_panel.session_manager_pinned_key = None;
-                                                this.agent_panel.sessions_auto_load_pages = 0;
-                                                this.sync_session_manager_selection(cx);
-                                                this.maybe_auto_load_more_agent_sessions(cx);
-                                                this.trigger_local_pi_all_projects_index(cx);
-                                                cx.notify();
-                                            });
-                                        }),
+                                        .p(px(2.))
+                                        .gap(px(2.))
+                                        .rounded(px(7.))
+                                        .child(
+                                            topbar_segment(
+                                                "agent-mgr-this-project",
+                                                !show_all,
+                                                colors,
+                                            )
+                                            .flex_shrink_0()
+                                            .h(px(22.))
+                                            .px_2()
+                                            .rounded(px(5.))
+                                            .label_size(micro_size)
+                                            .toggled(!show_all)
+                                            .label(t!("agent.this_project", count = current_count))
+                                            .on_click(move |_, _, cx| {
+                                                _ = this_proj_ws.update(cx, |this, cx| {
+                                                    this.agent_panel
+                                                        .session_manager_show_all_projects = false;
+                                                    this.agent_panel.session_manager_pinned_key =
+                                                        None;
+                                                    this.agent_panel.sessions_auto_load_pages = 0;
+                                                    this.sync_session_manager_selection(cx);
+                                                    this.maybe_auto_load_more_agent_sessions(cx);
+                                                    cx.notify();
+                                                });
+                                            }),
+                                        )
+                                        .child(
+                                            topbar_segment(
+                                                "agent-mgr-all-projects",
+                                                show_all,
+                                                colors,
+                                            )
+                                            .flex_shrink_0()
+                                            .h(px(22.))
+                                            .px_2()
+                                            .rounded(px(5.))
+                                            .label_size(micro_size)
+                                            .toggled(show_all)
+                                            .label(t!("agent.all_projects", count = total_count))
+                                            .on_click(move |_, _, cx| {
+                                                _ = all_proj_ws.update(cx, |this, cx| {
+                                                    this.agent_panel
+                                                        .session_manager_show_all_projects = true;
+                                                    this.agent_panel.session_manager_pinned_key =
+                                                        None;
+                                                    this.agent_panel.sessions_auto_load_pages = 0;
+                                                    this.sync_session_manager_selection(cx);
+                                                    this.maybe_auto_load_more_agent_sessions(cx);
+                                                    this.trigger_local_pi_all_projects_index(cx);
+                                                    cx.notify();
+                                                });
+                                            }),
+                                        ),
                                 )
                             })
                             .child(

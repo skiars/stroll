@@ -1102,7 +1102,8 @@ impl AgentPanelState {
             .with_width_independent_heights();
         let workspace_weak = cx.weak_entity();
         let header_view = cx.new(|_| thread::AgentHeaderView(workspace_weak.clone()));
-        let bottom_chrome_view = cx.new(|_| thread::AgentBottomChromeView(workspace_weak.clone()));
+        let bottom_chrome_view =
+            cx.new(|_| thread::AgentBottomChromeView::new(workspace_weak.clone()));
         let transcript_view =
             cx.new(|cx| AgentTranscriptView::new(workspace_weak, transcript_list, font_size, cx));
 
@@ -11530,6 +11531,57 @@ enum AgentTargetResolution {
     Invalid,
 }
 
+thread_local! {
+    static AGENT_CONTEXT_MENU_SEQ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn mark_agent_context_menu_target() {
+    AGENT_CONTEXT_MENU_SEQ.with(|seq| seq.set(seq.get().wrapping_add(1)));
+}
+
+pub(super) fn append_selection_copy_item(
+    mut menu: gpui_component::menu::PopupMenu,
+    selected: &str,
+) -> gpui_component::menu::PopupMenu {
+    if !selected.trim().is_empty() {
+        if !menu.is_empty() {
+            menu = menu.separator();
+        }
+        let text = selected.to_owned();
+        menu = menu.item(
+            gpui_component::menu::PopupMenuItem::new(t!("menu.copy"))
+                .icon(IconName::Copy)
+                .on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                }),
+        );
+    }
+    menu
+}
+
+pub(super) fn show_agent_selection_context_menu(
+    position: Point<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let selected = gpui_base::TextSelection::selected_text(window, cx);
+    if selected.trim().is_empty() {
+        return;
+    }
+    let expected_seq = AGENT_CONTEXT_MENU_SEQ.with(|seq| seq.get());
+    window.defer(cx, move |window, cx| {
+        if AGENT_CONTEXT_MENU_SEQ.with(|seq| seq.get()) != expected_seq {
+            return;
+        }
+        let menu = gpui_component::menu::PopupMenu::build(window, cx, move |menu, _, _| {
+            append_selection_copy_item(menu, &selected)
+        });
+        if !menu.read(cx).is_empty() {
+            gpui_component::menu::PopupMenu::show_at(menu, position, window, cx);
+        }
+    });
+}
+
 pub(super) fn show_agent_link_context_menu(
     workspace: WeakEntity<Workspace>,
     href: SharedString,
@@ -11537,6 +11589,8 @@ pub(super) fn show_agent_link_context_menu(
     window: &mut Window,
     cx: &mut App,
 ) {
+    mark_agent_context_menu_target();
+    let selected = gpui_base::TextSelection::selected_text(window, cx);
     window.defer(cx, move |window, cx| {
         let ws = workspace.clone();
         let menu = gpui_component::menu::PopupMenu::build(window, cx, move |menu, _, cx| {
@@ -11547,7 +11601,8 @@ pub(super) fn show_agent_link_context_menu(
                     slot = Some(this.build_agent_link_menu(menu, resolution, href.as_ref(), &ws));
                 }
             });
-            slot.expect("menu slot remains populated")
+            let menu = slot.expect("menu slot remains populated");
+            append_selection_copy_item(menu, &selected)
         });
         if !menu.read(cx).is_empty() {
             gpui_component::menu::PopupMenu::show_at(menu, position, window, cx);
@@ -11563,6 +11618,8 @@ pub(super) fn show_agent_repo_path_context_menu(
     window: &mut Window,
     cx: &mut App,
 ) {
+    mark_agent_context_menu_target();
+    let selected = gpui_base::TextSelection::selected_text(window, cx);
     window.defer(cx, move |window, cx| {
         let ws = workspace.clone();
         let menu = gpui_component::menu::PopupMenu::build(window, cx, move |menu, _, cx| {
@@ -11573,7 +11630,8 @@ pub(super) fn show_agent_repo_path_context_menu(
                     slot = Some(this.build_agent_link_menu(menu, resolution, &path, &ws));
                 }
             });
-            slot.expect("menu slot remains populated")
+            let menu = slot.expect("menu slot remains populated");
+            append_selection_copy_item(menu, &selected)
         });
         if !menu.read(cx).is_empty() {
             gpui_component::menu::PopupMenu::show_at(menu, position, window, cx);

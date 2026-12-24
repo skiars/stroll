@@ -1,4 +1,7 @@
-use std::path::Path;
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
 
 use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{
@@ -30,7 +33,7 @@ use crate::{
 };
 
 use super::{
-    FindInAgent, attach_agent_path_hover,
+    FindInAgent, SubagentViewState, attach_agent_path_hover,
     transcript_view::{collapse_single_line, split_path_and_line},
 };
 
@@ -51,22 +54,482 @@ impl Render for AgentHeaderView {
     }
 }
 
-pub(in crate::workspace) struct AgentBottomChromeView(pub(super) WeakEntity<Workspace>);
+const COLLAPSED_TICKER_INTERVAL: Duration = Duration::from_millis(3500);
+const COLLAPSED_TICKER_TRANSITION: Duration = Duration::from_millis(220);
+const COLLAPSED_TICKER_HEIGHT: f32 = 20.;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CollapsedTickerSlot {
+    Plan,
+    Subagents,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CollapsedStatusKind {
+    Running,
+    Attention,
+    Error,
+    Pending,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CollapsedStatusItem {
+    key: SharedString,
+    primary: SharedString,
+    secondary: Option<SharedString>,
+    kind: CollapsedStatusKind,
+}
+
+struct TickerTransition {
+    outgoing: CollapsedStatusItem,
+    started_at: Instant,
+}
+
+struct CollapsedTickerRenderFrame {
+    current: CollapsedStatusItem,
+    outgoing: Option<(CollapsedStatusItem, f32)>,
+    active_index: usize,
+    total_items: usize,
+}
+
+#[derive(Default)]
+struct CollapsedStatusTicker {
+    scope_key: Option<String>,
+    active_key: Option<SharedString>,
+    active_index: usize,
+    transition: Option<TickerTransition>,
+    hovered: bool,
+    timer_gen: u64,
+    timer_task: Option<Task<()>>,
+}
+
+impl CollapsedStatusTicker {
+    #[allow(clippy::too_many_arguments)]
+    fn reconcile(
+        &mut self,
+        collapsed: bool,
+        scope_key: &str,
+        items: &[CollapsedStatusItem],
+        now: Instant,
+        reduce_motion: bool,
+        slot: CollapsedTickerSlot,
+        window: &Window,
+        cx: &mut Context<AgentBottomChromeView>,
+    ) -> Option<CollapsedTickerRenderFrame> {
+        if !collapsed || items.is_empty() {
+            self.timer_task = None;
+            self.timer_gen = self.timer_gen.wrapping_add(1);
+            self.transition = None;
+            self.active_key = None;
+            self.active_index = 0;
+            self.scope_key = None;
+            if !collapsed {
+                self.hovered = false;
+            }
+            return None;
+        }
+
+        if self.scope_key.as_deref() != Some(scope_key) {
+            self.scope_key = Some(scope_key.to_owned());
+            self.transition = None;
+            self.active_key = None;
+            self.active_index = 0;
+            self.timer_task = None;
+            self.timer_gen = self.timer_gen.wrapping_add(1);
+        }
+
+        if let Some(pos) = self
+            .active_key
+            .as_ref()
+            .and_then(|key| items.iter().position(|item| &item.key == key))
+        {
+            self.active_index = pos;
+        } else {
+            self.active_index %= items.len();
+            self.active_key = Some(items[self.active_index].key.clone());
+        }
+
+        // Only keep a timer armed when collapsed with multiple items and not hovered.
+        if items.len() < 2 || self.hovered {
+            if self.timer_task.is_some() {
+                self.timer_task = None;
+                self.timer_gen = self.timer_gen.wrapping_add(1);
+            }
+        } else if self.timer_task.is_none() {
+            self.timer_gen = self.timer_gen.wrapping_add(1);
+            let generation = self.timer_gen;
+            self.timer_task = Some(cx.spawn(async move |view, cx| {
+                cx.background_executor()
+                    .timer(COLLAPSED_TICKER_INTERVAL)
+                    .await;
+                _ = view.update(cx, |this, cx| {
+                    this.advance_ticker(slot, generation, cx);
+                });
+            }));
+        }
+
+        let outgoing = match &self.transition {
+            Some(tr) if reduce_motion => {
+                self.transition = None;
+                None
+            }
+            Some(tr) => {
+                let elapsed = now.saturating_duration_since(tr.started_at);
+                if elapsed >= COLLAPSED_TICKER_TRANSITION {
+                    self.transition = None;
+                    None
+                } else {
+                    let t = (elapsed.as_secs_f32() / COLLAPSED_TICKER_TRANSITION.as_secs_f32())
+                        .clamp(0., 1.);
+                    let eased = 1. - (1. - t).powi(3);
+                    window.request_animation_frame();
+                    Some((tr.outgoing.clone(), eased))
+                }
+            }
+            None => None,
+        };
+
+        Some(CollapsedTickerRenderFrame {
+            current: items[self.active_index].clone(),
+            outgoing,
+            active_index: self.active_index,
+            total_items: items.len(),
+        })
+    }
+
+    #[cfg(test)]
+    fn test_state(&self) -> (Option<SharedString>, usize, bool, bool, bool) {
+        (
+            self.active_key.clone(),
+            self.active_index,
+            self.timer_task.is_some(),
+            self.transition.is_some(),
+            self.hovered,
+        )
+    }
+}
+
+pub(in crate::workspace) struct AgentBottomChromeView {
+    workspace: WeakEntity<Workspace>,
+    plan_ticker: CollapsedStatusTicker,
+    subagents_ticker: CollapsedStatusTicker,
+}
+
+impl AgentBottomChromeView {
+    pub(super) fn new(workspace: WeakEntity<Workspace>) -> Self {
+        Self {
+            workspace,
+            plan_ticker: CollapsedStatusTicker::default(),
+            subagents_ticker: CollapsedStatusTicker::default(),
+        }
+    }
+
+    fn ticker_mut(&mut self, slot: CollapsedTickerSlot) -> &mut CollapsedStatusTicker {
+        match slot {
+            CollapsedTickerSlot::Plan => &mut self.plan_ticker,
+            CollapsedTickerSlot::Subagents => &mut self.subagents_ticker,
+        }
+    }
+
+    fn advance_ticker(
+        &mut self,
+        slot: CollapsedTickerSlot,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let (expected_scope, cur_key, cur_index) = {
+            let ticker = self.ticker_mut(slot);
+            if ticker.timer_gen != generation || ticker.hovered {
+                return;
+            }
+            ticker.timer_task = None;
+            (
+                ticker.scope_key.clone(),
+                ticker.active_key.clone(),
+                ticker.active_index,
+            )
+        };
+
+        let Ok((collapsed, scope_key, items)) = self.workspace.read_with(cx, |ws, _| match slot {
+            CollapsedTickerSlot::Plan => ws.collapsed_plan_ticker_state(),
+            CollapsedTickerSlot::Subagents => ws.collapsed_subagents_ticker_state(),
+        }) else {
+            return;
+        };
+
+        let reduce_motion = cx.reduce_motion();
+        let now = cx.background_executor().now();
+        let ticker = self.ticker_mut(slot);
+        if !collapsed || items.len() < 2 || expected_scope.as_deref() != Some(scope_key.as_str()) {
+            ticker.transition = None;
+            return;
+        }
+
+        let current_idx = cur_key
+            .as_ref()
+            .and_then(|key| items.iter().position(|item| &item.key == key))
+            .unwrap_or(cur_index % items.len());
+        let next_idx = (current_idx + 1) % items.len();
+        let outgoing = items[current_idx].clone();
+        ticker.active_index = next_idx;
+        ticker.active_key = Some(items[next_idx].key.clone());
+        ticker.transition = (!reduce_motion).then_some(TickerTransition {
+            outgoing,
+            started_at: now,
+        });
+        cx.notify();
+    }
+
+    fn set_ticker_hovered(
+        &mut self,
+        slot: CollapsedTickerSlot,
+        hovered: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let ticker = self.ticker_mut(slot);
+        if ticker.hovered == hovered {
+            return;
+        }
+        ticker.hovered = hovered;
+        if hovered {
+            ticker.timer_task = None;
+            ticker.timer_gen = ticker.timer_gen.wrapping_add(1);
+        } else if ticker.active_key.is_some() {
+            cx.notify();
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn plan_ticker_state(&self) -> (Option<SharedString>, usize, bool, bool, bool) {
+        self.plan_ticker.test_state()
+    }
+
+    #[cfg(test)]
+    pub(super) fn subagents_ticker_state(&self) -> (Option<SharedString>, usize, bool, bool, bool) {
+        self.subagents_ticker.test_state()
+    }
+}
 
 impl Render for AgentBottomChromeView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = Palette::for_mode(cx.theme().mode);
-        self.0
+        let Ok((plan_collapsed, plan_scope, plan_items, sub_collapsed, sub_scope, sub_items)) =
+            self.workspace.read_with(cx, |ws, _| {
+                let (pc, ps, pi) = ws.collapsed_plan_ticker_state();
+                let (sc, ss, si) = ws.collapsed_subagents_ticker_state();
+                (pc, ps, pi, sc, ss, si)
+            })
+        else {
+            return div().into_any_element();
+        };
+
+        let now = cx.background_executor().now();
+        let reduce_motion = cx.reduce_motion();
+        let plan_frame = self.plan_ticker.reconcile(
+            plan_collapsed,
+            &plan_scope,
+            &plan_items,
+            now,
+            reduce_motion,
+            CollapsedTickerSlot::Plan,
+            window,
+            cx,
+        );
+        let subagents_frame = self.subagents_ticker.reconcile(
+            sub_collapsed,
+            &sub_scope,
+            &sub_items,
+            now,
+            reduce_motion,
+            CollapsedTickerSlot::Subagents,
+            window,
+            cx,
+        );
+        let chrome = cx.weak_entity();
+        self.workspace
             .update(cx, |this, cx| {
-                this.render_agent_bottom_chrome(window, cx, colors)
+                this.render_agent_bottom_chrome(
+                    chrome,
+                    plan_frame,
+                    subagents_frame,
+                    window,
+                    cx,
+                    colors,
+                )
             })
             .unwrap_or_else(|_| div().into_any_element())
     }
 }
 
+fn subagent_error_message(sub: &SubagentViewState) -> Option<&str> {
+    match &sub.info.state {
+        SubagentState::Idle {
+            error_message: Some(err),
+            ..
+        } => Some(err.as_str()),
+        _ => sub.last_error.as_deref().or_else(|| match &sub.run_state {
+            AgentRunState::Failed(err) => Some(err.as_str()),
+            _ => None,
+        }),
+    }
+}
+
+fn truncate_display_columns(text: &str, max_cols: usize) -> String {
+    let mut cols = 0usize;
+    let mut end_byte = 0usize;
+    let mut truncated = false;
+    for (idx, ch) in text.char_indices() {
+        let w = if ch.is_ascii() { 1 } else { 2 };
+        if cols + w > max_cols {
+            truncated = true;
+            break;
+        }
+        cols += w;
+        end_byte = idx + ch.len_utf8();
+    }
+    if truncated {
+        let prefix = text[..end_byte].trim_end();
+        format!("{prefix}…")
+    } else {
+        text.to_owned()
+    }
+}
+
+fn render_collapsed_status_ticker(
+    viewport_selector: &'static str,
+    counter_selector: &'static str,
+    frame: &CollapsedTickerRenderFrame,
+    text_size: Pixels,
+    colors: Palette,
+) -> Div {
+    let slot_height = px(COLLAPSED_TICKER_HEIGHT);
+    let render_item_line = |item: &CollapsedStatusItem| {
+        let primary_color = match item.kind {
+            CollapsedStatusKind::Running => colors.ink,
+            CollapsedStatusKind::Attention => colors.warning,
+            CollapsedStatusKind::Error => colors.danger,
+            CollapsedStatusKind::Pending => colors.muted,
+        };
+        let secondary_color = if item.kind == CollapsedStatusKind::Error {
+            colors.danger.opacity(0.85)
+        } else {
+            colors.muted
+        };
+        let line = div()
+            .w_full()
+            .h(slot_height)
+            .min_w_0()
+            .truncate()
+            .text_size(text_size)
+            .line_height(slot_height);
+        if let Some(sec) = item.secondary.as_ref() {
+            let short_primary = truncate_display_columns(item.primary.as_ref(), 14);
+            let sep = " · ";
+            let combined = format!("{short_primary}{sep}{sec}");
+            let sep_start = short_primary.len();
+            let sep_end = sep_start + sep.len();
+            let sec_start = sep_end;
+            line.child(StyledText::new(combined.clone()).with_highlights(vec![
+                (
+                    0..sep_start,
+                    HighlightStyle {
+                        color: Some(primary_color),
+                        font_weight: Some(FontWeight::MEDIUM),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    sep_start..sep_end,
+                    HighlightStyle {
+                        color: Some(colors.muted.opacity(0.65)),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    sec_start..combined.len(),
+                    HighlightStyle {
+                        color: Some(secondary_color),
+                        ..Default::default()
+                    },
+                ),
+            ]))
+        } else {
+            line.text_color(primary_color).child(item.primary.clone())
+        }
+    };
+
+    let viewport = div()
+        .debug_selector(move || viewport_selector.into())
+        .relative()
+        .flex_1()
+        .min_w_0()
+        .h(slot_height)
+        .overflow_hidden();
+
+    let viewport = if let Some((outgoing, eased)) = &frame.outgoing {
+        viewport
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(px(-COLLAPSED_TICKER_HEIGHT * *eased))
+                    .h(slot_height)
+                    .opacity((1. - *eased).clamp(0., 1.))
+                    .child(render_item_line(outgoing)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(px(COLLAPSED_TICKER_HEIGHT * (1. - *eased)))
+                    .h(slot_height)
+                    .opacity((*eased).clamp(0., 1.))
+                    .child(render_item_line(&frame.current)),
+            )
+    } else {
+        viewport.child(render_item_line(&frame.current))
+    };
+
+    h_flex()
+        .flex_1()
+        .min_w_0()
+        .items_center()
+        .gap_1p5()
+        .child(
+            div()
+                .flex_shrink_0()
+                .w(px(1.))
+                .h(px(12.))
+                .bg(colors.muted.opacity(0.28)),
+        )
+        .child(viewport)
+        .when(frame.total_items >= 2, |row| {
+            row.child(
+                h_flex()
+                    .debug_selector(move || counter_selector.into())
+                    .flex_shrink_0()
+                    .h(px(16.))
+                    .px_1p5()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(4.))
+                    .bg(colors.hover.opacity(0.8))
+                    .text_size(px(10.))
+                    .line_height(px(12.))
+                    .text_color(colors.muted)
+                    .child(format!("{}/{}", frame.active_index + 1, frame.total_items)),
+            )
+        })
+}
+
 impl Workspace {
     fn render_agent_bottom_chrome(
         &self,
+        chrome: WeakEntity<AgentBottomChromeView>,
+        plan_ticker: Option<CollapsedTickerRenderFrame>,
+        subagents_ticker: Option<CollapsedTickerRenderFrame>,
         window: &Window,
         cx: &Context<Self>,
         colors: Palette,
@@ -76,8 +539,9 @@ impl Workspace {
         let readonly_banner = self
             .render_agent_subagent_readonly_banner(cx, colors)
             .or_else(|| self.render_agent_read_only_banner(cx, colors));
-        let subagents_strip = self.render_agent_subagents_strip(cx, colors);
-        let plan_strip = self.render_agent_plan_strip(cx, colors);
+        let subagents_strip =
+            self.render_agent_subagents_strip(chrome.clone(), subagents_ticker, cx, colors);
+        let plan_strip = self.render_agent_plan_strip(chrome, plan_ticker, cx, colors);
         let interaction = self.render_agent_interaction_bar(window, cx, colors);
         let queue_strip = self.render_agent_queue_strip(cx, colors);
         let context_strip = self.render_agent_context_strip(cx, colors);
@@ -1939,16 +2403,10 @@ impl Workspace {
         )
     }
 
-    fn render_agent_subagents_strip(
-        &self,
-        cx: &Context<Self>,
-        colors: Palette,
-    ) -> Option<AnyElement> {
+    fn visible_strip_subagents(&self) -> Vec<&SubagentViewState> {
         let focused_sid = self.agent_panel.focused_subagent_id.as_deref();
         let root_sid = self.agent_panel.snapshot.session_id.as_deref();
-
-        let children: Vec<_> = self
-            .agent_panel
+        self.agent_panel
             .subagent_order
             .iter()
             .filter_map(|sid| self.agent_panel.subagents.get(sid))
@@ -1963,7 +2421,170 @@ impl Workspace {
                             .contains_key(&sub.info.parent_session_id)
                 }
             })
+            .collect()
+    }
+
+    fn collapsed_ticker_scope_key(&self) -> String {
+        let root = self
+            .agent_panel
+            .snapshot
+            .session_id
+            .as_deref()
+            .unwrap_or("");
+        let focused = self
+            .agent_panel
+            .focused_subagent_id
+            .as_deref()
+            .unwrap_or("");
+        format!("{root}|{focused}")
+    }
+
+    fn collapsed_plan_ticker_state(&self) -> (bool, String, Vec<CollapsedStatusItem>) {
+        let (entries, collapsed) = match self.agent_panel.focused_subagent() {
+            Some(sub) => (&sub.plan_entries, sub.plan_collapsed),
+            None => (
+                &self.agent_panel.plan_entries,
+                self.agent_panel.plan_collapsed,
+            ),
+        };
+        let scope_key = self.collapsed_ticker_scope_key();
+        if !collapsed || entries.is_empty() {
+            return (false, scope_key, Vec::new());
+        }
+
+        let in_progress: Vec<CollapsedStatusItem> = entries
+            .iter()
+            .filter(|entry| entry.status == "in_progress")
+            .map(|entry| {
+                let text = SharedString::from(collapse_single_line(&entry.content));
+                CollapsedStatusItem {
+                    key: SharedString::from(entry.content.clone()),
+                    primary: text,
+                    secondary: None,
+                    kind: CollapsedStatusKind::Running,
+                }
+            })
             .collect();
+        if !in_progress.is_empty() {
+            return (true, scope_key, in_progress);
+        }
+
+        if let Some(failed) = entries.iter().find(|entry| entry.status == "failed") {
+            let text = SharedString::from(collapse_single_line(&failed.content));
+            return (
+                true,
+                scope_key,
+                vec![CollapsedStatusItem {
+                    key: SharedString::from(failed.content.clone()),
+                    primary: text,
+                    secondary: None,
+                    kind: CollapsedStatusKind::Error,
+                }],
+            );
+        }
+
+        let completed = entries
+            .iter()
+            .filter(|entry| matches!(entry.status.as_str(), "completed" | "done"))
+            .count();
+        if completed < entries.len()
+            && let Some(pending) = entries.iter().find(|entry| {
+                !matches!(
+                    entry.status.as_str(),
+                    "completed" | "done" | "in_progress" | "failed" | "skipped"
+                )
+            })
+        {
+            let text = SharedString::from(collapse_single_line(&pending.content));
+            return (
+                true,
+                scope_key,
+                vec![CollapsedStatusItem {
+                    key: SharedString::from(pending.content.clone()),
+                    primary: text,
+                    secondary: None,
+                    kind: CollapsedStatusKind::Pending,
+                }],
+            );
+        }
+
+        (true, scope_key, Vec::new())
+    }
+
+    fn collapsed_subagents_ticker_state(&self) -> (bool, String, Vec<CollapsedStatusItem>) {
+        let scope_key = self.collapsed_ticker_scope_key();
+        let collapsed = self.agent_panel.subagents_strip_collapsed;
+        let children = self.visible_strip_subagents();
+        if !collapsed || children.is_empty() {
+            return (false, scope_key, Vec::new());
+        }
+
+        let mut active: Vec<CollapsedStatusItem> = Vec::new();
+        let mut attention: Vec<CollapsedStatusItem> = Vec::new();
+        for sub in &children {
+            if !sub.is_active() {
+                continue;
+            }
+            let primary = SharedString::from(collapse_single_line(&sub.display_title()));
+            let secondary = sub
+                .latest_activity
+                .as_deref()
+                .map(collapse_single_line)
+                .filter(|s| !s.is_empty())
+                .map(SharedString::from);
+            let is_attention = matches!(sub.info.state, SubagentState::RequiresAction);
+            let item = CollapsedStatusItem {
+                key: SharedString::from(sub.info.session_id.clone()),
+                primary,
+                secondary,
+                kind: if is_attention {
+                    CollapsedStatusKind::Attention
+                } else {
+                    CollapsedStatusKind::Running
+                },
+            };
+            if is_attention {
+                attention.push(item);
+            } else {
+                active.push(item);
+            }
+        }
+        if !attention.is_empty() || !active.is_empty() {
+            attention.extend(active);
+            return (true, scope_key, attention);
+        }
+
+        if let Some((sub, err)) = children
+            .iter()
+            .find_map(|sub| subagent_error_message(sub).map(|err| (*sub, err)))
+        {
+            let primary = SharedString::from(collapse_single_line(&sub.display_title()));
+            let secondary = Some(collapse_single_line(err))
+                .filter(|s| !s.is_empty())
+                .map(SharedString::from);
+            return (
+                true,
+                scope_key,
+                vec![CollapsedStatusItem {
+                    key: SharedString::from(sub.info.session_id.clone()),
+                    primary,
+                    secondary,
+                    kind: CollapsedStatusKind::Error,
+                }],
+            );
+        }
+
+        (true, scope_key, Vec::new())
+    }
+
+    fn render_agent_subagents_strip(
+        &self,
+        chrome: WeakEntity<AgentBottomChromeView>,
+        ticker: Option<CollapsedTickerRenderFrame>,
+        cx: &Context<Self>,
+        colors: Palette,
+    ) -> Option<AnyElement> {
+        let children = self.visible_strip_subagents();
 
         if children.is_empty() {
             return None;
@@ -1971,17 +2592,43 @@ impl Workspace {
 
         let total = children.len();
         let running = children.iter().filter(|s| s.is_active()).count();
+        let has_attention = children
+            .iter()
+            .any(|s| matches!(s.info.state, SubagentState::RequiresAction));
+        let has_error = children.iter().any(|s| subagent_error_message(s).is_some());
         let collapsed = self.agent_panel.subagents_strip_collapsed;
         let meta_size = (cx.theme().font_size - px(1.)).max(px(11.));
         let micro_size = (cx.theme().font_size - px(1.5)).max(px(10.5));
+        let slot_height = px(COLLAPSED_TICKER_HEIGHT);
+        let has_ticker = collapsed && ticker.is_some();
         let header_label = if running > 0 {
-            t!(
-                "agent.subagents_strip_running",
-                running = running,
-                total = total
-            )
+            if collapsed {
+                t!(
+                    "agent.subagents_strip_running_compact",
+                    running = running,
+                    total = total
+                )
+            } else {
+                t!(
+                    "agent.subagents_strip_running",
+                    running = running,
+                    total = total
+                )
+            }
         } else {
             t!("agent.subagents_strip_count", total = total)
+        };
+        let header_icon = if collapsed && has_attention {
+            icon(IconName::CircleAlert, colors.warning, 12.).into_any_element()
+        } else if collapsed && running > 0 {
+            Spinner::new()
+                .with_size(gpui_component::Size::XSmall)
+                .color(colors.accent)
+                .into_any_element()
+        } else if collapsed && has_error {
+            icon(IconName::TriangleAlert, colors.danger, 12.).into_any_element()
+        } else {
+            icon(IconName::Bot, colors.accent, 12.).into_any_element()
         };
 
         Some(
@@ -2000,14 +2647,24 @@ impl Workspace {
                     h_flex()
                         .id("agent-subagents-toggle")
                         .debug_selector(|| "agent-subagents-toggle".into())
+                        .min_h(px(28.))
                         .px_2p5()
-                        .py_1()
+                        .py(px(3.))
                         .gap_1p5()
                         .items_center()
                         .when(collapsed, |hdr| hdr.rounded(px(7.)))
                         .when(!collapsed, |hdr| hdr.rounded_t(px(7.)))
                         .cursor_pointer()
                         .hover(|s| s.bg(colors.hover))
+                        .on_hover(move |hovered, _, cx| {
+                            _ = chrome.update(cx, |view, cx| {
+                                view.set_ticker_hovered(
+                                    CollapsedTickerSlot::Subagents,
+                                    *hovered,
+                                    cx,
+                                );
+                            });
+                        })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.agent_panel.subagents_strip_collapsed =
                                 !this.agent_panel.subagents_strip_collapsed;
@@ -2022,16 +2679,26 @@ impl Workspace {
                             colors.muted,
                             11.,
                         ))
-                        .child(icon(IconName::Bot, colors.accent, 12.))
+                        .child(header_icon)
                         .child(
                             div()
-                                .flex_1()
-                                .min_w_0()
+                                .when(has_ticker, |el| el.flex_shrink_0().whitespace_nowrap())
+                                .when(!has_ticker, |el| el.flex_1().min_w_0())
                                 .text_size(meta_size)
+                                .line_height(slot_height)
                                 .font_medium()
                                 .text_color(colors.ink)
                                 .child(header_label),
-                        ),
+                        )
+                        .when_some(ticker.as_ref().filter(|_| collapsed), |hdr, frame| {
+                            hdr.child(render_collapsed_status_ticker(
+                                "agent-subagents-collapsed-status",
+                                "agent-subagents-ticker-counter",
+                                frame,
+                                meta_size,
+                                colors,
+                            ))
+                        }),
                 )
                 .when(!collapsed, |strip| {
                     strip.child(
@@ -2157,7 +2824,13 @@ impl Workspace {
         )
     }
 
-    fn render_agent_plan_strip(&self, cx: &Context<Self>, colors: Palette) -> Option<AnyElement> {
+    fn render_agent_plan_strip(
+        &self,
+        chrome: WeakEntity<AgentBottomChromeView>,
+        ticker: Option<CollapsedTickerRenderFrame>,
+        cx: &Context<Self>,
+        colors: Palette,
+    ) -> Option<AnyElement> {
         let focused_sid = self.agent_panel.focused_subagent_id.clone();
         let (entries, collapsed) = match self.agent_panel.focused_subagent() {
             Some(sub) => (&sub.plan_entries, sub.plan_collapsed),
@@ -2173,9 +2846,32 @@ impl Workspace {
             .iter()
             .filter(|e| matches!(e.status.as_str(), "completed" | "done"))
             .count();
+        let has_in_progress = entries.iter().any(|e| e.status == "in_progress");
+        let has_failed = entries.iter().any(|e| e.status == "failed");
         let total = entries.len();
+        let all_completed = completed == total;
         let font_size = cx.theme().font_size;
+        let meta_size = (font_size - px(1.)).max(px(11.));
+        let slot_height = px(COLLAPSED_TICKER_HEIGHT);
         let row_line_height = (font_size * 1.4).max(px(16.));
+        let collapsed_status_icon = if collapsed {
+            if has_in_progress {
+                Some(
+                    Spinner::new()
+                        .with_size(gpui_component::Size::XSmall)
+                        .color(colors.accent)
+                        .into_any_element(),
+                )
+            } else if has_failed {
+                Some(icon(IconName::X, colors.danger, 11.).into_any_element())
+            } else if all_completed {
+                Some(icon(IconName::Check, cx.theme().success, 11.).into_any_element())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         Some(
             v_flex()
@@ -2193,14 +2889,20 @@ impl Workspace {
                     h_flex()
                         .id("agent-plan-toggle")
                         .debug_selector(|| "agent-plan-toggle".into())
+                        .min_h(px(28.))
                         .px_2p5()
-                        .py_1()
+                        .py(px(3.))
                         .gap_1p5()
                         .items_center()
                         .when(collapsed, |hdr| hdr.rounded(px(7.)))
                         .when(!collapsed, |hdr| hdr.rounded_t(px(7.)))
                         .cursor_pointer()
                         .hover(|s| s.bg(colors.hover))
+                        .on_hover(move |hovered, _, cx| {
+                            _ = chrome.update(cx, |view, cx| {
+                                view.set_ticker_hovered(CollapsedTickerSlot::Plan, *hovered, cx);
+                            });
+                        })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(sid) = focused_sid.as_deref() {
                                 if let Some(sub) = this.agent_panel.subagents.get_mut(sid) {
@@ -2220,9 +2922,13 @@ impl Workspace {
                             colors.muted,
                             11.,
                         ))
+                        .when_some(collapsed_status_icon, |hdr, glyph| hdr.child(glyph))
                         .child(
                             div()
-                                .text_size(font_size)
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .text_size(meta_size)
+                                .line_height(slot_height)
                                 .font_medium()
                                 .text_color(colors.ink)
                                 .child(t!(
@@ -2230,7 +2936,16 @@ impl Workspace {
                                     completed = completed,
                                     total = total
                                 )),
-                        ),
+                        )
+                        .when_some(ticker.as_ref().filter(|_| collapsed), |hdr, frame| {
+                            hdr.child(render_collapsed_status_ticker(
+                                "agent-plan-collapsed-status",
+                                "agent-plan-ticker-counter",
+                                frame,
+                                meta_size,
+                                colors,
+                            ))
+                        }),
                 )
                 .when(!collapsed, |strip| {
                     strip.child(

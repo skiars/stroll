@@ -18,6 +18,12 @@ pub(super) struct Target {
     pub(super) heading_source: Option<usize>,
 }
 
+impl Target {
+    pub(super) fn is_empty(&self) -> bool {
+        self.link.is_none() && self.image.is_none() && self.heading_source.is_none()
+    }
+}
+
 pub(super) fn show(
     reader: WeakEntity<DocReader>,
     target: Target,
@@ -25,14 +31,51 @@ pub(super) fn show(
     window: &mut Window,
     cx: &mut App,
 ) {
+    let selected = gpui_base::TextSelection::selected_text(window, cx);
+    let has_selection = !selected.trim().is_empty();
+    let is_specific = !target.is_empty();
+    if is_specific {
+        _ = reader.update(cx, |doc, _| {
+            doc.context_menu_target_seq = doc.context_menu_target_seq.wrapping_add(1);
+        });
+    } else if !has_selection {
+        return;
+    }
+    let expected_seq = if !is_specific {
+        reader
+            .read_with(cx, |doc, _| doc.context_menu_target_seq)
+            .ok()
+    } else {
+        None
+    };
     window.defer(cx, move |window, cx| {
         _ = reader.update(cx, |doc, cx| {
+            if let Some(seq) = expected_seq
+                && doc.context_menu_target_seq != seq
+            {
+                return;
+            }
             let repo = doc
                 .workspace
                 .read_with(cx, |ws, _| ws.document_repository())
                 .ok()
                 .flatten();
             let menu = PopupMenu::build(window, cx, |mut menu, _, _| {
+                if !is_specific {
+                    menu = menu.item(copy_item(t!("menu.copy"), IconName::Copy, selected.clone()));
+                    let text = doc.text.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(t!("menu.select_all"))
+                            .icon(IconName::SquareDashed)
+                            .on_click(move |_, window, cx| {
+                                text.update(cx, |text, cx| {
+                                    text.focus_handle().clone().focus(window, cx);
+                                    text.select_all(cx);
+                                });
+                            }),
+                    );
+                    return menu;
+                }
                 if let Some(ref link) = target.link {
                     menu = doc.link_menu(menu, link.clone(), repo.as_deref(), &reader);
                 }
@@ -74,6 +117,12 @@ pub(super) fn show(
                                 });
                             }),
                     );
+                }
+                if has_selection {
+                    if !menu.is_empty() {
+                        menu = menu.separator();
+                    }
+                    menu = menu.item(copy_item(t!("menu.copy"), IconName::Copy, selected.clone()));
                 }
                 menu
             });
@@ -478,5 +527,44 @@ mod tests {
         ] {
             copy(visual, outline, keys, expected);
         }
+
+        // Right-clicking plain text with no selection should not open a menu.
+        visual.update(|window, cx| {
+            gpui_base::TextSelection::clear(window, cx);
+        });
+        frame(visual);
+        let plain_pos = gpui::point(px(300.), px(200.));
+        visual.simulate_mouse_down(plain_pos, MouseButton::Right, Modifiers::none());
+        visual.simulate_mouse_up(plain_pos, MouseButton::Right, Modifiers::none());
+        frame(visual);
+        assert!(visual.debug_bounds("popup-menu-surface").is_none());
+
+        // Select all in document body and right-click plain text to copy.
+        visual.update(|window, cx| {
+            let text = reader.read(cx).text.clone();
+            text.update(cx, |text, cx| {
+                text.focus_handle().clone().focus(window, cx);
+                text.select_all(cx);
+            });
+            cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
+        });
+        frame(visual);
+        visual.simulate_mouse_down(plain_pos, MouseButton::Right, Modifiers::none());
+        visual.simulate_mouse_up(plain_pos, MouseButton::Right, Modifiers::none());
+        frame(visual);
+        assert!(
+            visual.debug_bounds("popup-menu-surface").is_some(),
+            "expected selection context menu in document body"
+        );
+        visual.simulate_keystrokes("down enter");
+        frame(visual);
+        let copied = visual
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default();
+        assert!(
+            copied.contains("Introduction.") && copied.contains("Last line."),
+            "unexpected copied selection: {copied:?}"
+        );
     }
 }

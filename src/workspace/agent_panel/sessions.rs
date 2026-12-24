@@ -1143,53 +1143,102 @@ impl Workspace {
                     ),
             )
             .when(has_other_projects, |picker| {
+                let scope_tab = |id: &'static str,
+                                 selected: bool,
+                                 target_show_all: bool,
+                                 label: SharedString,
+                                 ws: WeakEntity<Workspace>| {
+                    let apply_scope =
+                        |ws: &WeakEntity<Workspace>, next_show_all: bool, cx: &mut App| {
+                            _ = ws.update(cx, |this, cx| {
+                                this.agent_panel.sessions_show_all_projects = next_show_all;
+                                this.agent_panel.session_picker_pinned_key = None;
+                                this.agent_panel.sessions_auto_load_pages = 0;
+                                this.sync_session_picker_selection(cx);
+                                this.maybe_auto_load_more_agent_sessions(cx);
+                                if next_show_all {
+                                    this.trigger_local_pi_all_projects_index(cx);
+                                }
+                                cx.notify();
+                            });
+                        };
+                    let click_ws = ws.clone();
+                    let key_ws = ws;
+                    div()
+                        .id(id)
+                        .debug_selector(move || id.into())
+                        .role(Role::Tab)
+                        .aria_label(label.clone())
+                        .aria_selected(selected)
+                        .tab_index(0)
+                        .tab_stop(selected)
+                        .h_full()
+                        .px_2()
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .whitespace_nowrap()
+                        .border_b(px(2.))
+                        .border_color(if selected {
+                            colors.accent
+                        } else {
+                            transparent_black()
+                        })
+                        .text_size(micro_size)
+                        .font_medium()
+                        .text_color(if selected {
+                            colors.accent
+                        } else {
+                            colors.muted
+                        })
+                        .hover(move |style| {
+                            if selected {
+                                style.bg(colors.hover.opacity(0.6))
+                            } else {
+                                style.bg(colors.hover).text_color(colors.ink)
+                            }
+                        })
+                        .child(label)
+                        .on_click(move |_, _, cx| {
+                            apply_scope(&click_ws, target_show_all, cx);
+                        })
+                        .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                            let next = match event.keystroke.key.as_str() {
+                                "left" | "right" => !target_show_all,
+                                "enter" | "space" => target_show_all,
+                                _ => return,
+                            };
+                            window.prevent_default();
+                            cx.stop_propagation();
+                            apply_scope(&key_ws, next, cx);
+                        })
+                };
                 picker.child(
                     h_flex()
+                        .id("agent-session-picker-tabs")
+                        .debug_selector(|| "agent-session-picker-tabs".into())
+                        .role(Role::TabList)
+                        .flex_shrink_0()
+                        .h(px(28.))
                         .px_2()
-                        .py_1()
                         .gap_1()
-                        .items_center()
+                        .items_stretch()
                         .border_b_1()
-                        .border_color(colors.border.opacity(0.35))
-                        .child(
-                            quiet_button("agent-sessions-this-project")
-                                .debug_selector(|| "agent-sessions-this-project".into())
-                                .h(px(20.))
-                                .px_1p5()
-                                .label_size(micro_size)
-                                .toggled(!show_all)
-                                .label(t!("agent.this_project", count = current_count))
-                                .on_click(move |_, _, cx| {
-                                    _ = this_proj_ws.update(cx, |this, cx| {
-                                        this.agent_panel.sessions_show_all_projects = false;
-                                        this.agent_panel.session_picker_pinned_key = None;
-                                        this.agent_panel.sessions_auto_load_pages = 0;
-                                        this.sync_session_picker_selection(cx);
-                                        this.maybe_auto_load_more_agent_sessions(cx);
-                                        cx.notify();
-                                    });
-                                }),
-                        )
-                        .child(
-                            quiet_button("agent-sessions-all-projects")
-                                .debug_selector(|| "agent-sessions-all-projects".into())
-                                .h(px(20.))
-                                .px_1p5()
-                                .label_size(micro_size)
-                                .toggled(show_all)
-                                .label(t!("agent.all_projects", count = total_count))
-                                .on_click(move |_, _, cx| {
-                                    _ = all_proj_ws.update(cx, |this, cx| {
-                                        this.agent_panel.sessions_show_all_projects = true;
-                                        this.agent_panel.session_picker_pinned_key = None;
-                                        this.agent_panel.sessions_auto_load_pages = 0;
-                                        this.sync_session_picker_selection(cx);
-                                        this.maybe_auto_load_more_agent_sessions(cx);
-                                        this.trigger_local_pi_all_projects_index(cx);
-                                        cx.notify();
-                                    });
-                                }),
-                        ),
+                        .border_color(colors.border.opacity(0.45))
+                        .child(scope_tab(
+                            "agent-sessions-this-project",
+                            !show_all,
+                            false,
+                            t!("agent.this_project", count = current_count).into(),
+                            this_proj_ws,
+                        ))
+                        .child(scope_tab(
+                            "agent-sessions-all-projects",
+                            show_all,
+                            true,
+                            t!("agent.all_projects", count = total_count).into(),
+                            all_proj_ws,
+                        )),
                 )
             })
             .child(

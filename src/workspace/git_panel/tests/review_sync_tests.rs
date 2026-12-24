@@ -60,13 +60,8 @@ fn commit_message_preview_preserves_the_unclamped_text_and_line_positions() {
                 point(px(16.), px(24.)),
                 size(AvailableSpace::Definite(width), AvailableSpace::MinContent),
                 |_, cx| {
-                    commit_message(
-                        "fixture",
-                        text,
-                        Palette::for_mode(cx.theme().mode),
-                        preview,
-                        cx,
-                    )
+                    commit_message_box("fixture", Palette::for_mode(cx.theme().mode), preview, cx)
+                        .child(text)
                 },
             );
             layout

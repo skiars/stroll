@@ -13,7 +13,7 @@ mod render;
 use model::review_patch;
 pub(super) use model::*;
 #[cfg(all(test, target_os = "linux"))]
-use render::{MESSAGE_PREVIEW_LINES, commit_message};
+use render::{MESSAGE_PREVIEW_LINES, commit_message_box};
 pub(super) use render::{diff_counts, display_date, status_badge};
 
 impl GitPanel {
