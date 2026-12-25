@@ -29,7 +29,7 @@ use ureq::{
 use url::Url;
 
 use crate::{
-    doc_graphics::DocumentFonts,
+    doc_graphics::{DocumentFonts, SvgCopySource},
     image_viewer,
     network::{self, Client},
     repository::{
@@ -91,6 +91,37 @@ impl DocumentImages {
 
     pub(crate) fn can_preview(&self, uri: &SharedString) -> bool {
         self.request(uri, true).is_some()
+    }
+
+    pub(crate) fn svg_copy_source(&self, uri: &SharedString, cx: &App) -> Option<SvgCopySource> {
+        let display = self.display.read(cx);
+        for original in [false, true] {
+            if let Some(request) = self.request(uri, original)
+                && let Some(cached) = display.results.get(&request)
+                && let Ok(ImageContent::Svg(parsed, _)) = &cached.result
+                && let Some(raw_svg) = &cached.raw_svg
+            {
+                return Some(SvgCopySource {
+                    parsed: Some(parsed.clone()),
+                    raw_svg: raw_svg.clone(),
+                    png_background: None,
+                    png_padding: 0.,
+                });
+            }
+        }
+        if is_data_url(uri)
+            && let Some(image) = data_url_image(uri)
+            && image.format() == GpuiImageFormat::Svg
+            && let Ok(text) = std::str::from_utf8(image.bytes())
+        {
+            return Some(SvgCopySource {
+                parsed: None,
+                raw_svg: Arc::from(text),
+                png_background: None,
+                png_padding: 0.,
+            });
+        }
+        None
     }
 
     pub(crate) fn preview_source(&self, uri: &SharedString, cx: &mut App) -> Option<ImageSource> {
@@ -224,6 +255,7 @@ pub(crate) struct DisplayedImages {
 
 struct DisplayedImage {
     result: LoadedImage,
+    raw_svg: Option<Arc<str>>,
     completed: Instant,
     fonts: Option<DocumentFonts>,
 }
@@ -463,15 +495,15 @@ fn use_image(
                 cx.background_executor()
                     .spawn(async move {
                         let image = data_url_image(&uri).context("Invalid embedded image")?;
-                        let content = if image.format() == GpuiImageFormat::Svg {
+                        let (content, raw_svg) = if image.format() == GpuiImageFormat::Svg {
                             let text =
                                 std::str::from_utf8(image.bytes()).map_err(anyhow::Error::from)?;
                             let parsed = svg.parse_standalone_svg(text)?;
-                            online_svg(Arc::new(parsed), true)
+                            (online_svg(Arc::new(parsed), true), Some(Arc::from(text)))
                         } else {
                             decode_known_format(&image, &svg)?
                         };
-                        Ok((content, None))
+                        Ok((content, raw_svg, None))
                     })
                     .await,
             )
@@ -482,7 +514,7 @@ fn use_image(
             };
             blocking::unblock(move || -> Result<Option<_>, ImageCacheError> {
                 let mut ssh_bytes = None;
-                let image = match load {
+                let (image, raw_svg) = match load {
                     ImageRequest::Online { url, original } => {
                         load_image(&url, cache.as_ref(), &client, &svg, original)?
                     }
@@ -494,11 +526,18 @@ fn use_image(
                         }
                         let bytes = read_local_resource(&path, true, cache.as_ref())?;
                         if image::guess_format(&bytes).is_ok() {
-                            ImageContent::Raster(ImageAssetLoader::decode(&bytes, &svg)?)
+                            (
+                                ImageContent::Raster(ImageAssetLoader::decode(&bytes, &svg)?),
+                                None,
+                            )
                         } else {
-                            ImageContent::svg(Arc::new(
-                                svg.parse_svg(&bytes).map_err(anyhow::Error::from)?,
-                            ))
+                            let raw = std::str::from_utf8(&bytes).ok().map(Arc::<str>::from);
+                            (
+                                ImageContent::svg(Arc::new(
+                                    svg.parse_svg(&bytes).map_err(anyhow::Error::from)?,
+                                )),
+                                raw,
+                            )
                         }
                     }
                     ImageRequest::Remote { path, .. } => {
@@ -524,7 +563,7 @@ fn use_image(
                     }
                     ImageRequest::Embedded(_) => unreachable!(),
                 };
-                Ok(Some((image, ssh_bytes)))
+                Ok(Some((image, raw_svg, ssh_bytes)))
             })
             .await
             .transpose()
@@ -549,14 +588,19 @@ fn use_image(
                         if was_loaded && cached.is_some_and(|image| image.matches_fonts(&fonts)) {
                             return;
                         }
-                        let result = fetched.clone().and_then(|(image, ssh_bytes)| {
-                            if let Some(bytes) = ssh_bytes
-                                && !was_loaded
-                            {
-                                images.record_ssh_image(bytes)?;
+                        let (result, raw_svg) = match fetched.clone() {
+                            Ok((image, raw_svg, ssh_bytes)) => {
+                                if let Some(bytes) = ssh_bytes
+                                    && !was_loaded
+                                    && let Err(err) = images.record_ssh_image(bytes)
+                                {
+                                    (Err(err), None)
+                                } else {
+                                    (Ok(image), raw_svg)
+                                }
                             }
-                            Ok(image)
-                        });
+                            Err(err) => (Err(err), None),
+                        };
                         let fonts =
                             matches!(&result, Ok(ImageContent::Svg(svg, _)) if svg.has_text())
                                 .then(|| fonts.clone());
@@ -564,6 +608,7 @@ fn use_image(
                             request.clone(),
                             DisplayedImage {
                                 result,
+                                raw_svg,
                                 completed: now,
                                 fonts,
                             },
@@ -576,7 +621,7 @@ fn use_image(
                     cx.notify(view);
                 }
             }
-            if !displayed && let Some(Ok((ImageContent::Raster(image), _))) = fetched {
+            if !displayed && let Some(Ok((ImageContent::Raster(image), _, _))) = fetched {
                 cx.drop_image(image, None);
             }
             for view in pending.waiting_views.drain() {
@@ -614,7 +659,7 @@ fn load_image(
     client: &Client,
     svg: &SvgRenderer,
     original: bool,
-) -> Result<ImageContent> {
+) -> Result<(ImageContent, Option<Arc<str>>)> {
     let downloaded = download(url.clone(), client, MAX_DOWNLOAD_BYTES, cache)?;
     let image = decode(&downloaded.bytes, svg, original)?;
     if let (Some(cache), Some((key, version))) = (cache, downloaded.index) {
@@ -766,11 +811,23 @@ fn read_body(mut response: Response<Body>, max_bytes: u64) -> Result<Vec<u8>> {
         .read_to_vec()?)
 }
 
-fn decode_known_format(image: &Image, svg: &SvgRenderer) -> Result<ImageContent> {
+fn decode_known_format(
+    image: &Image,
+    svg: &SvgRenderer,
+) -> Result<(ImageContent, Option<Arc<str>>)> {
     if image.format() == GpuiImageFormat::Svg {
-        Ok(ImageContent::svg(Arc::new(svg.parse_svg(image.bytes())?)))
+        let raw = std::str::from_utf8(image.bytes())
+            .ok()
+            .map(Arc::<str>::from);
+        Ok((
+            ImageContent::svg(Arc::new(svg.parse_svg(image.bytes())?)),
+            raw,
+        ))
     } else {
-        Ok(ImageContent::Raster(image.to_image_data(svg.clone())?))
+        Ok((
+            ImageContent::Raster(image.to_image_data(svg.clone())?),
+            None,
+        ))
     }
 }
 
@@ -781,10 +838,18 @@ fn online_svg(svg: Arc<ParsedSvg>, original: bool) -> ImageContent {
     ImageContent::Svg(svg, dimensions.map(|extent| extent * scale))
 }
 
-fn decode(bytes: &[u8], svg: &SvgRenderer, original: bool) -> Result<ImageContent> {
+fn decode(
+    bytes: &[u8],
+    svg: &SvgRenderer,
+    original: bool,
+) -> Result<(ImageContent, Option<Arc<str>>)> {
     let Ok(format) = image::guess_format(bytes) else {
-        let parsed = svg.parse_standalone_svg(str::from_utf8(bytes)?)?;
-        return Ok(online_svg(Arc::new(parsed), original));
+        let text = str::from_utf8(bytes)?;
+        let parsed = svg.parse_standalone_svg(text)?;
+        return Ok((
+            online_svg(Arc::new(parsed), original),
+            Some(Arc::from(text)),
+        ));
     };
     ensure!(
         matches!(
@@ -824,9 +889,10 @@ fn decode(bytes: &[u8], svg: &SvgRenderer, original: bool) -> Result<ImageConten
     for pixel in image.chunks_exact_mut(4) {
         pixel.swap(0, 2);
     }
-    Ok(ImageContent::Raster(Arc::new(RenderImage::new([
-        Frame::new(image),
-    ]))))
+    Ok((
+        ImageContent::Raster(Arc::new(RenderImage::new([Frame::new(image)]))),
+        None,
+    ))
 }
 
 #[cfg(test)]
@@ -854,9 +920,11 @@ mod tests {
         ] {
             let mut bytes = Cursor::new(Vec::new());
             raster.write_to(&mut bytes, format)?;
-            let ImageContent::Raster(image) = decode(bytes.get_ref(), &svg, false)? else {
+            let (ImageContent::Raster(image), raw_svg) = decode(bytes.get_ref(), &svg, false)?
+            else {
                 anyhow::bail!("expected a raster image");
             };
+            assert!(raw_svg.is_none());
             assert_eq!(image.as_bytes(0).unwrap().len(), 8 * 4 * 4);
             assert!(
                 image.as_bytes(0).unwrap()[2] > 200,
@@ -868,9 +936,11 @@ mod tests {
             <rect width="3440" height="4" fill="red"/>
         </svg>"#;
         for (original, width) in [(false, 1720.), (true, 3440.)] {
-            let ImageContent::Svg(parsed, layout) = decode(badge, &svg, original)? else {
+            let (ImageContent::Svg(parsed, layout), raw_svg) = decode(badge, &svg, original)?
+            else {
                 anyhow::bail!("expected a parsed SVG");
             };
+            assert_eq!(raw_svg.as_deref(), std::str::from_utf8(badge).ok());
             assert_eq!(f32::from(parsed.size().width), 3440.);
             assert_eq!(f32::from(layout.width), width);
         }
@@ -878,7 +948,7 @@ mod tests {
         let mut bytes = Cursor::new(Vec::new());
         raster.write_to(&mut bytes, ImageFormat::Png)?;
         for (original, width) in [(false, 1720), (true, 2048)] {
-            let ImageContent::Raster(image) = decode(bytes.get_ref(), &svg, original)? else {
+            let (ImageContent::Raster(image), _) = decode(bytes.get_ref(), &svg, original)? else {
                 anyhow::bail!("expected a raster image");
             };
             assert_eq!(image.size(0).width.0, width);
@@ -898,9 +968,11 @@ mod tests {
             file.path().display()
         );
         let renderer = SvgRenderer::new(Arc::new(()));
-        let ImageContent::Svg(parsed, _) = decode(svg.as_bytes(), &renderer, false)? else {
+        let (ImageContent::Svg(parsed, _), raw_svg) = decode(svg.as_bytes(), &renderer, false)?
+        else {
             anyhow::bail!("expected a parsed SVG");
         };
+        assert_eq!(raw_svg.as_deref(), Some(svg.as_str()));
         let dimension = gpui::DevicePixels(2);
         let image = renderer.render_parsed(
             &parsed,
@@ -1038,13 +1110,15 @@ mod tests {
         fs::write(&local, test_svg())?;
         assert_eq!(read_local_resource(&local, true, Some(&cache))?, test_svg());
 
-        let first = load_image(&url, Some(&cache), &client, &svg, false)?;
+        let (first, first_raw) = load_image(&url, Some(&cache), &client, &svg, false)?;
         let reopened = ResourceCache::new(directory.path().to_owned());
-        let second = load_image(&url, Some(&reopened), &client, &svg, false)?;
+        let (second, second_raw) = load_image(&url, Some(&reopened), &client, &svg, false)?;
         let (ImageContent::Svg(first, _), ImageContent::Svg(second, layout)) = (first, second)
         else {
             anyhow::bail!("expected two parsed SVG trees");
         };
+        assert_eq!(first_raw.as_deref(), std::str::from_utf8(&test_svg()).ok());
+        assert_eq!(second_raw.as_deref(), std::str::from_utf8(&test_svg()).ok());
         assert!(!Arc::ptr_eq(&first, &second));
         assert_eq!(layout, gpui::size(gpui::px(8.), gpui::px(4.)));
         load_image(&url, Some(&reopened), &client, &svg, false)?;

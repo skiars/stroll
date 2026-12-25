@@ -6,6 +6,9 @@ use gpui_kit_assets::IconName;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use rust_i18n::t;
 
+use crate::doc_graphics::{DiagramContextMenuRequest, populate_diagram_menu, svg_copy_menu_items};
+use crate::image_viewer::PreviewCopy;
+
 use super::{
     Destination, DocReader, Heading, PreparedDocument, destination, is_markdown, line_fragment,
     link_destination_for_repo, online_images, single_line_fragment,
@@ -16,11 +19,15 @@ pub(super) struct Target {
     pub(super) link: Option<SharedString>,
     pub(super) image: Option<SharedString>,
     pub(super) heading_source: Option<usize>,
+    pub(super) diagram: Option<DiagramContextMenuRequest>,
 }
 
 impl Target {
     pub(super) fn is_empty(&self) -> bool {
-        self.link.is_none() && self.image.is_none() && self.heading_source.is_none()
+        self.link.is_none()
+            && self.image.is_none()
+            && self.heading_source.is_none()
+            && self.diagram.is_none()
     }
 }
 
@@ -60,7 +67,7 @@ pub(super) fn show(
                 .read_with(cx, |ws, _| ws.document_repository())
                 .ok()
                 .flatten();
-            let menu = PopupMenu::build(window, cx, |mut menu, _, _| {
+            let menu = PopupMenu::build(window, cx, |mut menu, _, cx| {
                 if !is_specific {
                     menu = menu.item(copy_item(t!("menu.copy"), IconName::Copy, selected.clone()));
                     let text = doc.text.clone();
@@ -76,11 +83,15 @@ pub(super) fn show(
                     );
                     return menu;
                 }
+                if let Some(diagram) = target.diagram {
+                    let preview_fn = doc.document.graphics.diagram_preview();
+                    menu = populate_diagram_menu(menu, diagram, preview_fn);
+                }
                 if let Some(ref link) = target.link {
                     menu = doc.link_menu(menu, link.clone(), repo.as_deref(), &reader);
                 }
                 if let Some(image) = target.image {
-                    let items = doc.image_menu_items(image, &reader);
+                    let items = doc.image_menu_items(image, &reader, cx);
                     if !items.is_empty() && !menu.is_empty() {
                         menu = menu.separator();
                     }
@@ -172,7 +183,7 @@ impl DocReader {
         menu
     }
 
-    pub(super) fn images(&self) -> online_images::DocumentImages {
+    pub(crate) fn images(&self) -> online_images::DocumentImages {
         online_images::DocumentImages {
             root: self.root.clone(),
             document: self.path.clone(),
@@ -184,16 +195,21 @@ impl DocReader {
     }
 
     pub(super) fn preview_image(&self, uri: &SharedString, window: &mut Window, cx: &mut App) {
-        let Some(source) = self.images().preview_source(uri, cx) else {
+        let images = self.images();
+        let Some(source) = images.preview_source(uri, cx) else {
             return;
         };
+        let copy = images.svg_copy_source(uri, cx).map(|svg| PreviewCopy {
+            svg,
+            mermaid_source: None,
+        });
         let title = if online_images::is_data_url(uri) {
             t!("image.embedded").into_owned().into()
         } else {
             uri.clone()
         };
         _ = self.workspace.update(cx, |workspace, cx| {
-            workspace.open_image_preview(source, title, window, cx)
+            workspace.open_image_preview(source, title, copy, window, cx)
         });
     }
 
@@ -241,9 +257,11 @@ impl DocReader {
         &self,
         image: SharedString,
         reader: &WeakEntity<Self>,
+        cx: &App,
     ) -> Vec<PopupMenuItem> {
         let mut items = Vec::new();
-        if self.images().can_preview(&image) {
+        let images = self.images();
+        if images.can_preview(&image) {
             let reader = reader.clone();
             let uri = image.clone();
             items.push(
@@ -258,6 +276,9 @@ impl DocReader {
                         });
                     }),
             );
+        }
+        if let Some(svg) = images.svg_copy_source(&image, cx) {
+            items.extend(svg_copy_menu_items(svg));
         }
         if online_images::is_data_url(&image) {
             return items;
@@ -565,6 +586,212 @@ mod tests {
         assert!(
             copied.contains("Introduction.") && copied.contains("Last line."),
             "unexpected copied selection: {copied:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn mermaid_context_menu_copies_png_svg_and_source(app: &mut gpui::TestAppContext) {
+        use crate::workspace::finish_scroll_navigation as frame;
+        use gpui::{
+            AppContext as _, ClipboardEntry, ImageFormat, Modifiers, MouseButton,
+            VisualTestContext, px, size,
+        };
+        use std::{
+            path::PathBuf,
+            time::{Duration, Instant},
+        };
+
+        app.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_reduce_motion(true);
+            crate::workspace::apply_theme(gpui_component::ThemeMode::Light, cx);
+        });
+        let mermaid_src = "flowchart LR\nA[Start] --> B[Finish]";
+        let source = format!("```mermaid\n{mermaid_src}\n```\n");
+        let (_, visual) = app.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                DocReader::new(
+                    PathBuf::new(),
+                    "diagram.md".into(),
+                    PreparedDocument::new(source).unwrap(),
+                    None,
+                    WeakEntity::new_invalid(),
+                    window,
+                    cx,
+                )
+            });
+            gpui_component::Root::new(view, window, cx)
+        });
+        let visual: &mut VisualTestContext = visual;
+        visual.simulate_resize(size(px(900.), px(640.)));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let diagram_pos = loop {
+            frame(visual);
+            if let Some(bounds) = visual.debug_bounds("document-mermaid-image") {
+                break bounds.center();
+            }
+            assert!(Instant::now() < deadline, "Timed out rendering mermaid");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+
+        let open_menu = |visual: &mut VisualTestContext| {
+            visual.simulate_mouse_down(diagram_pos, MouseButton::Right, Modifiers::none());
+            visual.simulate_mouse_up(diagram_pos, MouseButton::Right, Modifiers::none());
+            frame(visual);
+            assert!(
+                visual.debug_bounds("popup-menu-surface").is_some(),
+                "expected mermaid context menu"
+            );
+        };
+
+        // Menu order without preview_fn: Copy as PNG, Copy as SVG, Copy code.
+        open_menu(visual);
+        visual.simulate_keystrokes("down enter");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let png_bytes = loop {
+            frame(visual);
+            if let Some(bytes) = visual.read_from_clipboard().and_then(|item| {
+                item.entries().iter().find_map(|entry| match entry {
+                    ClipboardEntry::Image(img) if img.format == ImageFormat::Png => {
+                        Some(img.bytes.clone())
+                    }
+                    _ => None,
+                })
+            }) {
+                break bytes;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Timed out copying mermaid as PNG"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let decoded = image::load_from_memory_with_format(&png_bytes, image::ImageFormat::Png)
+            .unwrap()
+            .into_rgba8();
+        assert_eq!(decoded.get_pixel(0, 0).0, [255, 255, 255, 255]);
+
+        open_menu(visual);
+        visual.simulate_keystrokes("down down enter");
+        frame(visual);
+        let svg_item = visual.read_from_clipboard().expect("SVG clipboard item");
+        assert!(svg_item.entries().iter().any(|entry| matches!(
+            entry,
+            ClipboardEntry::Image(img)
+                if img.format == ImageFormat::Svg
+                    && std::str::from_utf8(&img.bytes).is_ok_and(|s| s.contains("<svg"))
+        )));
+        assert!(svg_item.text().is_some_and(|text| text.contains("<svg")));
+
+        open_menu(visual);
+        visual.simulate_keystrokes("down down down enter");
+        frame(visual);
+        assert_eq!(
+            visual.read_from_clipboard().and_then(|item| item.text()),
+            Some(mermaid_src.to_owned())
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn inline_svg_context_menu_copies_png_and_svg(app: &mut gpui::TestAppContext) {
+        use crate::workspace::finish_scroll_navigation as frame;
+        use gpui::{
+            AppContext as _, ClipboardEntry, ImageFormat, Modifiers, MouseButton,
+            VisualTestContext, px, size,
+        };
+        use std::{
+            path::PathBuf,
+            time::{Duration, Instant},
+        };
+
+        app.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let source = "<div>\n<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"60\" height=\"40\"><rect x=\"20\" y=\"10\" width=\"20\" height=\"20\" fill=\"#4f6bed\"/></svg>\n</div>\n";
+        let mut reader = None;
+        let (_, visual) = app.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                DocReader::new(
+                    PathBuf::new(),
+                    "inline.md".into(),
+                    PreparedDocument::new(source.into()).unwrap(),
+                    None,
+                    WeakEntity::new_invalid(),
+                    window,
+                    cx,
+                )
+            });
+            reader = Some(view.clone());
+            gpui_component::Root::new(view, window, cx)
+        });
+        let reader = reader.unwrap();
+        let visual: &mut VisualTestContext = visual;
+        visual.simulate_resize(size(px(800.), px(480.)));
+        frame(visual);
+        let svg_pos = visual.update(|_, cx| reader.read(cx).block_bounds(0, cx).center());
+
+        let open_menu = |visual: &mut VisualTestContext| {
+            visual.simulate_mouse_down(svg_pos, MouseButton::Right, Modifiers::none());
+            visual.simulate_mouse_up(svg_pos, MouseButton::Right, Modifiers::none());
+            frame(visual);
+            assert!(
+                visual.debug_bounds("popup-menu-surface").is_some(),
+                "expected inline SVG context menu"
+            );
+        };
+
+        // Menu order: Preview Image, Copy as PNG, Copy as SVG.
+        open_menu(visual);
+        visual.simulate_keystrokes("down down down enter");
+        frame(visual);
+        let svg_item = visual.read_from_clipboard().expect("SVG clipboard item");
+        assert!(svg_item.entries().iter().any(|entry| matches!(
+            entry,
+            ClipboardEntry::Image(img)
+                if img.format == ImageFormat::Svg
+                    && std::str::from_utf8(&img.bytes).is_ok_and(|s| s.contains("<svg"))
+        )));
+        let copied_svg = svg_item.text().expect("SVG text entry");
+        assert!(
+            copied_svg.contains("<svg") && copied_svg.contains("#4f6bed"),
+            "unexpected copied svg: {copied_svg:?}"
+        );
+
+        open_menu(visual);
+        visual.simulate_keystrokes("down down enter");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let png_bytes = loop {
+            frame(visual);
+            if let Some(bytes) = visual.read_from_clipboard().and_then(|item| {
+                item.entries().iter().find_map(|entry| match entry {
+                    ClipboardEntry::Image(img) if img.format == ImageFormat::Png => {
+                        Some(img.bytes.clone())
+                    }
+                    _ => None,
+                })
+            }) {
+                break bytes;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Timed out copying inline SVG as PNG"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let decoded = image::load_from_memory_with_format(&png_bytes, image::ImageFormat::Png)
+            .unwrap()
+            .into_rgba8();
+        assert_eq!(decoded.get_pixel(0, 0).0[3], 0, "svg: {copied_svg:?}");
+        assert_eq!(
+            decoded
+                .get_pixel(decoded.width() / 2, decoded.height() / 2)
+                .0,
+            [0x4f, 0x6b, 0xed, 255],
+            "dims: {:?}, svg: {copied_svg:?}",
+            decoded.dimensions()
         );
     }
 }

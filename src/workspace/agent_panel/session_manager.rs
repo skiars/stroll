@@ -232,6 +232,7 @@ impl Workspace {
                             let _ = weak.update(cx, |_, cx| cx.notify());
                         },
                         None,
+                        None,
                         cx,
                     )
                     .0

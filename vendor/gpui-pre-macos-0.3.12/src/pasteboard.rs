@@ -171,39 +171,47 @@ impl Pasteboard {
             }
             [ClipboardEntry::ExternalPaths(_)] => {}
             _ => {
-                // Agus NB: We're currently only writing string entries to the clipboard when we have more than one.
-                //
-                // This was the existing behavior before I refactored the outer clipboard code:
-                // https://github.com/zed-industries/zed/blob/65f7412a0265552b06ce122655369d6cc7381dd6/crates/gpui/src/platform/mac/platform.rs#L1060-L1110
-                //
-                // Note how `any_images` is always `false`. We should fix that, but that's orthogonal to the refactor.
+                self.inner.clearContents();
 
-                let mut combined = ClipboardString {
-                    text: String::new(),
-                    metadata: None,
-                };
+                let mut combined: Option<ClipboardString> = None;
+                let mut written_formats: Vec<ImageFormat> = Vec::new();
 
                 for entry in item.entries {
                     match entry {
                         ClipboardEntry::String(text) => {
+                            let combined = combined.get_or_insert_with(|| ClipboardString {
+                                text: String::new(),
+                                metadata: None,
+                            });
                             combined.text.push_str(&text.text());
                             if combined.metadata.is_none() {
                                 combined.metadata = text.metadata;
                             }
                         }
-                        _ => {}
+                        ClipboardEntry::Image(image) => {
+                            if !written_formats.contains(&image.format) {
+                                written_formats.push(image.format);
+                                self.set_image(&image);
+                            }
+                        }
+                        ClipboardEntry::ExternalPaths(_) => {}
                     }
                 }
 
-                self.write_plaintext(&combined);
+                if let Some(combined) = combined {
+                    self.set_plaintext(&combined);
+                }
             }
         }
     }
 
     fn write_plaintext(&self, string: &ClipboardString) {
-        unsafe {
-            self.inner.clearContents();
+        self.inner.clearContents();
+        self.set_plaintext(string);
+    }
 
+    fn set_plaintext(&self, string: &ClipboardString) {
+        unsafe {
             let text_bytes = NSData::with_bytes(string.text.as_bytes());
             self.inner
                 .setData_forType(Some(&text_bytes), NSPasteboardTypeString);
@@ -223,7 +231,10 @@ impl Pasteboard {
 
     fn write_image(&self, image: &Image) {
         self.inner.clearContents();
+        self.set_image(image);
+    }
 
+    fn set_image(&self, image: &Image) {
         let bytes = NSData::with_bytes(&image.bytes);
 
         self.inner
@@ -475,6 +486,30 @@ mod tests {
             }
             other => panic!("expected Image, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_write_image_and_string_entries() {
+        let pasteboard = Pasteboard::unique();
+        let xml = r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"/>"#;
+        let svg = gpui::Image::from_bytes(ImageFormat::Svg, xml.as_bytes().to_vec());
+        let item = ClipboardItem {
+            entries: vec![
+                ClipboardEntry::Image(svg),
+                ClipboardEntry::String(ClipboardString::new(xml.to_string())),
+            ],
+        };
+        pasteboard.write(item);
+        assert_eq!(
+            pasteboard.data_for_type(UTType::svg().inner()).as_deref(),
+            Some(xml.as_bytes())
+        );
+        assert_eq!(
+            pasteboard
+                .data_for_type(unsafe { NSPasteboardTypeString })
+                .as_deref(),
+            Some(xml.as_bytes())
+        );
     }
 
     unsafe fn simulate_external_file_copy(pasteboard: &Pasteboard, paths: &[&str]) {

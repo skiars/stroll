@@ -824,6 +824,27 @@ mod tests {
         back(visual, text_link);
 
         let image = image_position(visual);
+        // Wait for the local SVG image to finish loading so Copy as PNG/SVG appear.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            frame(visual);
+            let loaded = visual.update(|_, cx| {
+                workspace
+                    .read(cx)
+                    .doc
+                    .as_ref()
+                    .unwrap()
+                    .read(cx)
+                    .images()
+                    .svg_copy_source(&IMAGE.into(), cx)
+                    .is_some()
+            });
+            if loaded {
+                break;
+            }
+            assert!(Instant::now() < deadline, "Timed out loading {IMAGE}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         visual.simulate_click(image, Modifiers::none());
         frame(visual);
         assert!(visual.debug_bounds("image-preview-close").is_some());
@@ -841,12 +862,50 @@ mod tests {
         frame(visual);
 
         open_menu(visual, image);
+        visual.simulate_keystrokes("down down down down enter");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let png_bytes = loop {
+            frame(visual);
+            if let Some(bytes) = visual.read_from_clipboard().and_then(|item| {
+                item.entries().iter().find_map(|entry| match entry {
+                    gpui::ClipboardEntry::Image(img) if img.format == gpui::ImageFormat::Png => {
+                        Some(img.bytes.clone())
+                    }
+                    _ => None,
+                })
+            }) {
+                break bytes;
+            }
+            assert!(Instant::now() < deadline, "Timed out copying SVG as PNG");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let decoded =
+            image::load_from_memory_with_format(&png_bytes, image::ImageFormat::Png)?.into_rgba8();
+        assert!(decoded.width() >= 96 && decoded.height() >= 64);
+
+        open_menu(visual, image);
         visual.simulate_keystrokes("down down down down down enter");
+        frame(visual);
+        let svg_item = visual.read_from_clipboard().expect("SVG clipboard item");
+        assert!(svg_item.entries().iter().any(|entry| matches!(
+            entry,
+            gpui::ClipboardEntry::Image(img)
+                if img.format == gpui::ImageFormat::Svg
+                    && std::str::from_utf8(&img.bytes).is_ok_and(|s| s.contains("<svg"))
+        )));
+        assert!(
+            svg_item
+                .text()
+                .is_some_and(|text| text.contains("<svg") && text.contains("fill=\"blue\""))
+        );
+
+        open_menu(visual, image);
+        visual.simulate_keystrokes("down down down down down down down enter");
         assert_clipboard(visual, IMAGE);
         frame(visual);
 
         open_menu(visual, image);
-        visual.simulate_keystrokes("down down down down down down enter");
+        visual.simulate_keystrokes("down down down down down down down down enter");
         assert_clipboard(visual, "Screenshot");
         frame(visual);
 
@@ -865,7 +924,7 @@ mod tests {
         assert_eq!(visual.update(|window, cx| window.focused(cx)), focus);
 
         open_menu(visual, image);
-        visual.simulate_keystrokes("down down down down enter");
+        visual.simulate_keystrokes("down down down down down down enter");
         frame(visual);
         visual.update(|_, cx| {
             let this = workspace.read(cx);

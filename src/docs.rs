@@ -30,7 +30,9 @@ use url::Url;
 
 use crate::{
     ai::{DocumentTranslations, document_prose_keys},
-    doc_graphics::{self, DiagramPreviewFn, GraphicDisplayMode, GraphicKind, Graphics},
+    doc_graphics::{
+        self, DiagramContextMenuFn, DiagramPreviewFn, GraphicDisplayMode, GraphicKind, Graphics,
+    },
     paths,
     repository::{
         Entry, Repository, decode_markdown,
@@ -451,6 +453,7 @@ pub(crate) fn update_panel_text_view(
     source: impl Into<SharedString>,
     on_graphics_ready: impl Fn(&mut App) + Send + Sync + 'static,
     on_diagram_preview: Option<Arc<DiagramPreviewFn>>,
+    on_diagram_context_menu: Option<Arc<DiagramContextMenuFn>>,
     cx: &mut Context<TextViewState>,
 ) -> MarkdownExtensions {
     let source = source.into();
@@ -461,6 +464,9 @@ pub(crate) fn update_panel_text_view(
             prepared_markdown_extensions(&ast, source.as_ref(), GraphicDisplayMode::Panel);
         if let Some(preview) = on_diagram_preview {
             graphics.set_diagram_preview(preview);
+        }
+        if let Some(handler) = on_diagram_context_menu {
+            graphics.set_diagram_context_menu(handler);
         }
         let text = cx.weak_entity();
         graphics.observe(move |_, cx| {
@@ -480,6 +486,7 @@ pub(crate) fn build_panel_text_view(
     source: impl Into<SharedString>,
     on_graphics_ready: impl Fn(&mut App) + Send + Sync + 'static,
     on_diagram_preview: Option<Arc<DiagramPreviewFn>>,
+    on_diagram_context_menu: Option<Arc<DiagramContextMenuFn>>,
     cx: &mut Context<TextViewState>,
 ) -> (TextViewState, MarkdownExtensions) {
     let source = source.into();
@@ -490,6 +497,9 @@ pub(crate) fn build_panel_text_view(
             prepared_markdown_extensions(&ast, source.as_ref(), GraphicDisplayMode::Panel);
         if let Some(preview) = on_diagram_preview {
             graphics.set_diagram_preview(preview);
+        }
+        if let Some(handler) = on_diagram_context_menu {
+            graphics.set_diagram_context_menu(handler);
         }
         let text = cx.weak_entity();
         graphics.observe(move |_, cx| {
@@ -1688,14 +1698,33 @@ impl DocReader {
         });
         if workspace.upgrade().is_some() {
             let preview_ws = workspace.clone();
-            document
-                .graphics
-                .set_diagram_preview(Arc::new(move |source, title, window, cx| {
-                    _ = preview_ws.update(cx, |workspace, cx| {
-                        workspace.open_image_preview(source, title, window, cx);
+            document.graphics.set_diagram_preview(Arc::new(
+                move |source, title, copy, window, cx| {
+                    let copy = copy.map(|copy| crate::image_viewer::PreviewCopy {
+                        svg: copy.svg,
+                        mermaid_source: Some(copy.source),
                     });
-                }));
+                    _ = preview_ws.update(cx, |workspace, cx| {
+                        workspace.open_image_preview(source, title, copy, window, cx);
+                    });
+                },
+            ));
         }
+        let diagram_menu_reader = cx.weak_entity();
+        document.graphics.set_diagram_context_menu(Arc::new(
+            move |request, position, window, cx| {
+                context_menu::show(
+                    diagram_menu_reader.clone(),
+                    context_menu::Target {
+                        diagram: Some(request),
+                        ..Default::default()
+                    },
+                    position,
+                    window,
+                    cx,
+                );
+            },
+        ));
         let mut reader = Self {
             typography: crate::config::Docs::default(),
             root,
@@ -2551,6 +2580,7 @@ impl Render for DocReader {
                         link: link.cloned(),
                         image: image.cloned(),
                         heading_source: Some(offset),
+                        diagram: None,
                     },
                     position,
                     window,

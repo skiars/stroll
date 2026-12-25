@@ -10,13 +10,15 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, ClipboardItem, Font, Image, ImageContent, ImageFormat, ImageSource,
-    InteractiveElement as _, IntoElement, MouseButton, ObjectFit, ParentElement as _, ParsedSvg,
-    SharedString, StatefulInteractiveElement as _, Styled, StyledImage as _, SvgRenderer, Window,
-    canvas, div, img, px, transparent_black,
+    App, ClipboardEntry, ClipboardItem, ClipboardString, DevicePixels, Font, Image, ImageContent,
+    ImageFormat, ImageSource, InteractiveElement as _, IntoElement, MouseButton, ObjectFit,
+    ParentElement as _, ParsedSvg, Pixels, Point, Rgba, SharedString,
+    StatefulInteractiveElement as _, Styled, StyledImage as _, SvgRenderer, SvgSize, Window,
+    canvas, div, img, px, size, transparent_black,
 };
 use gpui_component::{
     ActiveTheme, ThemeMode, h_flex,
+    menu::{PopupMenu, PopupMenuItem},
     scroll::ScrollableElement as _,
     text::{
         InlineElement, InlineRenderContext, MarkdownExtensions, MarkdownNode, MarkdownParseContext,
@@ -35,8 +37,169 @@ pub enum GraphicDisplayMode {
     Hover,
 }
 
+#[derive(Clone)]
+pub(crate) struct SvgCopySource {
+    pub parsed: Option<Arc<ParsedSvg>>,
+    pub raw_svg: Arc<str>,
+    pub png_background: Option<Rgba>,
+    pub png_padding: f32,
+}
+
+#[derive(Clone)]
+pub(crate) struct DiagramCopyData {
+    pub svg: SvgCopySource,
+    pub source: SharedString,
+}
+
+#[derive(Clone)]
+pub(crate) struct DiagramContextMenuRequest {
+    pub copy: DiagramCopyData,
+    pub preview: Option<(ImageSource, SharedString)>,
+}
+
 pub(crate) type DiagramPreviewFn =
-    dyn Fn(ImageSource, SharedString, &mut Window, &mut App) + Send + Sync;
+    dyn Fn(ImageSource, SharedString, Option<DiagramCopyData>, &mut Window, &mut App) + Send + Sync;
+
+pub(crate) type DiagramContextMenuFn =
+    dyn Fn(DiagramContextMenuRequest, Point<Pixels>, &mut Window, &mut App) + Send + Sync;
+
+const MAX_PNG_EDGE: f32 = 8192.;
+const MAX_PNG_PIXELS: f64 = 16_000_000.;
+const DIAGRAM_PNG_PADDING: f32 = 12.;
+
+pub(crate) fn copy_svg_to_clipboard(raw_svg: &str, window: &mut Window, cx: &mut App) {
+    let item = ClipboardItem {
+        entries: vec![
+            ClipboardEntry::Image(Image::from_bytes(
+                ImageFormat::Svg,
+                raw_svg.as_bytes().to_vec(),
+            )),
+            ClipboardEntry::String(ClipboardString::new(raw_svg.to_owned())),
+        ],
+    };
+    cx.write_to_clipboard(item);
+    crate::workspace::toast::copied_status("svg-copied", t!("docs.svg_copied"), window, cx);
+}
+
+pub(crate) fn copy_svg_as_png(source: SvgCopySource, window: &mut Window, cx: &mut App) {
+    let base_scale = window.scale_factor().max(2.);
+    let renderer = DocumentFonts::from_theme(cx).svg_renderer(cx);
+    window
+        .spawn(cx, async move |cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let parsed = match source.parsed {
+                        Some(parsed) => parsed,
+                        None => Arc::new(renderer.parse_standalone_svg(&source.raw_svg)?),
+                    };
+                    let intrinsic = parsed.size();
+                    let w = f32::from(intrinsic.width);
+                    let h = f32::from(intrinsic.height);
+                    ensure!(
+                        w.is_finite() && h.is_finite() && w > 0. && h > 0.,
+                        t!("docs.svg_invalid_size")
+                    );
+                    let padding = source.png_padding.max(0.);
+                    let total_w = w + padding * 2.;
+                    let total_h = h + padding * 2.;
+                    let scale = base_scale
+                        .min((MAX_PNG_EDGE / total_w).min(MAX_PNG_EDGE / total_h))
+                        .min(
+                            (MAX_PNG_PIXELS / (f64::from(total_w) * f64::from(total_h))).sqrt()
+                                as f32,
+                        );
+                    ensure!(scale.is_finite() && scale > 0., t!("docs.svg_size_limit"));
+                    let svg_size = size(
+                        DevicePixels((w * scale).round().max(1.) as i32),
+                        DevicePixels((h * scale).round().max(1.) as i32),
+                    );
+                    let pad = DevicePixels((padding * scale).round() as i32);
+                    renderer.render_parsed_png(
+                        &parsed,
+                        SvgSize::ExactSize(svg_size),
+                        source.png_background,
+                        pad,
+                    )
+                })
+                .await;
+            let _ = cx.update(|window, cx| match result {
+                Ok(png) => {
+                    cx.write_to_clipboard(ClipboardItem::new_image(&Image::from_bytes(
+                        ImageFormat::Png,
+                        png,
+                    )));
+                    crate::workspace::toast::copied_status(
+                        "png-copied",
+                        t!("docs.png_copied"),
+                        window,
+                        cx,
+                    );
+                }
+                Err(error) => {
+                    eprintln!("Could not copy SVG as PNG: {error:#}");
+                    crate::workspace::toast::error(window, cx, t!("docs.copy_png_failed"));
+                }
+            });
+        })
+        .detach();
+}
+
+pub(crate) fn svg_copy_menu_items(svg: SvgCopySource) -> Vec<PopupMenuItem> {
+    let png_source = svg.clone();
+    let raw_svg = svg.raw_svg;
+    vec![
+        PopupMenuItem::new(t!("docs.copy_as_png"))
+            .icon(IconName::Image)
+            .on_click(move |_, window, cx| {
+                copy_svg_as_png(png_source.clone(), window, cx);
+            }),
+        PopupMenuItem::new(t!("docs.copy_as_svg"))
+            .icon(IconName::FileCode)
+            .on_click(move |_, window, cx| {
+                copy_svg_to_clipboard(&raw_svg, window, cx);
+            }),
+    ]
+}
+
+pub(crate) fn populate_diagram_menu(
+    mut menu: PopupMenu,
+    request: DiagramContextMenuRequest,
+    preview_fn: Option<Arc<DiagramPreviewFn>>,
+) -> PopupMenu {
+    let copy_data = request.copy;
+    if let (Some(preview_fn), Some((source, title))) = (preview_fn, request.preview) {
+        let preview_copy = copy_data.clone();
+        menu = menu
+            .item(
+                PopupMenuItem::new(t!("docs.preview_diagram"))
+                    .icon(IconName::Eye)
+                    .on_click(move |_, window, cx| {
+                        let preview_fn = preview_fn.clone();
+                        let source = source.clone();
+                        let title = title.clone();
+                        let preview_copy = preview_copy.clone();
+                        // Let the menu restore focus before the preview saves it.
+                        window.defer(cx, move |window, cx| {
+                            preview_fn(source, title, Some(preview_copy), window, cx);
+                        });
+                    }),
+            )
+            .separator();
+    }
+    for item in svg_copy_menu_items(copy_data.svg) {
+        menu = menu.item(item);
+    }
+    let raw_source = copy_data.source;
+    menu.item(
+        PopupMenuItem::new(t!("docs.copy_code"))
+            .icon(IconName::Copy)
+            .on_click(move |_, window, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(raw_source.to_string()));
+                crate::workspace::toast::copied(raw_source.as_ref(), window, cx);
+            }),
+    )
+}
 
 const GRAPHIC_HOVER_GROUP: &str = "doc-graphic-block";
 
@@ -71,6 +234,7 @@ impl GraphicKind {
 #[derive(Clone)]
 struct Picture<T = Arc<Image>> {
     image: T,
+    raw_svg: Arc<str>,
     width: f32,
     height: f32,
     baseline: f32,
@@ -155,6 +319,7 @@ struct GeneratedGraphics {
     pending: usize,
     observer: Option<Arc<GraphicObserver>>,
     diagram_preview: Option<Arc<DiagramPreviewFn>>,
+    diagram_context_menu: Option<Arc<DiagramContextMenuFn>>,
 }
 
 #[derive(Default)]
@@ -182,8 +347,16 @@ impl Graphics {
         self.generated.lock().unwrap().diagram_preview = Some(preview);
     }
 
-    fn diagram_preview(&self) -> Option<Arc<DiagramPreviewFn>> {
+    pub(crate) fn diagram_preview(&self) -> Option<Arc<DiagramPreviewFn>> {
         self.generated.lock().unwrap().diagram_preview.clone()
+    }
+
+    pub(crate) fn set_diagram_context_menu(&self, handler: Arc<DiagramContextMenuFn>) {
+        self.generated.lock().unwrap().diagram_context_menu = Some(handler);
+    }
+
+    fn diagram_context_menu(&self) -> Option<Arc<DiagramContextMenuFn>> {
+        self.generated.lock().unwrap().diagram_context_menu.clone()
     }
 
     pub(crate) fn reuse_ready(&self, previous: &Self, remap: impl Fn(usize) -> Option<usize>) {
@@ -287,6 +460,7 @@ impl Graphics {
                         .and_then(|picture| {
                             Ok(Picture {
                                 image: Arc::new(renderer.parse_svg(picture.image.bytes())?),
+                                raw_svg: picture.raw_svg,
                                 width: picture.width,
                                 height: picture.height,
                                 baseline: picture.baseline,
@@ -399,11 +573,11 @@ impl GraphicPlugin {
         }
     }
 
-    fn preview_svg_for_diagram(
+    fn preview_picture_for_diagram(
         &self,
         request: &GraphicRequest,
-        fallback_svg: &Arc<ParsedSvg>,
-    ) -> Arc<ParsedSvg> {
+        fallback: &Picture<Arc<ParsedSvg>>,
+    ) -> Picture<Arc<ParsedSvg>> {
         let base_request = GraphicRequest {
             reflowed: false,
             ..request.clone()
@@ -415,10 +589,10 @@ impl GraphicPlugin {
             .images
             .get(&base_request)
             .and_then(|state| match state {
-                GraphicState::Ready(Ok(picture)) => Some(picture.image.clone()),
+                GraphicState::Ready(Ok(picture)) => Some(picture.clone()),
                 _ => None,
             })
-            .unwrap_or_else(|| fallback_svg.clone())
+            .unwrap_or_else(|| fallback.clone())
     }
 
     fn render_diagram(
@@ -492,6 +666,7 @@ impl GraphicPlugin {
             .then(|| self.graphics.diagram_preview())
             .flatten();
         let mut overlay = None;
+        let mut diagram_context = None;
         let picture = match resolved {
             None => div().h(px(24.)).into_any_element(),
             Some(Err(state)) => graphic_error(
@@ -515,22 +690,54 @@ impl GraphicPlugin {
                 let width = diagram.picture.width * scale;
                 let height = diagram.picture.height * scale;
                 let overflows = !is_hover && width > diagram.width + 0.5;
+                let raw_source: SharedString = node.as_text().to_owned().into();
+                let canonical = (!is_hover)
+                    .then(|| self.preview_picture_for_diagram(&request, &diagram.picture));
+                let copy_data = canonical.as_ref().map(|picture| DiagramCopyData {
+                    svg: SvgCopySource {
+                        parsed: Some(picture.image.clone()),
+                        raw_svg: picture.raw_svg.clone(),
+                        png_background: Some(mermaid::surface_rgba(diagram.dark)),
+                        png_padding: DIAGRAM_PNG_PADDING,
+                    },
+                    source: raw_source.clone(),
+                });
                 let preview_svg = preview_fn
                     .as_ref()
-                    .map(|_| self.preview_svg_for_diagram(&request, &diagram.picture.image));
+                    .and(canonical.as_ref())
+                    .map(|picture| picture.image.clone());
+                if let Some(copy_data) = copy_data.clone() {
+                    let preview = preview_fn
+                        .as_ref()
+                        .zip(preview_svg.as_ref())
+                        .map(|(_, svg)| {
+                            (
+                                ImageContent::svg(svg.clone()).into(),
+                                SharedString::from("Mermaid"),
+                            )
+                        });
+                    let request = DiagramContextMenuRequest {
+                        copy: copy_data,
+                        preview,
+                    };
+                    let menu_handler = self.graphics.diagram_context_menu();
+                    let preview_fallback = preview_fn.clone();
+                    diagram_context = Some((request, menu_handler, preview_fallback));
+                }
                 let mut img_el = diagram
                     .picture
                     .element(scale)
                     .id(("document-mermaid-raster", offset))
                     .debug_selector(|| "document-mermaid-image".into());
-                if let (Some(preview_fn), Some(preview_svg)) =
-                    (preview_fn.clone(), preview_svg.clone())
+                if let (Some(preview_fn), Some(preview_svg), Some(preview_copy)) =
+                    (preview_fn.clone(), preview_svg.clone(), copy_data.clone())
                 {
                     img_el = img_el.cursor_pointer().on_click(move |_, window, cx| {
                         cx.stop_propagation();
                         preview_fn(
                             ImageContent::svg(preview_svg.clone()).into(),
                             "Mermaid".into(),
+                            Some(preview_copy.clone()),
                             window,
                             cx,
                         );
@@ -547,7 +754,6 @@ impl GraphicPlugin {
                     .h(px(height + if overflows { 8. } else { 0. }));
                 if !is_hover {
                     let colors = crate::workspace::Palette::for_mode(cx.theme().mode);
-                    let raw_source: SharedString = node.as_text().to_owned().into();
                     let copy_btn = crate::workspace::compact_icon_button(
                         ("doc-diagram-copy", offset),
                         IconName::Copy,
@@ -561,28 +767,28 @@ impl GraphicPlugin {
                         cx.write_to_clipboard(ClipboardItem::new_string(raw_source.to_string()));
                         crate::workspace::toast::copied(raw_source.as_ref(), window, cx);
                     });
-                    let preview_btn =
-                        preview_fn
-                            .zip(preview_svg)
-                            .map(|(preview_fn, preview_svg)| {
-                                crate::workspace::compact_icon_button(
-                                    ("doc-diagram-preview", offset),
-                                    IconName::Maximize2,
-                                    t!("docs.preview_diagram"),
-                                )
-                                .debug_selector(|| "doc-diagram-preview".into())
-                                .size(px(18.))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(move |_, window, cx| {
-                                    cx.stop_propagation();
-                                    preview_fn(
-                                        ImageContent::svg(preview_svg.clone()).into(),
-                                        "Mermaid".into(),
-                                        window,
-                                        cx,
-                                    );
-                                })
-                            });
+                    let preview_btn = preview_fn.zip(preview_svg).zip(copy_data).map(
+                        |((preview_fn, preview_svg), preview_copy)| {
+                            crate::workspace::compact_icon_button(
+                                ("doc-diagram-preview", offset),
+                                IconName::Maximize2,
+                                t!("docs.preview_diagram"),
+                            )
+                            .debug_selector(|| "doc-diagram-preview".into())
+                            .size(px(18.))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                preview_fn(
+                                    ImageContent::svg(preview_svg.clone()).into(),
+                                    "Mermaid".into(),
+                                    Some(preview_copy.clone()),
+                                    window,
+                                    cx,
+                                );
+                            })
+                        },
+                    );
                     overlay = Some(
                         h_flex()
                             .id(("doc-diagram-overlay", offset))
@@ -661,13 +867,65 @@ impl GraphicPlugin {
                 .border_color(colors.border.opacity(0.55))
                 .px_2()
                 .py_1p5()
+                .when_some(
+                    diagram_context,
+                    |el, (request, menu_handler, preview_fallback)| {
+                        el.on_mouse_up(MouseButton::Right, move |event, window, cx| {
+                            cx.stop_propagation();
+                            if let Some(handler) = &menu_handler {
+                                handler(request.clone(), event.position, window, cx);
+                            } else {
+                                let request = request.clone();
+                                let preview_fallback = preview_fallback.clone();
+                                let position = event.position;
+                                window.defer(cx, move |window, cx| {
+                                    let menu = PopupMenu::build(window, cx, move |menu, _, _| {
+                                        populate_diagram_menu(menu, request, preview_fallback)
+                                    });
+                                    if !menu.read(cx).is_empty() {
+                                        PopupMenu::show_at(menu, position, window, cx);
+                                    }
+                                });
+                            }
+                        })
+                    },
+                )
                 .child(measured)
                 .children(overlay)
                 .into_any_element()
         } else {
             measured
                 .when(self.mode != GraphicDisplayMode::Hover, |el| {
-                    el.group(GRAPHIC_HOVER_GROUP).children(overlay)
+                    el.group(GRAPHIC_HOVER_GROUP)
+                        .when_some(
+                            diagram_context,
+                            |el, (request, menu_handler, preview_fallback)| {
+                                el.on_mouse_up(MouseButton::Right, move |event, window, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(handler) = &menu_handler {
+                                        handler(request.clone(), event.position, window, cx);
+                                    } else {
+                                        let request = request.clone();
+                                        let preview_fallback = preview_fallback.clone();
+                                        let position = event.position;
+                                        window.defer(cx, move |window, cx| {
+                                            let menu =
+                                                PopupMenu::build(window, cx, move |menu, _, _| {
+                                                    populate_diagram_menu(
+                                                        menu,
+                                                        request,
+                                                        preview_fallback,
+                                                    )
+                                                });
+                                            if !menu.read(cx).is_empty() {
+                                                PopupMenu::show_at(menu, position, window, cx);
+                                            }
+                                        });
+                                    }
+                                })
+                            },
+                        )
+                        .children(overlay)
                 })
                 .into_any_element()
         }
@@ -985,8 +1243,10 @@ fn formula(source: &str, dark: bool, inline: bool) -> Result<Picture> {
         SvgColorSyntax::Rgb,
     );
     let (width, height) = svg_size(&svg)?;
+    let raw_svg: Arc<str> = svg.as_str().into();
     Ok(Picture {
         image: Arc::new(Image::from_bytes(ImageFormat::Svg, svg.into_bytes())),
+        raw_svg,
         width,
         height,
         baseline: (list.height * f64::from(MATH_FONT_SIZE) + padding) as f32,
@@ -1061,6 +1321,7 @@ mod tests {
                 DiagramPresentation {
                     picture: Picture {
                         image: svg.clone(),
+                        raw_svg: picture.raw_svg,
                         width: picture.width,
                         height: picture.height,
                         baseline: picture.baseline,
@@ -1096,5 +1357,45 @@ mod tests {
             assert!(picture.baseline > 0. && picture.baseline < picture.height);
             picture.image.to_image_data(rasterizer.clone()).unwrap();
         }
+    }
+
+    #[test]
+    fn render_parsed_png_handles_background_padding_and_transparency() -> Result<()> {
+        let renderer = gpui::SvgRenderer::new(Arc::new(()));
+        let opaque_svg = renderer.parse_svg(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10" fill="#4f6bed"/></svg>"##,
+        )?;
+        let png = renderer.render_parsed_png(
+            &opaque_svg,
+            SvgSize::ScaleFactor(2.0),
+            Some(gpui::rgb(0xffffff)),
+            DevicePixels(4),
+        )?;
+        let decoded =
+            image::load_from_memory_with_format(&png, image::ImageFormat::Png)?.into_rgba8();
+        assert_eq!(decoded.dimensions(), (48, 28));
+        assert_eq!(decoded.get_pixel(0, 0).0, [255, 255, 255, 255]);
+        assert_eq!(decoded.get_pixel(24, 14).0, [0x4f, 0x6b, 0xed, 255]);
+
+        let alpha_svg = renderer.parse_svg(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect x="10" y="0" width="10" height="10" fill="#ff0000" fill-opacity="0.5"/></svg>"##,
+        )?;
+        let png = renderer.render_parsed_png(
+            &alpha_svg,
+            SvgSize::ScaleFactor(1.0),
+            None,
+            DevicePixels(0),
+        )?;
+        let decoded =
+            image::load_from_memory_with_format(&png, image::ImageFormat::Png)?.into_rgba8();
+        assert_eq!(decoded.dimensions(), (20, 10));
+        assert_eq!(decoded.get_pixel(2, 5).0[3], 0);
+        let [r, g, b, a] = decoded.get_pixel(15, 5).0;
+        assert!(
+            r >= 250 && g <= 2 && b <= 2,
+            "unexpected rgb: [{r}, {g}, {b}, {a}]"
+        );
+        assert!((126..=130).contains(&a), "unexpected alpha: {a}");
+        Ok(())
     }
 }

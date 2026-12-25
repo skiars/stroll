@@ -6,21 +6,25 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, App, AvailableSpace, Bounds, Context, CursorStyle, Entity, FocusHandle,
-    ImageFormat, ImageSource, InteractiveElement as _, IntoElement, MouseButton, ObjectFit,
-    ParentElement as _, Pixels, Point, Role, ScrollDelta, ScrollEvent, SharedString, Size,
-    StatefulInteractiveElement as _, Styled as _, StyledImage as _, TouchPhase, Window, canvas,
-    deferred, hsla, img, point, prelude::FluentBuilder as _, px, relative, size,
+    AnyElement, App, AvailableSpace, Bounds, ClipboardItem, Context, CursorStyle, Entity,
+    FocusHandle, ImageFormat, ImageSource, InteractiveElement as _, IntoElement, MouseButton,
+    ObjectFit, ParentElement as _, Pixels, Point, Role, ScrollDelta, ScrollEvent, SharedString,
+    Size, StatefulInteractiveElement as _, Styled as _, StyledImage as _, TouchPhase, Window,
+    canvas, deferred, hsla, img, point, prelude::FluentBuilder as _, px, relative, size,
 };
 use gpui_component::{
     ActiveTheme as _, MODAL_POPUP_PRIORITY, PopupFrame, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
+    menu::{PopupMenu, PopupMenuItem},
 };
 use gpui_kit_assets::IconName;
 use rust_i18n::t;
 
-use crate::workspace::{Palette, icon, icon_button};
+use crate::{
+    doc_graphics::{SvgCopySource, svg_copy_menu_items},
+    workspace::{Palette, icon, icon_button, toast},
+};
 
 const PREVIEW_GROUP: &str = "image-preview";
 const ZOOM_STOPS: [f32; 12] = [0.25, 0.5, 0.75, 1., 1.25, 1.5, 1.75, 2., 2.5, 3., 3.5, 4.];
@@ -30,9 +34,16 @@ const FIT_VIEWPORT_FRACTION: f32 = 0.86;
 const CARD_PADDING: Pixels = px(12.);
 
 #[derive(Clone)]
+pub(crate) struct PreviewCopy {
+    pub svg: SvgCopySource,
+    pub mermaid_source: Option<SharedString>,
+}
+
+#[derive(Clone)]
 pub(crate) struct Preview {
     pub title: SharedString,
     pub image: ImageSource,
+    pub copy: Option<PreviewCopy>,
 }
 
 #[derive(Default)]
@@ -498,6 +509,46 @@ impl gpui::Render for PreviewModal {
                     }
                 }),
             )
+            .on_mouse_up(
+                MouseButton::Right,
+                cx.listener(|this, event: &gpui::MouseUpEvent, window, cx| {
+                    let Some(copy) = this.preview.copy.clone() else {
+                        return;
+                    };
+                    let bounds = this.content_bounds.get();
+                    if bounds.size.width > px(0.)
+                        && bounds.size.height > px(0.)
+                        && !bounds.contains(&event.position)
+                    {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    let position = event.position;
+                    window.defer(cx, move |window, cx| {
+                        let menu = PopupMenu::build(window, cx, move |mut menu, _, _| {
+                            for item in svg_copy_menu_items(copy.svg) {
+                                menu = menu.item(item);
+                            }
+                            if let Some(raw_source) = copy.mermaid_source {
+                                menu = menu.item(
+                                    PopupMenuItem::new(t!("docs.copy_code"))
+                                        .icon(IconName::Copy)
+                                        .on_click(move |_, window, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                raw_source.to_string(),
+                                            ));
+                                            toast::copied(raw_source.as_ref(), window, cx);
+                                        }),
+                                );
+                            }
+                            menu
+                        });
+                        if !menu.read(cx).is_empty() {
+                            PopupMenu::show_at(menu, position, window, cx);
+                        }
+                    });
+                }),
+            )
             .child(
                 gpui::div()
                     .absolute()
@@ -631,6 +682,7 @@ mod tests {
                     Preview {
                         title: "preview".into(),
                         image: source,
+                        copy: None,
                     },
                     handle,
                     move |_, _| closes.set(closes.get() + 1),
@@ -712,6 +764,7 @@ mod tests {
                     Preview {
                         title: "Mermaid".into(),
                         image: source,
+                        copy: None,
                     },
                     handle,
                     move |_, _| {},
@@ -748,5 +801,117 @@ mod tests {
             let offset = modal.read(cx).offset();
             assert!(offset.x < px(0.) && offset.y < px(0.), "{offset:?}");
         });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn preview_context_menu_copies_png_svg_and_source(cx: &mut gpui::TestAppContext) {
+        use gpui::{ClipboardEntry, Context, Modifiers, Render, VisualTestContext, Window, point};
+        use std::time::{Duration, Instant};
+
+        struct PreviewRoot {
+            modal: Entity<PreviewModal>,
+        }
+
+        impl Render for PreviewRoot {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                preview_layer(&self.modal)
+            }
+        }
+
+        cx.update(gpui_component::init);
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="40" viewBox="0 0 80 40"><rect width="80" height="40" fill="#4f6bed"/></svg>"##;
+        let parsed = std::sync::Arc::new(
+            cx.update(|cx| cx.svg_renderer().parse_standalone_svg(svg).unwrap()),
+        );
+        let source: ImageSource = gpui::ImageContent::svg(parsed.clone()).into();
+        let mermaid_source: SharedString = "flowchart LR\nA --> B".into();
+        let copy = PreviewCopy {
+            svg: SvgCopySource {
+                parsed: Some(parsed),
+                raw_svg: svg.into(),
+                png_background: Some(gpui::rgb(0xffffff)),
+                png_padding: 8.,
+            },
+            mermaid_source: Some(mermaid_source.clone()),
+        };
+
+        let (_, cx) = cx.add_window_view(move |window, cx| {
+            let handle = cx.focus_handle();
+            let modal = cx.new(|_| {
+                PreviewModal::new(
+                    Preview {
+                        title: "Mermaid".into(),
+                        image: source,
+                        copy: Some(copy),
+                    },
+                    handle,
+                    move |_, _| {},
+                )
+            });
+            let view = cx.new(|_| PreviewRoot { modal });
+            gpui_component::Root::new(view, window, cx)
+        });
+        let cx: &mut VisualTestContext = cx;
+        cx.simulate_resize(size(px(640.), px(480.)));
+        crate::workspace::finish_scroll_navigation(cx);
+
+        let center = cx.update(|window, _| {
+            let s = window.viewport_size();
+            point(s.width / 2., s.height / 2.)
+        });
+        let open_menu = |cx: &mut VisualTestContext| {
+            cx.simulate_mouse_down(center, MouseButton::Right, Modifiers::none());
+            cx.simulate_mouse_up(center, MouseButton::Right, Modifiers::none());
+            crate::workspace::finish_scroll_navigation(cx);
+            assert!(
+                cx.debug_bounds("popup-menu-surface").is_some(),
+                "expected preview context menu"
+            );
+        };
+
+        open_menu(cx);
+        cx.simulate_keystrokes("down enter");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let png_bytes = loop {
+            crate::workspace::finish_scroll_navigation(cx);
+            if let Some(bytes) = cx.read_from_clipboard().and_then(|item| {
+                item.entries().iter().find_map(|entry| match entry {
+                    ClipboardEntry::Image(img) if img.format == ImageFormat::Png => {
+                        Some(img.bytes.clone())
+                    }
+                    _ => None,
+                })
+            }) {
+                break bytes;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Timed out copying preview as PNG"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let decoded = image::load_from_memory_with_format(&png_bytes, image::ImageFormat::Png)
+            .unwrap()
+            .into_rgba8();
+        assert_eq!(decoded.get_pixel(0, 0).0, [255, 255, 255, 255]);
+
+        open_menu(cx);
+        cx.simulate_keystrokes("down down enter");
+        crate::workspace::finish_scroll_navigation(cx);
+        let svg_item = cx.read_from_clipboard().expect("SVG clipboard item");
+        assert!(svg_item.entries().iter().any(|entry| matches!(
+            entry,
+            ClipboardEntry::Image(img) if img.format == ImageFormat::Svg
+        )));
+        assert_eq!(svg_item.text().as_deref(), Some(svg));
+
+        open_menu(cx);
+        cx.simulate_keystrokes("down down down enter");
+        crate::workspace::finish_scroll_navigation(cx);
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some(mermaid_source.to_string())
+        );
     }
 }

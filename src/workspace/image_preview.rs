@@ -21,13 +21,14 @@ use super::{
     Workspace,
     hover_info::{ArrowHover, Card, FileInfo},
 };
-use crate::image_viewer::{self, Preview, PreviewModal};
+use crate::image_viewer::{self, Preview, PreviewCopy, PreviewModal};
 
 impl Workspace {
     pub(crate) fn open_image_preview(
         &mut self,
         source: ImageSource,
         title: SharedString,
+        copy: Option<PreviewCopy>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -41,6 +42,7 @@ impl Workspace {
                 Preview {
                     title,
                     image: source,
+                    copy,
                 },
                 focus,
                 move |window, cx| {

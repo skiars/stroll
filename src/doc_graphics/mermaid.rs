@@ -67,6 +67,10 @@ const DARK: Palette = Palette {
     group_border: "#3d3e46",
 };
 
+pub(super) fn surface_rgba(dark: bool) -> gpui::Rgba {
+    gpui::rgb(if dark { 0x1c1d22 } else { 0xffffff })
+}
+
 #[derive(Clone, Copy)]
 struct Palette {
     surface: &'static str,
@@ -314,8 +318,10 @@ pub(super) fn diagram_with_fonts(
     };
     let (svg, _) = output.into_parts();
     let (width, height) = svg_size(&svg)?;
+    let raw_svg: Arc<str> = svg.as_str().into();
     Ok(Picture {
         image: Arc::new(Image::from_bytes(ImageFormat::Svg, svg.into_bytes())),
+        raw_svg,
         width,
         height,
         baseline: 0.,

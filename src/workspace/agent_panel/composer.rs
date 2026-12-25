@@ -2154,6 +2154,7 @@ impl Workspace {
                                                 this.open_image_preview(
                                                     ImageSource::Render(thumb.clone()),
                                                     title.clone().into(),
+                                                    None,
                                                     window,
                                                     cx,
                                                 );

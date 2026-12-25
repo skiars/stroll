@@ -1,8 +1,8 @@
 use crate::{
     AssetSource, DevicePixels, Font, FontStyle, FontWeight, IsZero, Pixels, RenderImage, Result,
-    SharedString, Size, TextSystem, px, size, swap_rgba_pa_to_bgra,
+    Rgba, SharedString, Size, TextSystem, px, size, swap_rgba_pa_to_bgra,
 };
-use image::Frame;
+use image::{ExtendedColorType, Frame, ImageEncoder as _, codecs::png::PngEncoder};
 use resvg::tiny_skia::Pixmap;
 use smallvec::SmallVec;
 use std::{
@@ -322,6 +322,67 @@ impl SvgRenderer {
         Ok(Arc::new(image))
     }
 
+    /// Rasterizes a previously parsed SVG directly to straight-RGBA8 PNG bytes,
+    /// optionally filling an opaque/translucent background and uniform padding.
+    pub fn render_parsed_png(
+        &self,
+        svg: &ParsedSvg,
+        size: impl Into<SvgSize>,
+        background: Option<Rgba>,
+        padding: DevicePixels,
+    ) -> Result<Vec<u8>> {
+        const MAX_SIZE: f32 = 8192.0;
+
+        let svg_size = svg.tree.size();
+        let (mut width, mut height) = svg_pixel_dimensions(svg_size, size.into());
+        let mut pad = padding.0.max(0) as f32;
+        let total_w = width + pad * 2.0;
+        let total_h = height + pad * 2.0;
+        let scale = (MAX_SIZE / total_w).min(MAX_SIZE / total_h).min(1.0);
+        width *= scale;
+        height *= scale;
+        pad *= scale;
+
+        let pad_px = pad.round() as u32;
+        let svg_w = width.round().max(1.0) as u32;
+        let svg_h = height.round().max(1.0) as u32;
+        let mut pixmap = Pixmap::new(svg_w + pad_px * 2, svg_h + pad_px * 2)
+            .ok_or(usvg::Error::InvalidSize)?;
+
+        if let Some(bg) = background {
+            let color = resvg::tiny_skia::Color::from_rgba(
+                bg.r.clamp(0.0, 1.0),
+                bg.g.clamp(0.0, 1.0),
+                bg.b.clamp(0.0, 1.0),
+                bg.a.clamp(0.0, 1.0),
+            )
+            .unwrap_or(resvg::tiny_skia::Color::WHITE);
+            pixmap.fill(color);
+        }
+
+        let transform = resvg::tiny_skia::Transform::from_scale(
+            svg_w as f32 / svg_size.width(),
+            svg_h as f32 / svg_size.height(),
+        )
+        .post_translate(pad_px as f32, pad_px as f32);
+        resvg::render(&svg.tree, transform, &mut pixmap.as_mut());
+
+        let mut rgba = Vec::with_capacity(pixmap.pixels().len() * 4);
+        for pixel in pixmap.pixels() {
+            let c = pixel.demultiply();
+            rgba.extend_from_slice(&[c.red(), c.green(), c.blue(), c.alpha()]);
+        }
+
+        let mut png = Vec::new();
+        PngEncoder::new(&mut png).write_image(
+            &rgba,
+            pixmap.width(),
+            pixmap.height(),
+            ExtendedColorType::Rgba8,
+        )?;
+        Ok(png)
+    }
+
     /// Renders the given bytes into an image buffer.
     pub fn render_single_frame(
         &self,
@@ -518,20 +579,24 @@ fn svg_font_stretch(stretch: usvg::FontStretch) -> usvg::fontdb::Stretch {
     }
 }
 
-fn rasterize_tree(tree: &usvg::Tree, size: SvgSize) -> Result<Pixmap, usvg::Error> {
-    // Cap the size of the rendered pixmap to avoid texture allocation panics
-    // Related issue: #56466
-    const MAX_SIZE: f32 = 8192.0;
-
-    let svg_size = tree.size();
-    let (mut width, mut height) = match size {
+fn svg_pixel_dimensions(svg_size: resvg::tiny_skia::Size, size: SvgSize) -> (f32, f32) {
+    match size {
         SvgSize::Size(size) => {
             let scale = i32::from(size.width) as f32 / svg_size.width();
             (svg_size.width() * scale, svg_size.height() * scale)
         }
         SvgSize::ExactSize(size) => (i32::from(size.width) as f32, i32::from(size.height) as f32),
         SvgSize::ScaleFactor(scale) => (svg_size.width() * scale, svg_size.height() * scale),
-    };
+    }
+}
+
+fn rasterize_tree(tree: &usvg::Tree, size: SvgSize) -> Result<Pixmap, usvg::Error> {
+    // Cap the size of the rendered pixmap to avoid texture allocation panics
+    // Related issue: #56466
+    const MAX_SIZE: f32 = 8192.0;
+
+    let svg_size = tree.size();
+    let (mut width, mut height) = svg_pixel_dimensions(svg_size, size);
 
     if width > MAX_SIZE {
         log::warn!("Attempted to render pixmap where width ({width}) > MAX_SIZE ({MAX_SIZE})");
@@ -638,6 +703,48 @@ mod tests {
         )?;
 
         assert_eq!(image.size(0), Size::new(DevicePixels(24), DevicePixels(12)));
+        Ok(())
+    }
+
+    #[test]
+    fn renders_parsed_svg_to_png_with_background_and_padding() -> Result<()> {
+        let renderer = SvgRenderer::new(Arc::new(()));
+        let svg = renderer.parse_svg(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10" fill="#4f6bed"/></svg>"##,
+        )?;
+        let png = renderer.render_parsed_png(
+            &svg,
+            SvgSize::ScaleFactor(2.0),
+            Some(crate::rgb(0xffffff)),
+            DevicePixels(4),
+        )?;
+        let decoded =
+            image::load_from_memory_with_format(&png, image::ImageFormat::Png)?.into_rgba8();
+        assert_eq!(decoded.dimensions(), (48, 28));
+        assert_eq!(decoded.get_pixel(0, 0).0, [255, 255, 255, 255]);
+        assert_eq!(decoded.get_pixel(24, 14).0, [0x4f, 0x6b, 0xed, 255]);
+        Ok(())
+    }
+
+    #[test]
+    fn renders_parsed_svg_to_png_preserving_transparency() -> Result<()> {
+        let renderer = SvgRenderer::new(Arc::new(()));
+        let svg = renderer.parse_svg(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect x="10" y="0" width="10" height="10" fill="#ff0000" fill-opacity="0.5"/></svg>"##,
+        )?;
+        let png = renderer.render_parsed_png(
+            &svg,
+            SvgSize::ScaleFactor(1.0),
+            None,
+            DevicePixels(0),
+        )?;
+        let decoded =
+            image::load_from_memory_with_format(&png, image::ImageFormat::Png)?.into_rgba8();
+        assert_eq!(decoded.dimensions(), (20, 10));
+        assert_eq!(decoded.get_pixel(2, 5).0[3], 0);
+        let [r, g, b, a] = decoded.get_pixel(15, 5).0;
+        assert!(r >= 250 && g <= 2 && b <= 2, "unexpected rgb: [{r}, {g}, {b}, {a}]");
+        assert!((126..=130).contains(&a), "unexpected alpha: {a}");
         Ok(())
     }
 

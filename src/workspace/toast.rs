@@ -516,11 +516,27 @@ pub(super) fn path_and_line_copied(path: &str, window: &mut Window, cx: &mut App
     post(message, window, cx);
 }
 
+pub(crate) fn copied_status(
+    key: &'static str,
+    text: impl Into<SharedString>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    post(
+        Message::new(NotificationType::Success, text)
+            .key(key.into())
+            .occlude_background(false)
+            .without_history(),
+        window,
+        cx,
+    );
+}
+
 pub(super) fn warning(window: &mut Window, cx: &mut App, text: impl Into<SharedString>) {
     post(Message::new(NotificationType::Warning, text), window, cx);
 }
 
-pub(super) fn error(window: &mut Window, cx: &mut App, text: impl Into<SharedString>) {
+pub(crate) fn error(window: &mut Window, cx: &mut App, text: impl Into<SharedString>) {
     post(Message::new(NotificationType::Error, text), window, cx);
 }
 

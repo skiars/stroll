@@ -3047,7 +3047,7 @@ fn mermaid_and_display_math_overlays_copy_raw_source_and_preview_diagram(cx: &mu
     let (_root, visual) = cx.add_window_view(|window, cx| {
         let doc = PreparedDocument::new(source).unwrap();
         doc.graphics
-            .set_diagram_preview(Arc::new(move |_, title, _, _| {
+            .set_diagram_preview(Arc::new(move |_, title, _, _, _| {
                 previews_ref.lock().unwrap().push(title);
             }));
         let reader = cx.new(|cx| {

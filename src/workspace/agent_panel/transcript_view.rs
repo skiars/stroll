@@ -21,7 +21,9 @@ use serde_json::Value;
 
 use crate::{
     agent::protocol::{AssistantBlock, ForkMessage, SubagentState, ToolCallStatus, TranscriptItem},
-    doc_graphics::DiagramPreviewFn,
+    doc_graphics::{
+        DiagramContextMenuFn, DiagramPreviewFn, populate_diagram_menu, svg_copy_menu_items,
+    },
     docs::{
         Destination, DocumentMarkdownStyle, build_panel_text_view, destination,
         document_markdown_style,
@@ -29,6 +31,7 @@ use crate::{
         needs_rich_markdown_extensions,
         online_images::{DisplayedImages, DocumentImages, is_data_url},
     },
+    image_viewer::PreviewCopy,
     language::resources::LanguageResources,
     lsp::fenced_markdown,
     repository::Repository,
@@ -1707,12 +1710,39 @@ impl AgentTranscriptView {
             });
         };
         let on_diagram_preview: Arc<DiagramPreviewFn> =
-            Arc::new(move |source, title, window, cx| {
+            Arc::new(move |source, title, copy, window, cx| {
+                let copy = copy.map(|copy| PreviewCopy {
+                    svg: copy.svg,
+                    mermaid_source: Some(copy.source),
+                });
                 _ = workspace.update(cx, |this, cx| {
-                    this.open_image_preview(source, title, window, cx);
+                    this.open_image_preview(source, title, copy, window, cx);
                 });
             });
-        build_panel_text_view(text, on_graphics_ready, Some(on_diagram_preview), cx)
+        let menu_preview = on_diagram_preview.clone();
+        let on_diagram_context_menu: Arc<DiagramContextMenuFn> =
+            Arc::new(move |request, position, window, cx| {
+                mark_agent_context_menu_target();
+                let selected = gpui_base::TextSelection::selected_text(window, cx);
+                let preview = menu_preview.clone();
+                window.defer(cx, move |window, cx| {
+                    use gpui_component::menu::PopupMenu;
+                    let menu = PopupMenu::build(window, cx, move |menu, _, _| {
+                        let menu = populate_diagram_menu(menu, request, Some(preview));
+                        append_selection_copy_item(menu, &selected)
+                    });
+                    if !menu.read(cx).is_empty() {
+                        PopupMenu::show_at(menu, position, window, cx);
+                    }
+                });
+            });
+        build_panel_text_view(
+            text,
+            on_graphics_ready,
+            Some(on_diagram_preview),
+            Some(on_diagram_context_menu),
+            cx,
+        )
     }
 
     fn update_panel_state(
@@ -1731,9 +1761,30 @@ impl AgentTranscriptView {
                 });
             };
             let on_diagram_preview: Arc<DiagramPreviewFn> =
-                Arc::new(move |source, title, window, cx| {
+                Arc::new(move |source, title, copy, window, cx| {
+                    let copy = copy.map(|copy| PreviewCopy {
+                        svg: copy.svg,
+                        mermaid_source: Some(copy.source),
+                    });
                     _ = workspace.update(cx, |this, cx| {
-                        this.open_image_preview(source, title, window, cx);
+                        this.open_image_preview(source, title, copy, window, cx);
+                    });
+                });
+            let menu_preview = on_diagram_preview.clone();
+            let on_diagram_context_menu: Arc<DiagramContextMenuFn> =
+                Arc::new(move |request, position, window, cx| {
+                    mark_agent_context_menu_target();
+                    let selected = gpui_base::TextSelection::selected_text(window, cx);
+                    let preview = menu_preview.clone();
+                    window.defer(cx, move |window, cx| {
+                        use gpui_component::menu::PopupMenu;
+                        let menu = PopupMenu::build(window, cx, move |menu, _, _| {
+                            let menu = populate_diagram_menu(menu, request, Some(preview));
+                            append_selection_copy_item(menu, &selected)
+                        });
+                        if !menu.read(cx).is_empty() {
+                            PopupMenu::show_at(menu, position, window, cx);
+                        }
                     });
                 });
             crate::docs::update_panel_text_view(
@@ -1741,6 +1792,7 @@ impl AgentTranscriptView {
                 text,
                 on_graphics_ready,
                 Some(on_diagram_preview),
+                Some(on_diagram_context_menu),
                 cx,
             )
         })
@@ -2041,13 +2093,19 @@ impl AgentTranscriptView {
                 let Some(source) = preview_images.preview_source(uri, cx) else {
                     return;
                 };
+                let copy = preview_images
+                    .svg_copy_source(uri, cx)
+                    .map(|svg| PreviewCopy {
+                        svg,
+                        mermaid_source: None,
+                    });
                 let title: SharedString = if is_data_url(uri) {
                     t!("image.embedded").into_owned().into()
                 } else {
                     uri.clone()
                 };
                 _ = preview_ws.update(cx, |this, cx| {
-                    this.open_image_preview(source, title, window, cx);
+                    this.open_image_preview(source, title, copy, window, cx);
                 });
             });
             let context_menu: ImageContextMenuArc =
@@ -2097,6 +2155,12 @@ impl AgentTranscriptView {
                                                 else {
                                                     return;
                                                 };
+                                                let copy = images_for_preview
+                                                    .svg_copy_source(&preview_uri, cx)
+                                                    .map(|svg| PreviewCopy {
+                                                        svg,
+                                                        mermaid_source: None,
+                                                    });
                                                 let title: SharedString =
                                                     if is_data_url(&preview_uri) {
                                                         t!("image.embedded").into_owned().into()
@@ -2105,12 +2169,15 @@ impl AgentTranscriptView {
                                                     };
                                                 _ = ws_for_preview.update(cx, |this, cx| {
                                                     this.open_image_preview(
-                                                        source, title, window, cx,
+                                                        source, title, copy, window, cx,
                                                     );
                                                 });
                                             });
                                         }),
                                 );
+                            }
+                            if let Some(svg) = images.svg_copy_source(&uri, cx) {
+                                image_items.extend(svg_copy_menu_items(svg));
                             }
                             if !is_data_url(&uri) {
                                 let doc_path = images.document.clone();
