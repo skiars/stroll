@@ -262,6 +262,8 @@ impl Workspace {
         self.tree.tree_operation_reveal = None;
         self.tree.tree_selected = None;
         self.tree.tree_keyboard_path.clear();
+        self.tree.tree_selection.clear();
+        self.tree.tree_selection_anchor = None;
         self.tree.tree_clipboard = None;
         self.docs_state.docs_tree = Rc::default();
         self.docs_state.docs_tree_reveal = None;
@@ -748,6 +750,9 @@ impl Workspace {
 
     fn rebuild_refreshed_tree(&mut self, previous: &Rc<Vec<TreeRow>>, cx: &App) {
         self.rebuild_tree();
+        if self.view == WorkspaceView::Editor {
+            self.prune_tree_selection_to_rows();
+        }
         self.tree_motion.get_mut().refresh(
             previous,
             &self.rows,

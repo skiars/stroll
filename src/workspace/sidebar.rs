@@ -79,6 +79,26 @@ impl Workspace {
         } else {
             self.tabs.active().map(Path::to_owned)
         };
+        let has_selection = in_workspace && !self.tree.tree_selection.is_empty();
+        let selection = Rc::new(if in_workspace {
+            self.tree.tree_selection.clone()
+        } else {
+            BTreeSet::new()
+        });
+        let selected_drag_entries: Rc<Vec<tree_transfer::TreeDragEntry>> =
+            Rc::new(if has_selection && self.tree.tree_selection.len() > 1 {
+                self.top_level_selected_tree_entries()
+                    .into_iter()
+                    .map(|entry| tree_transfer::TreeDragEntry {
+                        path: entry.path,
+                        directory: entry.directory,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            });
+        let row_selection = selection.clone();
+        let cursor_path = self.tree.tree_keyboard_path.clone();
         let weak = cx.entity().downgrade();
         let root_menu = weak.clone();
         let drop_hover: tree_transfer::DropHover = Rc::default();
@@ -117,6 +137,7 @@ impl Workspace {
                 scroll: self.tree_scroll.0.borrow().base_handle.clone(),
                 workspace: weak.clone(),
                 active: active.clone(),
+                selection: selection.clone(),
                 in_workspace,
                 drop_hover: drop_hover.clone(),
                 drop_target: active_drop_target.clone(),
@@ -302,7 +323,12 @@ impl Workspace {
                     }
                     paths.push(entry.path.clone());
                 }
-                let selected = active.as_ref() == Some(&entry.path);
+                let selected = if has_selection {
+                    row_selection.contains(&entry.path)
+                } else {
+                    active.as_ref() == Some(&entry.path)
+                };
+                let focused_cursor = has_selection && tree_focused && cursor_path == entry.path;
                 let dimmed = row.dimmed && !selected;
                 let view = weak.clone();
                 let clicked = entry.clone();
@@ -362,6 +388,9 @@ impl Workspace {
                         .flatten();
                 }
                 let element = file_tree::tree_row(row_id, row, selected, colors)
+                    .when(focused_cursor, |row| {
+                        row.border_1().border_color(colors.accent.opacity(0.45))
+                    })
                     .cursor_pointer()
                     .when(
                         in_workspace
@@ -433,8 +462,17 @@ impl Workspace {
                     let element = element.when(parent_drop_highlight, |row| {
                         row.bg(colors.accent.opacity(0.18))
                     });
-                    let element =
-                        tree_transfer::tree_drag_source(element, &entry, drag_repo.as_ref());
+                    let element = if !selected_drag_entries.is_empty()
+                        && row_selection.contains(&entry.path)
+                    {
+                        tree_transfer::tree_entries_drag_source(
+                            element,
+                            (*selected_drag_entries).clone(),
+                            drag_repo.as_ref(),
+                        )
+                    } else {
+                        tree_transfer::tree_drag_source(element, &entry, drag_repo.as_ref())
+                    };
                     let drop_zone = if entry.directory {
                         tree_transfer::DropZone::Directory
                     } else {
@@ -495,6 +533,21 @@ impl Workspace {
                 .on_action(
                     cx.listener(|this, _: &file_tree::DeleteTreeEntry, window, cx| {
                         this.tree_key_action(file_tree::TreeAction::Delete, window, cx);
+                    }),
+                )
+                .on_action(cx.listener(
+                    |this, direction: &file_tree::ExtendTreeSelection, window, cx| {
+                        this.extend_tree_selection(*direction, window, cx);
+                    },
+                ))
+                .on_action(
+                    cx.listener(|this, _: &file_tree::SelectAllTreeEntries, window, cx| {
+                        this.select_all_tree_entries(window, cx);
+                    }),
+                )
+                .on_action(
+                    cx.listener(|this, _: &file_tree::ClearTreeSelection, window, cx| {
+                        this.clear_tree_selection_action(window, cx);
                     }),
                 )
                 .on_action(cx.listener(|this, _: &file_tree::RefreshTree, window, cx| {
@@ -592,6 +645,9 @@ impl Workspace {
                                 this.cancel_tree_operation_reveal();
                             }
                             this.rebuild_tree();
+                            if this.view == WorkspaceView::Editor {
+                                this.prune_tree_selection_to_rows();
+                            }
                             cx.notify();
                         })),
                     )

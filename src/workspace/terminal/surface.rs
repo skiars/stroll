@@ -742,7 +742,38 @@ impl Session {
     }
 
     fn drop_tree_path(&mut self, drag: &TreeDrag, window: &mut Window, cx: &mut Context<Self>) {
-        self.drop_worktree_path(&drag.repo, &drag.path, window, cx);
+        if drag.entries.is_empty()
+            || !drag
+                .entries
+                .iter()
+                .all(|entry| self.accepts_worktree_path(&drag.repo, &entry.path))
+        {
+            return;
+        }
+        let directory = self.reported_directory();
+        let mut formatted = Vec::with_capacity(drag.entries.len());
+        for entry in &drag.entries {
+            let path = if self.ssh.is_some() {
+                RepoPath::from_local(&entry.path).ok().and_then(|path| {
+                    path_drop::remote_path(&self.root, path.as_str(), directory.as_deref())
+                })
+            } else {
+                path_drop::local_path(
+                    &self.root.join(&entry.path),
+                    directory.as_deref(),
+                    &self.shell,
+                )
+            };
+            let Some(path) = path else {
+                toast::error(window, cx, t!("terminal.path_drop_unavailable"));
+                return;
+            };
+            formatted.push(path);
+        }
+        if !formatted.is_empty() {
+            self.focus.focus(window, cx);
+            self.paste_text(&formatted.join(" "), cx);
+        }
     }
 
     fn drop_tab_path(&mut self, drag: &TabDrag, window: &mut Window, cx: &mut Context<Self>) {
@@ -1139,13 +1170,19 @@ impl Render for Session {
                     .can_drop({
                         let session = weak.clone();
                         move |value, _, cx| {
-                            let source = if let Some(drag) = value.downcast_ref::<TreeDrag>() {
-                                Some((drag.repo.as_ref(), drag.path.as_path()))
-                            } else {
-                                value
-                                    .downcast_ref::<TabDrag>()
-                                    .and_then(|drag| drag.terminal_source(cx))
-                            };
+                            if let Some(drag) = value.downcast_ref::<TreeDrag>() {
+                                return !drag.entries.is_empty()
+                                    && session
+                                        .read_with(cx, |this, _| {
+                                            drag.entries.iter().all(|entry| {
+                                                this.accepts_worktree_path(&drag.repo, &entry.path)
+                                            })
+                                        })
+                                        .unwrap_or(false);
+                            }
+                            let source = value
+                                .downcast_ref::<TabDrag>()
+                                .and_then(|drag| drag.terminal_source(cx));
                             source.is_some_and(|(repo, path)| {
                                 session
                                     .read_with(cx, |this, _| this.accepts_worktree_path(repo, path))

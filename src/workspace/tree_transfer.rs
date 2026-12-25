@@ -20,15 +20,26 @@ actions!(
     ]
 );
 #[derive(Clone)]
-pub(super) struct TreeDrag {
-    pub(super) repo: Arc<Repository>,
+pub(super) struct TreeDragEntry {
     pub(super) path: PathBuf,
     pub(super) directory: bool,
 }
 
+#[derive(Clone)]
+pub(super) struct TreeDrag {
+    pub(super) repo: Arc<Repository>,
+    pub(super) entries: Vec<TreeDragEntry>,
+}
+
 impl Render for TreeDrag {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        path_drag_label(file_name(&self.path).to_owned().into(), cx)
+        let label: SharedString = match self.entries.as_slice() {
+            [entry] => file_name(&entry.path).to_owned().into(),
+            entries => t!("workspace.tree_drag_many", count = entries.len())
+                .into_owned()
+                .into(),
+        };
+        path_drag_label(label, cx)
     }
 }
 
@@ -45,7 +56,7 @@ pub(super) fn path_drag_label(label: SharedString, cx: &App) -> Div {
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct TreeClipboard {
-    path: PathBuf,
+    paths: Vec<PathBuf>,
     cut: bool,
 }
 
@@ -170,7 +181,7 @@ impl Workspace {
             })
     }
 
-    pub(super) fn focus_tree(
+    pub(super) fn focus_tree_preserving_selection(
         &mut self,
         path: PathBuf,
         window: &mut Window,
@@ -185,14 +196,21 @@ impl Workspace {
         cx.notify();
     }
 
+    pub(super) fn focus_tree(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.tree.tree_selection.clear();
+        self.tree.tree_selection_anchor = (!path.as_os_str().is_empty()).then(|| path.clone());
+        self.focus_tree_preserving_selection(path, window, cx);
+    }
+
     pub(super) fn tree_key_copy(&mut self, cut: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let entry = self
-            .rows
-            .iter()
-            .find(|row| row.entry.path == self.tree.tree_keyboard_path)
-            .map(|row| row.entry.clone());
-        if let Some(entry) = entry {
-            self.tree_copy(&entry, cut, window, cx);
+        let entries = self.selected_tree_entries();
+        if !entries.is_empty() {
+            self.tree_copy_entries(&entries, cut, window, cx);
         }
     }
 
@@ -200,13 +218,28 @@ impl Workspace {
         &mut self,
         entry: &Entry,
         cut: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.tree_copy_entries(std::slice::from_ref(entry), cut, window, cx);
+    }
+
+    pub(super) fn tree_copy_entries(
+        &mut self,
+        entries: &[Entry],
+        cut: bool,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.tree_clipboard_available(cx) || (!cut && entry.symlink) {
+        let entries = file_tree::top_level_entries(entries);
+        if !self.tree_clipboard_available(cx)
+            || entries.is_empty()
+            || (!cut && entries.iter().any(|entry| entry.symlink))
+        {
             return;
         }
         let repo = self.repository.as_ref().unwrap();
+        let relative_paths: Vec<PathBuf> = entries.iter().map(|entry| entry.path.clone()).collect();
         if repo.ssh.is_some() || !native_clipboard_available(cx) {
             if repo
                 .ssh
@@ -218,18 +251,20 @@ impl Workspace {
                 write_native_clipboard(None, cx);
             }
             self.tree.tree_clipboard = Some(TreeClipboard {
-                path: entry.path.clone(),
+                paths: relative_paths,
                 cut,
             });
         } else {
-            let path = paths::simplified(&repo.root.join(&entry.path));
-            let item =
-                ClipboardItem::new_file_list(ExternalPaths([path].into_iter().collect()), cut);
+            let paths = relative_paths
+                .iter()
+                .map(|path| paths::simplified(&repo.root.join(path)))
+                .collect();
+            let item = ClipboardItem::new_file_list(ExternalPaths(paths), cut);
             if write_native_clipboard(Some(item), cx) {
                 self.tree.tree_clipboard = None;
             } else {
                 self.tree.tree_clipboard = Some(TreeClipboard {
-                    path: entry.path.clone(),
+                    paths: relative_paths,
                     cut,
                 });
             }
@@ -314,8 +349,9 @@ impl Workspace {
             return;
         }
         if let Some(item) = self.tree.tree_clipboard.clone() {
+            let sources = item.paths.iter().cloned().map(Source::Worktree).collect();
             self.run_tree_transfer(
-                vec![Source::Worktree(item.path.clone())],
+                sources,
                 directory,
                 item.cut || force_move,
                 Some(Paste::Internal(item)),
@@ -329,7 +365,7 @@ impl Workspace {
         }
     }
 
-    fn tree_drop(
+    pub(super) fn tree_drop(
         &mut self,
         drag: &TreeDrag,
         directory: PathBuf,
@@ -338,7 +374,10 @@ impl Workspace {
     ) {
         if self.accepts_tree_drag(drag, &directory) {
             self.run_tree_transfer(
-                vec![Source::Worktree(drag.path.clone())],
+                drag.entries
+                    .iter()
+                    .map(|entry| Source::Worktree(entry.path.clone()))
+                    .collect(),
                 directory,
                 true,
                 None,
@@ -348,14 +387,21 @@ impl Workspace {
         }
     }
 
-    fn accepts_tree_drag(&self, drag: &TreeDrag, directory: &Path) -> bool {
+    pub(super) fn accepts_tree_drag(&self, drag: &TreeDrag, directory: &Path) -> bool {
         self.tree_transfer_available()
+            && !drag.entries.is_empty()
             && self
                 .repository
                 .as_ref()
                 .is_some_and(|repo| Arc::ptr_eq(repo, &drag.repo))
-            && !directory.starts_with(&drag.path)
-            && drag.path.parent() != Some(directory)
+            && drag
+                .entries
+                .iter()
+                .all(|entry| !directory.starts_with(&entry.path))
+            && drag
+                .entries
+                .iter()
+                .any(|entry| entry.path.parent() != Some(directory))
     }
 
     pub(super) fn drop_tree_path_in_editor(
@@ -385,22 +431,30 @@ impl Workspace {
         let Some(directory) = file.path.parent() else {
             return;
         };
-        let path = if file.path.is_absolute() {
-            paths::relative(&drag.repo.root.join(&drag.path), directory)
-        } else {
-            paths::relative(&drag.path, directory)
-        };
-        let Some(path) = path else {
+        let mut lines = Vec::with_capacity(drag.entries.len());
+        for entry in &drag.entries {
+            let path = if file.path.is_absolute() {
+                paths::relative(&drag.repo.root.join(&entry.path), directory)
+            } else {
+                paths::relative(&entry.path, directory)
+            };
+            let Some(path) = path else {
+                continue;
+            };
+            let Some(path) = path.to_str() else {
+                continue;
+            };
+            let text = if remote && cfg!(windows) {
+                path.replace('\\', "/")
+            } else {
+                path.to_owned()
+            };
+            lines.push(text);
+        }
+        if lines.is_empty() {
             return;
-        };
-        let Some(path) = path.to_str() else {
-            return;
-        };
-        let text = if remote && cfg!(windows) {
-            path.replace('\\', "/")
-        } else {
-            path.to_owned()
-        };
+        }
+        let text = lines.join("\n");
         file.editor.update(cx, |editor, cx| {
             if editor.is_editable() {
                 editor.insert(text, window, cx);
@@ -825,10 +879,14 @@ impl Workspace {
                 if move_entry {
                     match paste {
                         Some(Paste::Internal(item))
-                            if failed.is_empty()
+                            if failed.len() < item.paths.len()
                                 && this.tree.tree_clipboard.as_ref() == Some(&item) =>
                         {
-                            this.tree.tree_clipboard = None;
+                            this.tree.tree_clipboard =
+                                (!failed.is_empty()).then(|| TreeClipboard {
+                                    paths: failed.clone(),
+                                    cut: true,
+                                });
                         }
                         Some(Paste::Native { paths, cut })
                             if failed.len() < paths.paths().len() =>
@@ -1837,31 +1895,47 @@ mod tests {
     }
 }
 
+pub(super) fn tree_entries_drag_source(
+    row: Stateful<Div>,
+    entries: Vec<TreeDragEntry>,
+    repo: Option<&Arc<Repository>>,
+) -> Stateful<Div> {
+    let Some(repo) = repo else {
+        return row;
+    };
+    if entries.is_empty() {
+        return row;
+    }
+    row.on_drag(
+        TreeDrag {
+            repo: repo.clone(),
+            entries,
+        },
+        |drag, _, _, cx| cx.new(|_| drag.clone()),
+    )
+    .when(repo.ssh.is_none(), |row| {
+        row.external_drag_payload(move |drag: &TreeDrag, _, _| {
+            let paths: Vec<_> = drag
+                .entries
+                .iter()
+                .filter_map(|entry| {
+                    let path = drag.repo.root.join(&entry.path);
+                    path.symlink_metadata().ok()?;
+                    Some((paths::simplified(&path), entry.directory))
+                })
+                .collect();
+            (!paths.is_empty()).then(|| ExternalDragPayload::Files(FileDragPaths::new(paths)))
+        })
+    })
+}
+
 pub(super) fn tree_path_drag_source(
     row: Stateful<Div>,
     path: PathBuf,
     directory: bool,
     repo: &Arc<Repository>,
 ) -> Stateful<Div> {
-    row.on_drag(
-        TreeDrag {
-            repo: repo.clone(),
-            path,
-            directory,
-        },
-        |drag, _, _, cx| cx.new(|_| drag.clone()),
-    )
-    .when(repo.ssh.is_none(), |row| {
-        row.external_drag_payload(move |drag: &TreeDrag, _, _| {
-            let path = drag.repo.root.join(&drag.path);
-            path.symlink_metadata().ok()?;
-            let path = paths::simplified(&path);
-            Some(ExternalDragPayload::Files(FileDragPaths::new([(
-                path,
-                drag.directory,
-            )])))
-        })
-    })
+    tree_entries_drag_source(row, vec![TreeDragEntry { path, directory }], Some(repo))
 }
 
 pub(super) fn tree_drag_source(
@@ -1928,8 +2002,15 @@ pub(super) fn tree_drop_target(
             .unwrap_or(false)
     })
     .drag_over::<TreeDrag>(move |style, drag: &TreeDrag, _, _| {
-        let valid = !hover_internal_dir.starts_with(&drag.path)
-            && drag.path.parent() != Some(hover_internal_dir.as_path());
+        let valid = !drag.entries.is_empty()
+            && drag
+                .entries
+                .iter()
+                .all(|entry| !hover_internal_dir.starts_with(&entry.path))
+            && drag
+                .entries
+                .iter()
+                .any(|entry| entry.path.parent() != Some(hover_internal_dir.as_path()));
         if !valid {
             *hover_internal.borrow_mut() = None;
             return style;

@@ -334,9 +334,57 @@ actions!(
         CopyTreeRelativePath,
         RenameTreeEntry,
         DeleteTreeEntry,
-        RefreshTree
+        RefreshTree,
+        SelectAllTreeEntries,
+        ClearTreeSelection
     ]
 );
+
+#[derive(Action, Clone, Copy, PartialEq)]
+#[action(namespace = workspace, no_json)]
+pub(super) enum ExtendTreeSelection {
+    Up,
+    Down,
+}
+
+#[cfg(test)]
+pub(super) fn top_level_paths(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let mut unique = Vec::new();
+    let mut seen = BTreeSet::new();
+    for path in paths {
+        if path.as_os_str().is_empty() || !seen.insert(path.clone()) {
+            continue;
+        }
+        unique.push(path);
+    }
+    unique
+        .into_iter()
+        .filter(|path| {
+            !seen
+                .iter()
+                .any(|other| other != path && path.starts_with(other))
+        })
+        .collect()
+}
+
+pub(super) fn top_level_entries(entries: &[Entry]) -> Vec<Entry> {
+    let mut unique = Vec::new();
+    let mut seen = BTreeSet::new();
+    for entry in entries {
+        if entry.path.as_os_str().is_empty() || !seen.insert(entry.path.clone()) {
+            continue;
+        }
+        unique.push(entry.clone());
+    }
+    unique
+        .into_iter()
+        .filter(|entry| {
+            !seen
+                .iter()
+                .any(|other| other != &entry.path && entry.path.starts_with(other))
+        })
+        .collect()
+}
 
 #[derive(Action, Clone, PartialEq)]
 #[action(namespace = workspace, no_json)]
@@ -408,9 +456,30 @@ pub(super) fn tree_menu(
 ) -> AnyElement {
     element
         .context_menu(move |mut menu, _, cx| {
-            let Some((repo, busy, clipboard, paste, focus, is_subrepo)) = workspace
-                .read_with(cx, |this, _| {
+            let Some((repo, busy, clipboard, paste, focus, is_subrepo, targets)) = workspace
+                .update(cx, |this, cx| {
                     this.repository.clone().map(|repo| {
+                        let targets = if let Some(clicked) = entry.as_ref() {
+                            if !this.tree.tree_selection.is_empty()
+                                && !this.tree.tree_selection.contains(&clicked.path)
+                            {
+                                this.tree.tree_selection.clear();
+                                this.tree.tree_keyboard_path = clicked.path.clone();
+                                this.tree.tree_selection_anchor =
+                                    (!clicked.path.as_os_str().is_empty())
+                                        .then(|| clicked.path.clone());
+                                cx.notify();
+                                vec![clicked.clone()]
+                            } else if this.tree.tree_selection.len() > 1
+                                && this.tree.tree_selection.contains(&clicked.path)
+                            {
+                                this.selected_tree_entries()
+                            } else {
+                                vec![clicked.clone()]
+                            }
+                        } else {
+                            Vec::new()
+                        };
                         let is_subrepo = entry
                             .as_ref()
                             .is_some_and(|e| e.directory && this.is_subrepository_dir(&e.path));
@@ -421,6 +490,7 @@ pub(super) fn tree_menu(
                             this.tree_paste_available(cx),
                             this.tree.tree_focus.clone(),
                             is_subrepo,
+                            targets,
                         )
                     })
                 })
@@ -453,6 +523,55 @@ pub(super) fn tree_menu(
                     .separator();
             }
             let colors = Palette::for_mode(cx.theme().mode);
+            if targets.len() > 1 {
+                let top_level = top_level_entries(&targets);
+                let count = top_level.len();
+                let can_copy = clipboard && !top_level.iter().any(|entry| entry.symlink);
+                let item = tree_entries_action_item(
+                    &workspace,
+                    &repo,
+                    &targets,
+                    WorkspaceView::Editor,
+                    colors,
+                );
+                let copy_label = if count == 1 {
+                    t!("workspace.tree_copy_entry").into()
+                } else {
+                    t!("workspace.tree_copy_entries", count = count).into()
+                };
+                let cut_label = if count == 1 {
+                    t!("workspace.tree_cut_entry").into()
+                } else {
+                    t!("workspace.tree_cut_entries", count = count).into()
+                };
+                let delete_label = if count == 1 {
+                    t!("workspace.tree_delete").into()
+                } else {
+                    t!("workspace.tree_delete_entries", count = count).into()
+                };
+                return menu
+                    .item(item(TreeAction::CopyEntry(false), copy_label, can_copy))
+                    .item(item(TreeAction::CopyEntry(true), cut_label, clipboard))
+                    .separator()
+                    .item(item(
+                        TreeAction::CopyPath(false),
+                        t!("workspace.tree_copy_relative_paths").into(),
+                        true,
+                    ))
+                    .item(item(
+                        TreeAction::CopyPath(true),
+                        t!("workspace.tree_copy_absolute_paths").into(),
+                        true,
+                    ))
+                    .separator()
+                    .item(item(
+                        TreeAction::AddToAgent,
+                        t!("agent.add_to_agent").into(),
+                        true,
+                    ))
+                    .separator()
+                    .item(item(TreeAction::Delete, delete_label, mutable));
+            }
             let item = tree_action_item(&workspace, &repo, &entry, WorkspaceView::Editor, colors);
             if entry.as_ref().is_none_or(|entry| entry.directory) {
                 menu = menu
@@ -642,6 +761,36 @@ pub(super) fn document_tree_menu(
         .into_any_element()
 }
 
+fn tree_entries_action_item<'a>(
+    workspace: &'a WeakEntity<Workspace>,
+    repo: &'a Arc<Repository>,
+    entries: &'a [Entry],
+    view: WorkspaceView,
+    colors: Palette,
+) -> impl Fn(TreeAction, SharedString, bool) -> PopupMenuItem + 'a {
+    move |action, label, enabled| {
+        let workspace = workspace.clone();
+        let repo = repo.clone();
+        let entries = entries.to_vec();
+        PopupMenuItem::new(label)
+            .icon(action.icon(colors, enabled))
+            .when_some(action.shortcut_action(), |item, action| item.action(action))
+            .disabled(!enabled)
+            .on_click(move |_, window, cx| {
+                _ = workspace.update(cx, |this, cx| {
+                    if this.view == view
+                        && this
+                            .repository
+                            .as_ref()
+                            .is_some_and(|current| Arc::ptr_eq(current, &repo))
+                    {
+                        this.tree_action_for_entries(action, entries.clone(), window, cx);
+                    }
+                });
+            })
+    }
+}
+
 fn tree_action_item<'a>(
     workspace: &'a WeakEntity<Workspace>,
     repo: &'a Arc<Repository>,
@@ -706,6 +855,179 @@ fn system_menu_for_entry(
 }
 
 impl Workspace {
+    pub(super) fn clear_tree_selection(&mut self) {
+        self.tree.tree_selection.clear();
+        self.tree.tree_selection_anchor = (!self.tree.tree_keyboard_path.as_os_str().is_empty())
+            .then(|| self.tree.tree_keyboard_path.clone());
+    }
+
+    pub(super) fn prune_tree_selection_to_rows(&mut self) {
+        if self.tree.tree_selection.is_empty() && self.tree.tree_selection_anchor.is_none() {
+            return;
+        }
+        let visible: HashSet<&Path> = self
+            .rows
+            .iter()
+            .map(|row| row.entry.path.as_path())
+            .collect();
+        self.tree
+            .tree_selection
+            .retain(|path| !path.as_os_str().is_empty() && visible.contains(path.as_path()));
+        if self
+            .tree
+            .tree_selection_anchor
+            .as_deref()
+            .is_some_and(|path| !visible.contains(path))
+        {
+            self.tree.tree_selection_anchor = None;
+        }
+    }
+
+    pub(super) fn current_single_tree_selection(&self, window: &Window) -> Option<PathBuf> {
+        if self.tree.tree_focus.is_focused(window)
+            && !self.tree.tree_keyboard_path.as_os_str().is_empty()
+            && self
+                .rows
+                .iter()
+                .any(|row| row.entry.path == self.tree.tree_keyboard_path)
+        {
+            return Some(self.tree.tree_keyboard_path.clone());
+        }
+        self.tabs
+            .active()
+            .filter(|path| {
+                !path.is_absolute()
+                    && !untitled::is_untitled(path)
+                    && self.rows.iter().any(|row| row.entry.path == *path)
+            })
+            .map(Path::to_owned)
+    }
+
+    pub(super) fn selected_tree_entries(&self) -> Vec<Entry> {
+        if self.view == WorkspaceView::Editor && !self.tree.tree_selection.is_empty() {
+            return self
+                .rows
+                .iter()
+                .filter(|row| self.tree.tree_selection.contains(&row.entry.path))
+                .map(|row| row.entry.clone())
+                .collect();
+        }
+        self.rows
+            .iter()
+            .find(|row| row.entry.path == self.tree.tree_keyboard_path)
+            .map(|row| vec![row.entry.clone()])
+            .unwrap_or_default()
+    }
+
+    pub(super) fn top_level_selected_tree_entries(&self) -> Vec<Entry> {
+        top_level_entries(&self.selected_tree_entries())
+    }
+
+    pub(super) fn tree_has_multi_selection(&self) -> bool {
+        self.view == WorkspaceView::Editor && self.tree.tree_selection.len() > 1
+    }
+
+    pub(super) fn extend_tree_selection(
+        &mut self,
+        direction: ExtendTreeSelection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.view != WorkspaceView::Editor
+            || !self.tree.tree_focus.is_focused(window)
+            || self.tree.tree_edit.is_some()
+            || self.rows.is_empty()
+        {
+            return;
+        }
+        let current_index = self
+            .rows
+            .iter()
+            .position(|row| row.entry.path == self.tree.tree_keyboard_path)
+            .unwrap_or(0);
+        let next_index = match direction {
+            ExtendTreeSelection::Up => current_index.saturating_sub(1),
+            ExtendTreeSelection::Down => (current_index + 1).min(self.rows.len() - 1),
+        };
+        let anchor = self
+            .tree
+            .tree_selection_anchor
+            .clone()
+            .filter(|path| self.rows.iter().any(|row| &row.entry.path == path))
+            .unwrap_or_else(|| self.rows[current_index].entry.path.clone());
+        let anchor_index = self
+            .rows
+            .iter()
+            .position(|row| row.entry.path == anchor)
+            .unwrap_or(current_index);
+        let (lo, hi) = if anchor_index <= next_index {
+            (anchor_index, next_index)
+        } else {
+            (next_index, anchor_index)
+        };
+        self.tree.tree_selection.clear();
+        for row in &self.rows[lo..=hi] {
+            if !row.entry.path.as_os_str().is_empty() {
+                self.tree.tree_selection.insert(row.entry.path.clone());
+            }
+        }
+        self.tree.tree_selection_anchor = Some(anchor);
+        let next_path = self.rows[next_index].entry.path.clone();
+        self.scroll_tree_row_into_view(next_index);
+        self.focus_tree_preserving_selection(next_path, window, cx);
+    }
+
+    pub(super) fn select_all_tree_entries(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.view != WorkspaceView::Editor
+            || !self.tree.tree_focus.is_focused(window)
+            || self.tree.tree_edit.is_some()
+            || self.rows.is_empty()
+        {
+            return;
+        }
+        self.tree.tree_selection = self
+            .rows
+            .iter()
+            .filter(|row| !row.entry.path.as_os_str().is_empty())
+            .map(|row| row.entry.path.clone())
+            .collect();
+        if !self
+            .rows
+            .iter()
+            .any(|row| row.entry.path == self.tree.tree_keyboard_path)
+            && let Some(first) = self.rows.first()
+        {
+            self.tree.tree_keyboard_path = first.entry.path.clone();
+        }
+        if self
+            .tree
+            .tree_selection_anchor
+            .as_ref()
+            .is_none_or(|path| !self.rows.iter().any(|row| &row.entry.path == path))
+            && !self.tree.tree_keyboard_path.as_os_str().is_empty()
+        {
+            self.tree.tree_selection_anchor = Some(self.tree.tree_keyboard_path.clone());
+        }
+        cx.notify();
+    }
+
+    pub(super) fn clear_tree_selection_action(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.view != WorkspaceView::Editor
+            || !self.tree.tree_focus.is_focused(window)
+            || self.tree.tree_edit.is_some()
+            || self.tree.tree_selection.is_empty()
+        {
+            cx.propagate();
+            return;
+        }
+        self.clear_tree_selection();
+        cx.notify();
+    }
+
     pub(super) fn scroll_tree_with_wheel(
         &mut self,
         event: &ScrollEvent,
@@ -911,6 +1233,13 @@ impl Workspace {
         if !self.tree.tree_focus.is_focused(window) || self.tree.tree_edit.is_some() {
             return;
         }
+        if self.view == WorkspaceView::Editor {
+            let entries = self.selected_tree_entries();
+            if !entries.is_empty() {
+                self.tree_action_for_entries(TreeAction::CopyPath(false), entries, window, cx);
+            }
+            return;
+        }
         if let Some(row) = self
             .rows
             .iter()
@@ -945,6 +1274,16 @@ impl Workspace {
         {
             return;
         }
+        if matches!(action, TreeAction::Delete) {
+            let entries = self.selected_tree_entries();
+            if !entries.is_empty() {
+                self.tree_action_for_entries(action, entries, window, cx);
+            }
+            return;
+        }
+        if matches!(action, TreeAction::Rename) && self.tree_has_multi_selection() {
+            return;
+        }
         let entry = self
             .rows
             .iter()
@@ -952,6 +1291,56 @@ impl Workspace {
             .map(|row| row.entry.clone());
         if entry.is_some() || matches!(action, TreeAction::Refresh) {
             self.tree_action(action, entry, window, cx);
+        }
+    }
+
+    fn tree_action_for_entries(
+        &mut self,
+        action: TreeAction,
+        entries: Vec<Entry>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repo) = self.repository.clone() else {
+            return;
+        };
+        if entries.is_empty() {
+            return;
+        }
+        match action {
+            TreeAction::CopyPath(absolute) => {
+                let text = entries
+                    .iter()
+                    .map(|entry| {
+                        let path = if absolute {
+                            repo.root.join(&entry.path)
+                        } else {
+                            entry.path.clone()
+                        };
+                        paths::display(&path)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
+            TreeAction::AddToAgent => {
+                let last = entries.len() - 1;
+                for (index, entry) in entries.iter().enumerate() {
+                    if !entry.path.as_os_str().is_empty() {
+                        let mut display = self.agent_display_path(&entry.path);
+                        if entry.directory && !display.ends_with('/') {
+                            display.push('/');
+                        }
+                        self.attach_path_to_agent(Path::new(&display), index == last, window, cx);
+                    }
+                }
+            }
+            TreeAction::CopyEntry(cut) => self.tree_copy_entries(&entries, cut, window, cx),
+            TreeAction::Delete => self.start_tree_delete(entries, window, cx),
+            _ if entries.len() == 1 => {
+                self.tree_action(action, entries.into_iter().next(), window, cx);
+            }
+            _ => {}
         }
     }
 
@@ -1076,6 +1465,7 @@ impl Workspace {
                 self.tree.tree_reveal = None;
                 self.cancel_tree_operation_reveal();
                 self.rebuild_tree();
+                self.prune_tree_selection_to_rows();
                 cx.notify();
             }
         }
@@ -1253,6 +1643,305 @@ impl Workspace {
                     .cloned(),
             )
             .collect()
+    }
+
+    fn start_tree_delete(
+        &mut self,
+        entries: Vec<Entry>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tree_busy || self.tree.tree_edit.is_some() {
+            return;
+        }
+        let Some(repo) = self.repository.clone() else {
+            return;
+        };
+        let targets = top_level_entries(&entries);
+        if targets.is_empty() {
+            return;
+        }
+        if targets.len() == 1 {
+            let entry = targets.into_iter().next().unwrap();
+            self.tree_action(TreeAction::Delete, Some(entry), window, cx);
+            return;
+        }
+        let paths: Vec<PathBuf> = targets.into_iter().map(|entry| entry.path).collect();
+        self.tree_busy = true;
+        let lookup = repo.clone();
+        let version_task = cx.background_spawn(async move {
+            let mut versions = Vec::with_capacity(paths.len());
+            for path in paths {
+                let version = lookup.entry_version(&path)?;
+                versions.push((path, version));
+            }
+            anyhow::Ok(versions)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = version_task.await;
+            _ = this.update_in(cx, |this, window, cx| {
+                if !this
+                    .repository
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &repo))
+                {
+                    return;
+                }
+                this.tree_busy = false;
+                cx.notify();
+                if this.view != WorkspaceView::Editor {
+                    return;
+                }
+                match result {
+                    Ok(targets) => this.confirm_tree_delete_many(targets, window, cx),
+                    Err(error) => this.show_error(error, window, cx),
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn confirm_tree_delete_many(
+        &self,
+        targets: Vec<(PathBuf, EntryVersion)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let workspace = cx.weak_entity();
+        let repo = self.repository.clone().unwrap();
+        let count = targets.len();
+        let display_paths: Vec<_> = targets
+            .iter()
+            .take(6)
+            .map(|(path, _)| paths::display(path))
+            .collect();
+        let drafts: Vec<_> = targets
+            .iter()
+            .flat_map(|(path, _)| self.affected_tree_files(path))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter(|path| self.tab_is_dirty(path))
+            .map(|path| paths::display(&path))
+            .collect();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let confirm = {
+                let workspace = workspace.clone();
+                let targets = targets.clone();
+                let repo = repo.clone();
+                move |window: &mut Window, cx: &mut App| {
+                    _ = workspace.update(cx, |this, cx| {
+                        if this
+                            .repository
+                            .as_ref()
+                            .is_some_and(|current| Arc::ptr_eq(current, &repo))
+                        {
+                            this.run_tree_delete_many(targets.clone(), window, cx);
+                        }
+                    });
+                }
+            };
+            let ok = confirm.clone();
+            dialog
+                .centered()
+                .width(px(480.))
+                .title(t!("workspace.tree_delete_many_title", count = count))
+                .on_ok(move |_, window, cx| {
+                    ok(window, cx);
+                    true
+                })
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .children(
+                            display_paths
+                                .iter()
+                                .cloned()
+                                .map(|path| div().truncate().child(path)),
+                        )
+                        .when(count > 6, |list| {
+                            list.child(
+                                div()
+                                    .text_sm()
+                                    .child(t!("workspace.tree_more_entries", count = count - 6)),
+                            )
+                        }),
+                )
+                .when(!drafts.is_empty(), |dialog| {
+                    dialog.child(
+                        div()
+                            .text_sm()
+                            .child(t!("workspace.tree_delete_drafts"))
+                            .children(
+                                drafts
+                                    .iter()
+                                    .take(6)
+                                    .cloned()
+                                    .map(|path| div().truncate().child(path)),
+                            )
+                            .when(drafts.len() > 6, |list| {
+                                list.child(t!(
+                                    "workspace.tree_more_drafts",
+                                    count = drafts.len() - 6
+                                ))
+                            }),
+                    )
+                })
+                .footer(
+                    h_flex()
+                        .justify_end()
+                        .gap_2()
+                        .child(dialog_action_button(
+                            action_button("cancel-file-delete")
+                                .secondary()
+                                .label(t!("common.cancel")),
+                            false,
+                            |window, cx| window.close_dialog(cx),
+                        ))
+                        .child(dialog_action_button(
+                            action_button("confirm-file-delete")
+                                .danger()
+                                .label(t!("workspace.tree_delete")),
+                            false,
+                            move |window, cx| {
+                                window.close_dialog(cx);
+                                confirm(window, cx);
+                            },
+                        )),
+                )
+        });
+    }
+
+    fn run_tree_delete_many(
+        &mut self,
+        targets: Vec<(PathBuf, EntryVersion)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tree_busy || targets.is_empty() {
+            return;
+        }
+        if self
+            .saving
+            .iter()
+            .chain(self.git_edit.iter())
+            .any(|item| targets.iter().any(|(path, _)| item.starts_with(path)))
+        {
+            toast::error(window, cx, t!("workspace.tree_operation_busy"));
+            return;
+        }
+        let Some(repo) = self.repository.clone() else {
+            return;
+        };
+        let affected_map: Vec<_> = targets
+            .iter()
+            .map(|(path, _)| (path.clone(), self.affected_tree_files(path)))
+            .collect();
+        self.cancel_file_open();
+        self.tree_busy = true;
+        let working = repo.clone();
+        let task = cx.background_spawn(async move {
+            targets
+                .into_iter()
+                .map(|(path, version)| {
+                    let result = working.operate(&path, FileOperation::Delete { version });
+                    (path, result)
+                })
+                .collect::<Vec<_>>()
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let results = task.await;
+            _ = this.update_in(cx, |this, window, cx| {
+                if !this
+                    .repository
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &repo))
+                {
+                    return;
+                }
+                this.tree_busy = false;
+                let mut affected_by_path: HashMap<PathBuf, BTreeSet<PathBuf>> =
+                    affected_map.into_iter().collect();
+                let mut succeeded = Vec::new();
+                let mut failed = Vec::new();
+                let mut errors = Vec::new();
+                for (path, result) in results {
+                    match result {
+                        Ok(()) => succeeded.push(path),
+                        Err(error) => {
+                            errors.push(format!("{} — {error:#}", paths::display(&path)));
+                            failed.push(path);
+                        }
+                    }
+                }
+                let deleted_set: BTreeSet<PathBuf> = succeeded.iter().cloned().collect();
+                let fallback_cursor = if deleted_set
+                    .iter()
+                    .any(|target| this.tree.tree_keyboard_path.starts_with(target))
+                {
+                    let deleted_row = |row: &TreeRow| {
+                        deleted_set
+                            .iter()
+                            .any(|target| row.entry.path.starts_with(target))
+                    };
+                    this.rows
+                        .iter()
+                        .position(|row| row.entry.path == this.tree.tree_keyboard_path)
+                        .and_then(|index| {
+                            this.rows[index + 1..]
+                                .iter()
+                                .find(|row| !deleted_row(row))
+                                .or_else(|| {
+                                    this.rows[..index]
+                                        .iter()
+                                        .rev()
+                                        .find(|row| !deleted_row(row))
+                                })
+                                .map(|row| row.entry.path.clone())
+                        })
+                        .or_else(|| {
+                            this.rows
+                                .iter()
+                                .find(|row| !deleted_row(row))
+                                .map(|row| row.entry.path.clone())
+                        })
+                        .unwrap_or_default()
+                } else {
+                    this.tree.tree_keyboard_path.clone()
+                };
+                let mut parents = BTreeSet::new();
+                for path in &succeeded {
+                    parents.insert(path.parent().unwrap_or(Path::new("")).to_owned());
+                    let affected = affected_by_path.remove(path).unwrap_or_default();
+                    this.remove_tree_path(&repo, path, affected, window, cx);
+                }
+                if !succeeded.is_empty() {
+                    this.tree.tree_keyboard_path = fallback_cursor;
+                    this.tree.tree_selection = failed.into_iter().collect();
+                    this.tree.tree_selection_anchor =
+                        (!this.tree.tree_keyboard_path.as_os_str().is_empty())
+                            .then(|| this.tree.tree_keyboard_path.clone());
+                    if this.view == WorkspaceView::Editor
+                        && this.session.panels.editor_tree
+                        && !window.has_active_dialog(cx)
+                        && !this.locator.open
+                        && !this.repository_overlay_open()
+                        && !this.tab_bar.confirming_close
+                    {
+                        this.tree.tree_focus.focus(window, cx);
+                    }
+                }
+                if !errors.is_empty() {
+                    toast::error(window, cx, errors.join("\n"));
+                    this.rescan_workspace(window, cx);
+                } else if !parents.is_empty() {
+                    this.refresh_tree_paths(parents, window, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn confirm_tree_delete(
@@ -1636,6 +2325,13 @@ impl Workspace {
             history.remap(&map);
         }
         self.tree.tree_keyboard_path = map(&self.tree.tree_keyboard_path);
+        self.tree.tree_selection = self
+            .tree
+            .tree_selection
+            .iter()
+            .map(|path| map(path))
+            .collect();
+        self.tree.tree_selection_anchor = self.tree.tree_selection_anchor.as_deref().map(map);
         self.expanded = self.expanded.iter().map(|path| map(path)).collect();
         self.docs_state.docs_expanded = self
             .docs_state
@@ -1716,6 +2412,17 @@ impl Workspace {
                 } else {
                     target.parent().unwrap_or(Path::new("")).to_owned()
                 };
+        }
+        self.tree
+            .tree_selection
+            .retain(|path| !path.starts_with(target));
+        if self
+            .tree
+            .tree_selection_anchor
+            .as_deref()
+            .is_some_and(|path| path.starts_with(target))
+        {
+            self.tree.tree_selection_anchor = None;
         }
         self.tree.tree_reveal = None;
         self.docs_state.docs_tree_reveal = None;

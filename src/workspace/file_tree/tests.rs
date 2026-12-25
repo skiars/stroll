@@ -4252,3 +4252,526 @@ fn file_tree_delete_menu_item_paints_danger_icon() -> Result<()> {
     }
     Ok(())
 }
+
+#[::core::prelude::v1::test]
+fn top_level_paths_deduplicates_ancestors_without_prefix_collisions() {
+    let result = top_level_paths([
+        PathBuf::from("a/nested/file.txt"),
+        PathBuf::from("a"),
+        PathBuf::from("ab/file.txt"),
+        PathBuf::from("a/nested"),
+        PathBuf::from(""),
+        PathBuf::from("ab/file.txt"),
+        PathBuf::from("c.txt"),
+    ]);
+    assert_eq!(
+        result,
+        vec![
+            PathBuf::from("a"),
+            PathBuf::from("ab/file.txt"),
+            PathBuf::from("c.txt"),
+        ]
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn multi_select_workspace(
+    fixture: &tempfile::TempDir,
+    files: &[(&str, &str)],
+) -> Result<(PathBuf, Entity<Workspace>, VisualTestContext)> {
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(&root)?;
+    for (rel, content) in files {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(path, content)?;
+    }
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-qb", "main"])
+            .arg(&root)
+            .status()?
+            .success()
+    );
+    let mut cx = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        crate::test_support::text_system(true),
+    );
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        shortcuts::ensure(cx);
+    });
+    let store = Arc::new(Store::new(fixture.path().join("state"))?);
+    let config = ConfigFile::load(Some(fixture.path().join("config.toml")));
+    let mut workspace = None;
+    let (_, visual) = cx.add_window_view(|window, cx| {
+        let view =
+            cx.new(|cx| Workspace::with_config(store, config, WorkspaceView::Editor, window, cx));
+        workspace = Some(view.clone());
+        gpui_component::Root::new(view, window, cx)
+    });
+    let workspace = workspace.unwrap();
+    visual.simulate_resize(size(px(1000.), px(640.)));
+    visual.update(|window, cx| {
+        cx.set_reduce_motion(true);
+        window.activate_window();
+        workspace.update(cx, |this, cx| {
+            this.open_repository(
+                Location {
+                    root: root.clone(),
+                    file: None,
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    settle(visual, &workspace, |this| {
+        this.repository_watch_active && !this.workspace_refreshing && !this.rows.is_empty()
+    });
+    Ok((root, workspace, visual.clone()))
+}
+
+#[cfg(target_os = "linux")]
+#[::core::prelude::v1::test]
+fn tree_multi_select_mouse_keyboard_collapse_and_view_switch() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let (_root, workspace, mut visual) = multi_select_workspace(
+        &fixture,
+        &[
+            ("dir/child.txt", "child"),
+            ("a.txt", "a"),
+            ("b.txt", "b"),
+            ("c.txt", "c"),
+        ],
+    )?;
+    let secondary = if cfg!(target_os = "macos") {
+        Modifiers::command()
+    } else {
+        Modifiers::control()
+    };
+    let select_all = if cfg!(target_os = "macos") {
+        "cmd-a"
+    } else {
+        "ctrl-a"
+    };
+    let row_center = |visual: &mut VisualTestContext, id: &'static str| {
+        visual
+            .debug_bounds(id)
+            .unwrap_or_else(|| panic!("missing row {id}"))
+            .center()
+    };
+
+    // Expand dir.
+    let dir_pos = row_center(&mut visual, "workspace-tree-row:dir");
+    visual.simulate_click(dir_pos, Modifiers::default());
+    settle(&mut visual, &workspace, |this| {
+        tree_row(this, "dir/child.txt").is_some()
+    });
+
+    // Plain click on a.txt.
+    let a_pos = row_center(&mut visual, "workspace-tree-row:a.txt");
+    visual.simulate_click(a_pos, Modifiers::default());
+    settle(&mut visual, &workspace, |this| {
+        this.tabs.active() == Some(Path::new("a.txt"))
+    });
+
+    // Ctrl/Cmd+Click adds c.txt without opening it.
+    let c_pos = row_center(&mut visual, "workspace-tree-row:c.txt");
+    visual.simulate_click(c_pos, secondary);
+    settle(&mut visual, &workspace, |_| true);
+    visual.update(|_, cx| {
+        let this = workspace.read(cx);
+        assert_eq!(
+            this.tree.tree_selection,
+            [PathBuf::from("a.txt"), PathBuf::from("c.txt")]
+                .into_iter()
+                .collect()
+        );
+        assert_eq!(this.tabs.active(), Some(Path::new("a.txt")));
+    });
+
+    // Ctrl/Cmd+Click toggles a.txt off.
+    let a_pos = row_center(&mut visual, "workspace-tree-row:a.txt");
+    visual.simulate_click(a_pos, secondary);
+    settle(&mut visual, &workspace, |_| true);
+    visual.update(|_, cx| {
+        assert_eq!(
+            workspace.read(cx).tree.tree_selection,
+            [PathBuf::from("c.txt")].into_iter().collect()
+        );
+    });
+
+    // Shift+Click selects range from c.txt back to a.txt.
+    let a_pos = row_center(&mut visual, "workspace-tree-row:a.txt");
+    visual.simulate_click(a_pos, Modifiers::shift());
+    settle(&mut visual, &workspace, |_| true);
+    visual.update(|_, cx| {
+        assert_eq!(
+            workspace.read(cx).tree.tree_selection,
+            [
+                PathBuf::from("a.txt"),
+                PathBuf::from("b.txt"),
+                PathBuf::from("c.txt"),
+            ]
+            .into_iter()
+            .collect()
+        );
+    });
+
+    // Select all visible rows with Ctrl/Cmd+A.
+    visual.simulate_keystrokes(select_all);
+    settle(&mut visual, &workspace, |_| true);
+    visual.update(|_, cx| {
+        let this = workspace.read(cx);
+        assert_eq!(this.tree.tree_selection.len(), this.rows.len());
+        assert!(
+            this.tree
+                .tree_selection
+                .contains(Path::new("dir/child.txt"))
+        );
+    });
+
+    // Collapsing dir prunes hidden descendant dir/child.txt.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.toggle_tree_directory(PathBuf::from("dir"), window, cx);
+        });
+    });
+    settle(&mut visual, &workspace, |this| {
+        tree_row(this, "dir/child.txt").is_none()
+    });
+    visual.update(|_, cx| {
+        let this = workspace.read(cx);
+        assert!(
+            !this
+                .tree
+                .tree_selection
+                .contains(Path::new("dir/child.txt"))
+        );
+        assert!(this.tree.tree_selection.contains(Path::new("dir")));
+    });
+
+    // Escape clears multi-selection.
+    visual.simulate_keystrokes("escape");
+    settle(&mut visual, &workspace, |_| true);
+    visual.update(|_, cx| assert!(workspace.read(cx).tree.tree_selection.is_empty()));
+
+    // Shift+Down extends selection from a.txt to b.txt.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.focus_tree(PathBuf::from("a.txt"), window, cx);
+        });
+    });
+    settle(&mut visual, &workspace, |_| true);
+    visual.simulate_keystrokes("shift-down");
+    settle(&mut visual, &workspace, |_| true);
+    visual.update(|_, cx| {
+        assert_eq!(
+            workspace.read(cx).tree.tree_selection,
+            [PathBuf::from("a.txt"), PathBuf::from("b.txt")]
+                .into_iter()
+                .collect()
+        );
+    });
+
+    // Switching view clears multi-selection.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.switch_view(WorkspaceView::Docs, window, cx);
+        });
+    });
+    settle(&mut visual, &workspace, |_| true);
+    visual.update(|_, cx| assert!(workspace.read(cx).tree.tree_selection.is_empty()));
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[::core::prelude::v1::test]
+fn tree_multi_select_copy_cut_paste_deduplicates_ancestors() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let (root, workspace, mut visual) = multi_select_workspace(
+        &fixture,
+        &[
+            ("src_dir/nested.txt", "nested"),
+            ("one.txt", "one"),
+            ("dst/keep.txt", "keep"),
+        ],
+    )?;
+
+    // Expand src_dir so both src_dir and src_dir/nested.txt can be selected.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.toggle_tree_directory(PathBuf::from("src_dir"), window, cx);
+        });
+    });
+    settle(&mut visual, &workspace, |this| {
+        tree_row(this, "src_dir/nested.txt").is_some()
+    });
+
+    // Select src_dir, src_dir/nested.txt, and one.txt, then copy & paste into dst.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.tree.tree_selection = [
+                PathBuf::from("src_dir"),
+                PathBuf::from("src_dir/nested.txt"),
+                PathBuf::from("one.txt"),
+            ]
+            .into_iter()
+            .collect();
+            this.tree_key_copy(false, window, cx);
+            this.tree_paste(PathBuf::from("dst"), false, window, cx);
+        });
+    });
+    settle(&mut visual, &workspace, |this| {
+        !this.tree_busy
+            && root.join("dst/one.txt").is_file()
+            && root.join("dst/src_dir/nested.txt").is_file()
+    });
+    assert!(root.join("one.txt").is_file());
+    assert!(root.join("src_dir/nested.txt").is_file());
+    // nested.txt must NOT have been copied directly into dst/.
+    assert!(!root.join("dst/nested.txt").exists());
+
+    // Now cut one.txt and src_dir and paste into a new folder moved/.
+    fs::create_dir_all(root.join("moved"))?;
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.rescan_workspace(window, cx);
+        });
+    });
+    settle(&mut visual, &workspace, |this| {
+        tree_row(this, "moved").is_some()
+    });
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.tree.tree_selection = [
+                PathBuf::from("src_dir"),
+                PathBuf::from("src_dir/nested.txt"),
+                PathBuf::from("one.txt"),
+            ]
+            .into_iter()
+            .collect();
+            this.tree_key_copy(true, window, cx);
+            this.tree_paste(PathBuf::from("moved"), false, window, cx);
+        });
+    });
+    settle(&mut visual, &workspace, |this| {
+        !this.tree_busy
+            && root.join("moved/one.txt").is_file()
+            && root.join("moved/src_dir/nested.txt").is_file()
+            && !root.join("one.txt").exists()
+            && !root.join("src_dir").exists()
+    });
+    assert!(!root.join("moved/nested.txt").exists());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[::core::prelude::v1::test]
+fn tree_multi_select_batch_delete_with_draft_cancel_and_confirm() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let (root, workspace, mut visual) = multi_select_workspace(
+        &fixture,
+        &[
+            ("folder/inner.txt", "inner\n"),
+            ("alpha.txt", "alpha\n"),
+            ("beta.txt", "beta\n"),
+        ],
+    )?;
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.toggle_tree_directory(PathBuf::from("folder"), window, cx);
+            this.open_file(PathBuf::from("alpha.txt"), false, window, cx);
+        });
+    });
+    settle(&mut visual, &workspace, |this| {
+        tree_row(this, "folder/inner.txt").is_some()
+            && this.tabs.active() == Some(Path::new("alpha.txt"))
+    });
+    // Make alpha.txt dirty.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            let file = this
+                .files
+                .get(Path::new("alpha.txt"))
+                .unwrap()
+                .editor
+                .clone();
+            file.update(cx, |editor, cx| editor.insert("edited ", window, cx));
+            this.tree.tree_selection = [
+                PathBuf::from("folder"),
+                PathBuf::from("folder/inner.txt"),
+                PathBuf::from("alpha.txt"),
+            ]
+            .into_iter()
+            .collect();
+            this.tree.tree_keyboard_path = PathBuf::from("alpha.txt");
+            this.tree.tree_focus.focus(window, cx);
+        });
+    });
+    settle(&mut visual, &workspace, |this| {
+        this.tab_is_dirty(Path::new("alpha.txt"))
+    });
+
+    // Escape cancels batch delete.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.tree_key_action(TreeAction::Delete, window, cx);
+        });
+    });
+    settle(&mut visual, &workspace, |this| !this.tree_busy);
+    visual.update(|window, cx| assert!(window.has_active_dialog(cx)));
+    visual.simulate_keystrokes("escape");
+    settle(&mut visual, &workspace, |_| true);
+    assert!(root.join("alpha.txt").is_file());
+    assert!(root.join("folder/inner.txt").is_file());
+
+    // Enter confirms batch delete.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.tree_key_action(TreeAction::Delete, window, cx);
+        });
+    });
+    settle(&mut visual, &workspace, |this| !this.tree_busy);
+    visual.update(|window, cx| assert!(window.has_active_dialog(cx)));
+    visual.simulate_keystrokes("enter");
+    settle(&mut visual, &workspace, |this| {
+        !this.tree_busy && !root.join("alpha.txt").exists() && !root.join("folder").exists()
+    });
+    assert!(root.join("beta.txt").is_file());
+    visual.update(|_, cx| {
+        let this = workspace.read(cx);
+        assert!(this.tree.tree_selection.is_empty());
+        assert_eq!(this.tree.tree_keyboard_path, Path::new("beta.txt"));
+        assert!(
+            !this
+                .tabs
+                .paths()
+                .iter()
+                .any(|p| p == Path::new("alpha.txt"))
+        );
+    });
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[::core::prelude::v1::test]
+fn tree_multi_select_context_menu_copies_paths_attaches_agent_and_resets_unselected() -> Result<()>
+{
+    let fixture = tempfile::tempdir()?;
+    let (_root, workspace, mut visual) = multi_select_workspace(
+        &fixture,
+        &[("one.txt", "1"), ("two.txt", "2"), ("three.txt", "3")],
+    )?;
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.tree.tree_selection = [PathBuf::from("one.txt"), PathBuf::from("two.txt")]
+                .into_iter()
+                .collect();
+            this.tree.tree_keyboard_path = PathBuf::from("one.txt");
+            this.tree.tree_focus.focus(window, cx);
+        });
+    });
+    settle(&mut visual, &workspace, |_| true);
+
+    // Copy relative paths via shortcut joins with newline.
+    visual.simulate_keystrokes(COPY_RELATIVE_PATH_KEY);
+    assert_eq!(
+        visual.read_from_clipboard().and_then(|item| item.text()),
+        Some("one.txt\ntwo.txt".into())
+    );
+
+    // Right-click on selected row keeps multi-selection and runs Add to Agent.
+    let one_pos = visual
+        .debug_bounds("workspace-tree-row:one.txt")
+        .unwrap()
+        .center();
+    visual.simulate_mouse_down(one_pos, MouseButton::Right, Modifiers::default());
+    visual.simulate_mouse_up(one_pos, MouseButton::Right, Modifiers::default());
+    settle(&mut visual, &workspace, |_| true);
+    visual.update(|_, cx| {
+        assert_eq!(workspace.read(cx).tree.tree_selection.len(), 2);
+    });
+    // Multi-select menu: Copy, Cut, (sep), Copy rel, Copy abs, (sep), Add to Agent
+    visual.simulate_keystrokes("down down down down down enter");
+    settle(&mut visual, &workspace, |this| {
+        this.agent_panel.attachments.len() == 2
+    });
+    visual.update(|_, cx| {
+        let this = workspace.read(cx);
+        assert!(this.agent_panel.attachments.contains(
+            &crate::workspace::agent_panel::ContextAttachment::File {
+                path: "one.txt".into()
+            }
+        ));
+        assert!(this.agent_panel.attachments.contains(
+            &crate::workspace::agent_panel::ContextAttachment::File {
+                path: "two.txt".into()
+            }
+        ));
+    });
+
+    // Right-click on unselected three.txt clears multi-selection to three.txt.
+    let three_pos = visual
+        .debug_bounds("workspace-tree-row:three.txt")
+        .unwrap()
+        .center();
+    visual.simulate_mouse_down(three_pos, MouseButton::Right, Modifiers::default());
+    visual.simulate_mouse_up(three_pos, MouseButton::Right, Modifiers::default());
+    settle(&mut visual, &workspace, |_| true);
+    visual.update(|_, cx| {
+        let this = workspace.read(cx);
+        assert!(this.tree.tree_selection.is_empty());
+        assert_eq!(this.tree.tree_keyboard_path, Path::new("three.txt"));
+    });
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[::core::prelude::v1::test]
+fn tree_multi_drag_moves_entries_and_rejects_descendant_drop() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let (root, workspace, mut visual) = multi_select_workspace(
+        &fixture,
+        &[
+            ("dir/sub.txt", "sub"),
+            ("a.txt", "a"),
+            ("target/keep.txt", "keep"),
+        ],
+    )?;
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            let repo = this.repository.clone().unwrap();
+            let drag = tree_transfer::TreeDrag {
+                repo,
+                entries: vec![
+                    tree_transfer::TreeDragEntry {
+                        path: PathBuf::from("dir"),
+                        directory: true,
+                    },
+                    tree_transfer::TreeDragEntry {
+                        path: PathBuf::from("a.txt"),
+                        directory: false,
+                    },
+                ],
+            };
+            // Dropping into own descendant must be rejected.
+            assert!(!this.accepts_tree_drag(&drag, Path::new("dir/inner")));
+            // Dropping into target/ is valid and moves both entries.
+            assert!(this.accepts_tree_drag(&drag, Path::new("target")));
+            this.tree_drop(&drag, PathBuf::from("target"), window, cx);
+        });
+    });
+    settle(&mut visual, &workspace, |this| {
+        !this.tree_busy
+            && root.join("target/dir/sub.txt").is_file()
+            && root.join("target/a.txt").is_file()
+            && !root.join("dir").exists()
+            && !root.join("a.txt").exists()
+    });
+    Ok(())
+}

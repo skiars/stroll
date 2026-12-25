@@ -2218,13 +2218,26 @@ impl Workspace {
         if !self.accepts_agent_tree_drag(drag) {
             return;
         }
-        let mut display = self.agent_display_path(&drag.path);
-        if (drag.directory || drag.repo.children.contains_key(&drag.path))
-            && !display.ends_with('/')
-        {
-            display.push('/');
+        let paths: Vec<String> = drag
+            .entries
+            .iter()
+            .filter_map(|entry| {
+                let mut display = self.agent_display_path(&entry.path);
+                if display.is_empty() {
+                    return None;
+                }
+                if (entry.directory || drag.repo.children.contains_key(&entry.path))
+                    && !display.ends_with('/')
+                {
+                    display.push('/');
+                }
+                Some(display)
+            })
+            .collect();
+        if paths.is_empty() {
+            return;
         }
-        self.insert_agent_path(display, window, cx);
+        self.insert_agent_path(paths.join(" "), window, cx);
     }
 
     pub(super) fn drop_tab_path_in_agent(

@@ -524,6 +524,8 @@ pub(in crate::workspace) struct TreeUiState {
     pub(in crate::workspace) tree_edit: Option<file_tree::TreeEdit>,
     pub(in crate::workspace) tree_focus: FocusHandle,
     pub(in crate::workspace) tree_keyboard_path: PathBuf,
+    pub(in crate::workspace) tree_selection: BTreeSet<PathBuf>,
+    pub(in crate::workspace) tree_selection_anchor: Option<PathBuf>,
     pub(in crate::workspace) tree_drop_target: Option<(PathBuf, bool)>,
     pub(in crate::workspace) tree_clipboard: Option<tree_transfer::TreeClipboard>,
 }
@@ -540,6 +542,8 @@ impl TreeUiState {
             tree_edit: None,
             tree_focus: cx.focus_handle(),
             tree_keyboard_path: PathBuf::new(),
+            tree_selection: BTreeSet::new(),
+            tree_selection_anchor: None,
             tree_drop_target: None,
             tree_clipboard: None,
         }
@@ -1169,6 +1173,8 @@ impl Workspace {
         self.tree_scroll = UniformListScrollHandle::new();
         self.tree_horizontal = Default::default();
         self.tree.tree_operation_reveal = None;
+        self.tree.tree_selection.clear();
+        self.tree.tree_selection_anchor = None;
         if view != WorkspaceView::Docs
             && let Some(doc) = &self.doc
         {

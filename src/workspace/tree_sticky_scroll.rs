@@ -83,6 +83,7 @@ pub(super) struct StickyOverlayInput {
     pub(super) scroll: ScrollHandle,
     pub(super) workspace: WeakEntity<Workspace>,
     pub(super) active: Option<PathBuf>,
+    pub(super) selection: Rc<BTreeSet<PathBuf>>,
     pub(super) in_workspace: bool,
     pub(super) drop_hover: tree_transfer::DropHover,
     pub(super) drop_target: Option<PathBuf>,
@@ -97,6 +98,7 @@ pub(super) fn overlay(input: StickyOverlayInput) -> impl IntoElement {
         scroll,
         workspace,
         active,
+        selection,
         in_workspace,
         drop_hover,
         drop_target,
@@ -149,7 +151,11 @@ pub(super) fn overlay(input: StickyOverlayInput) -> impl IntoElement {
                 });
             for (slot, pinned) in pinned.into_iter().enumerate() {
                 let row = &rows[pinned.index];
-                let selected = active.as_ref() == Some(&row.entry.path);
+                let selected = if in_workspace && !selection.is_empty() {
+                    selection.contains(&row.entry.path)
+                } else {
+                    active.as_ref() == Some(&row.entry.path)
+                };
                 let element = directory_row(
                     row,
                     slot == 0 && omitted_ancestors,

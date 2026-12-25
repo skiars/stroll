@@ -662,6 +662,30 @@ fn fixed_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("left", file_tree::NavigateTree::Left, Some(FILE_TREE)),
         KeyBinding::new("right", file_tree::NavigateTree::Right, Some(FILE_TREE)),
         KeyBinding::new(
+            "shift-up",
+            file_tree::ExtendTreeSelection::Up,
+            Some(WORKSPACE_TREE),
+        ),
+        KeyBinding::new(
+            "shift-down",
+            file_tree::ExtendTreeSelection::Down,
+            Some(WORKSPACE_TREE),
+        ),
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-a"
+            } else {
+                "ctrl-a"
+            },
+            file_tree::SelectAllTreeEntries,
+            Some(WORKSPACE_TREE),
+        ),
+        KeyBinding::new(
+            "escape",
+            file_tree::ClearTreeSelection,
+            Some(WORKSPACE_TREE),
+        ),
+        KeyBinding::new(
             "ctrl-w",
             input::DeleteToPreviousWordStart,
             Some("AgentComposer"),

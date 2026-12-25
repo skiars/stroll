@@ -959,6 +959,73 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.view == WorkspaceView::Editor {
+            let secondary = if cfg!(target_os = "macos") {
+                event.modifiers().platform
+            } else {
+                event.modifiers().control
+            };
+            let shift = event.modifiers().shift;
+            if shift {
+                let anchor = self
+                    .tree
+                    .tree_selection_anchor
+                    .clone()
+                    .filter(|path| self.rows.iter().any(|row| &row.entry.path == path))
+                    .or_else(|| self.current_single_tree_selection(window))
+                    .unwrap_or_else(|| entry.path.clone());
+                let anchor_index = self.rows.iter().position(|row| row.entry.path == anchor);
+                let target_index = self
+                    .rows
+                    .iter()
+                    .position(|row| row.entry.path == entry.path);
+                if let (Some(start), Some(end)) = (anchor_index, target_index) {
+                    let (lo, hi) = if start <= end {
+                        (start, end)
+                    } else {
+                        (end, start)
+                    };
+                    if !secondary {
+                        self.tree.tree_selection.clear();
+                    }
+                    for row in &self.rows[lo..=hi] {
+                        if !row.entry.path.as_os_str().is_empty() {
+                            self.tree.tree_selection.insert(row.entry.path.clone());
+                        }
+                    }
+                } else {
+                    if !secondary {
+                        self.tree.tree_selection.clear();
+                    }
+                    if !entry.path.as_os_str().is_empty() {
+                        self.tree.tree_selection.insert(entry.path.clone());
+                    }
+                }
+                self.tree.tree_selection_anchor = Some(anchor);
+                self.focus_tree_preserving_selection(entry.path, window, cx);
+                return;
+            }
+            if secondary {
+                if self.tree.tree_selection.is_empty()
+                    && let Some(current) = self.current_single_tree_selection(window)
+                {
+                    self.tree.tree_selection.insert(current);
+                }
+                if !self.tree.tree_selection.remove(&entry.path) {
+                    if !entry.path.as_os_str().is_empty() {
+                        self.tree.tree_selection.insert(entry.path.clone());
+                    }
+                    self.tree.tree_selection_anchor = Some(entry.path.clone());
+                } else if self.tree.tree_selection.is_empty() {
+                    self.tree.tree_selection_anchor = None;
+                }
+                self.focus_tree_preserving_selection(entry.path, window, cx);
+                return;
+            }
+            self.tree.tree_selection.clear();
+            self.tree.tree_selection_anchor =
+                (!entry.path.as_os_str().is_empty()).then(|| entry.path.clone());
+        }
         if self.view == WorkspaceView::Docs
             || (self.view == WorkspaceView::Editor
                 && (entry.directory || entry.symlink || !audio_preview::is_audio(&entry.path)))
@@ -995,7 +1062,8 @@ impl Workspace {
         } else {
             &mut self.expanded
         };
-        if !expanded.remove(&path) {
+        let collapsed = expanded.remove(&path);
+        if !collapsed {
             expanded.insert(path.clone());
             if self.view == WorkspaceView::Editor {
                 self.load_expanded_tree_directories(window, cx);
@@ -1014,6 +1082,9 @@ impl Workspace {
             }
         }
         self.rebuild_tree();
+        if collapsed && self.view == WorkspaceView::Editor {
+            self.prune_tree_selection_to_rows();
+        }
         if self
             .tree
             .tree_edit
