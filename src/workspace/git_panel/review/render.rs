@@ -657,6 +657,7 @@ impl GitPanel {
         v_flex()
             .id("git-review-summary")
             .debug_selector(|| "git-review-summary".into())
+            .block_mouse_except_scroll()
             .w_full()
             .flex_shrink_0()
             .px_4()

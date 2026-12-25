@@ -2865,10 +2865,66 @@ fn commit_summary_and_first_file_share_the_actual_diff_width() {
     };
 
     let preview = assert_summary(visual, false);
+
+    // Drag-select a slice of the commit subject and verify TextSelection captures it.
+    let subject_bounds = preview.0;
+    let drag_start = point(subject_bounds.left() + px(4.), subject_bounds.center().y);
+    let drag_end = point(subject_bounds.left() + px(140.), subject_bounds.center().y);
+    visual.simulate_mouse_down(drag_start, MouseButton::Left, Modifiers::default());
+    visual.simulate_mouse_move(drag_end, Some(MouseButton::Left), Modifiers::default());
+    visual.simulate_mouse_up(drag_end, MouseButton::Left, Modifiers::default());
+    settle(visual);
+    let selected_subject =
+        visual.update(|window, cx| gpui_base::TextSelection::selected_text(window, cx));
+    assert!(
+        !selected_subject.trim().is_empty(),
+        "expected non-empty selection on commit subject, got {selected_subject:?}"
+    );
+
+    // Drag-select a slice of the commit body preview and verify TextSelection captures it.
+    let body_bounds = preview.2;
+    let body_start = point(body_bounds.left() + px(4.), body_bounds.top() + px(10.));
+    let body_end = point(body_bounds.left() + px(180.), body_bounds.top() + px(10.));
+    visual.simulate_mouse_down(body_start, MouseButton::Left, Modifiers::default());
+    visual.simulate_mouse_move(body_end, Some(MouseButton::Left), Modifiers::default());
+    visual.simulate_mouse_up(body_end, MouseButton::Left, Modifiers::default());
+    settle(visual);
+    let selected_body =
+        visual.update(|window, cx| gpui_base::TextSelection::selected_text(window, cx));
+    assert!(
+        !selected_body.trim().is_empty(),
+        "expected non-empty selection on preview commit body, got {selected_body:?}"
+    );
+
+    // Clear selection before continuing layout checks.
+    visual.update(|window, cx| gpui_base::TextSelection::clear(window, cx));
+    settle(visual);
+
     let toggle = bounds(visual, "git-commit-details").center();
     visual.simulate_click(toggle, Modifiers::default());
     settle(visual);
     let expanded = assert_summary(visual, true);
+    let full_body_bounds = expanded.2;
+    let full_start = point(
+        full_body_bounds.left() + px(4.),
+        full_body_bounds.top() + px(10.),
+    );
+    let full_end = point(
+        full_body_bounds.left() + px(180.),
+        full_body_bounds.top() + px(10.),
+    );
+    visual.simulate_mouse_down(full_start, MouseButton::Left, Modifiers::default());
+    visual.simulate_mouse_move(full_end, Some(MouseButton::Left), Modifiers::default());
+    visual.simulate_mouse_up(full_end, MouseButton::Left, Modifiers::default());
+    settle(visual);
+    let selected_full_body =
+        visual.update(|window, cx| gpui_base::TextSelection::selected_text(window, cx));
+    assert!(
+        !selected_full_body.trim().is_empty(),
+        "expected non-empty selection on full commit body, got {selected_full_body:?}"
+    );
+    visual.update(|window, cx| gpui_base::TextSelection::clear(window, cx));
+    settle(visual);
     assert_eq!(
         (preview.0, preview.1, preview.2.origin),
         (expanded.0, expanded.1, expanded.2.origin)

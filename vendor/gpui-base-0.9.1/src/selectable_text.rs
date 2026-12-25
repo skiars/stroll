@@ -208,9 +208,10 @@ impl Element for SelectableText {
     ) {
         let layout = self.styled_text.layout().clone();
         let copy_text_before = handle.projected_copy_text(cx);
+        let run_text = layout.text();
         let projection = handle.update_runs(
             &[
-                TextSelectionRun::new(self.text.clone(), layout.clone(), bounds)
+                TextSelectionRun::new(run_text, layout.clone(), bounds)
                     .with_document_order(self.document_order),
             ],
             cx,
