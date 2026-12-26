@@ -158,6 +158,15 @@ fn find_completion_token(before: &str) -> Option<(CompletionTrigger, usize, &str
     None
 }
 
+fn queue_item_tooltip(text: String, window: &mut Window, cx: &mut App) -> AnyView {
+    Tooltip::element(move |_, _| {
+        div()
+            .debug_selector(|| "agent-queue-item-tooltip".into())
+            .child(text.clone())
+    })
+    .build(window, cx)
+}
+
 impl Workspace {
     pub(super) fn update_composer_completion(
         &mut self,
@@ -1174,10 +1183,16 @@ impl Workspace {
                                                 .gap_1()
                                                 .items_center()
                                                 .when(!tooltip_text.is_empty(), |el| {
-                                                    el.tooltip(move |window, cx| {
-                                                        Tooltip::new(tooltip_text.clone())
-                                                            .build(window, cx)
-                                                    })
+                                                    el.managed_tooltip_at(
+                                                        Placement::Top,
+                                                        move |window, cx| {
+                                                            queue_item_tooltip(
+                                                                tooltip_text.clone(),
+                                                                window,
+                                                                cx,
+                                                            )
+                                                        },
+                                                    )
                                                 })
                                                 .child(
                                                     div()
@@ -1292,10 +1307,16 @@ impl Workspace {
                                             .text_size(meta_size)
                                             .text_color(colors.ink)
                                             .when(!full_text.trim().is_empty(), |el| {
-                                                el.tooltip(move |window, cx| {
-                                                    Tooltip::new(full_text.clone())
-                                                        .build(window, cx)
-                                                })
+                                                el.managed_tooltip_at(
+                                                    Placement::Top,
+                                                    move |window, cx| {
+                                                        queue_item_tooltip(
+                                                            full_text.clone(),
+                                                            window,
+                                                            cx,
+                                                        )
+                                                    },
+                                                )
                                             })
                                             .child(preview),
                                     )
@@ -1338,10 +1359,16 @@ impl Workspace {
                                             .text_size(meta_size)
                                             .text_color(colors.ink)
                                             .when(!full_text.trim().is_empty(), |el| {
-                                                el.tooltip(move |window, cx| {
-                                                    Tooltip::new(full_text.clone())
-                                                        .build(window, cx)
-                                                })
+                                                el.managed_tooltip_at(
+                                                    Placement::Top,
+                                                    move |window, cx| {
+                                                        queue_item_tooltip(
+                                                            full_text.clone(),
+                                                            window,
+                                                            cx,
+                                                        )
+                                                    },
+                                                )
                                             })
                                             .child(preview),
                                     )
@@ -1392,10 +1419,16 @@ impl Workspace {
                                                 .gap_1()
                                                 .items_center()
                                                 .when(!tooltip_text.is_empty(), |el| {
-                                                    el.tooltip(move |window, cx| {
-                                                        Tooltip::new(tooltip_text.clone())
-                                                            .build(window, cx)
-                                                    })
+                                                    el.managed_tooltip_at(
+                                                        Placement::Top,
+                                                        move |window, cx| {
+                                                            queue_item_tooltip(
+                                                                tooltip_text.clone(),
+                                                                window,
+                                                                cx,
+                                                            )
+                                                        },
+                                                    )
                                                 })
                                                 .child(
                                                     div()

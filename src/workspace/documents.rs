@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 
 use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{
-    ActiveTheme as _, StyleSized as _, StyledExt as _,
-    button::{Button, ButtonVariants as _},
+    ActiveTheme as _, Disableable as _, StyleSized as _, StyledExt as _,
+    button::{Button, ButtonCustomVariant, ButtonVariants as _},
     h_flex,
     popover::Popover,
     scroll::popup_scrollbar,
@@ -13,11 +13,11 @@ use gpui_component::{
 };
 use gpui_kit_assets::IconName;
 
-use crate::{paths, session::OpenDocument};
+use crate::{paths, repository::Repository, session::OpenDocument};
 
 use super::{
     Palette, Workspace, compact_icon_button, file_name, file_type_icon, icon, quiet_button,
-    titlebar_actions,
+    titlebar_actions, toast,
 };
 
 const OPEN_DOCUMENTS_PADDING: Rems = rems(0.5);
@@ -130,6 +130,125 @@ impl Workspace {
                 window.remove_window();
             }
         }
+    }
+
+    fn clean_missing_open_documents(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.repository_ui.opening.is_some() || self.docs_state.cleaning_open_documents {
+            return;
+        }
+        if self.open_documents().is_empty() {
+            return;
+        }
+        let candidates: Vec<PathBuf> = self
+            .open_documents()
+            .iter()
+            .map(|doc| &doc.path)
+            .filter(|path| {
+                !super::untitled::is_untitled(path) && self.local_document_text(path).is_none()
+            })
+            .cloned()
+            .collect();
+        if candidates.is_empty() {
+            toast::info(window, cx, t!("docs.no_missing_documents"));
+            return;
+        }
+        let repo = self.repository.clone();
+        let repo_key = repo.as_ref().map(|repo| repo.checkout_key().to_vec());
+        self.docs_state.cleaning_open_documents = true;
+        cx.notify();
+        let check =
+            cx.background_spawn(
+                async move { find_missing_open_documents(repo.as_deref(), candidates) },
+            );
+        self.docs_state.clean_open_documents_task = cx.spawn_in(window, async move |this, cx| {
+            let result = check.await;
+            _ = this.update_in(cx, |this, window, cx| {
+                this.docs_state.cleaning_open_documents = false;
+                this.docs_state.clean_open_documents_task = Task::ready(());
+                if this.repository_ui.opening.is_some()
+                    || this.repository.as_ref().map(|repo| repo.checkout_key())
+                        != repo_key.as_deref()
+                {
+                    cx.notify();
+                    return;
+                }
+                let missing = match result {
+                    Ok(missing) => missing,
+                    Err(error) => {
+                        this.show_error(error, window, cx);
+                        cx.notify();
+                        return;
+                    }
+                };
+                let missing: Vec<PathBuf> = missing
+                    .into_iter()
+                    .filter(|path| {
+                        !super::untitled::is_untitled(path)
+                            && this.local_document_text(path).is_none()
+                    })
+                    .collect();
+                if missing.is_empty() {
+                    toast::info(window, cx, t!("docs.no_missing_documents"));
+                    if this.docs_state.open_documents_list {
+                        this.docs_state.document_list_focus.focus(window, cx);
+                    }
+                    cx.notify();
+                    return;
+                }
+                let active_removed = this
+                    .session
+                    .document
+                    .as_ref()
+                    .is_some_and(|path| missing.contains(path));
+                if active_removed {
+                    this.capture_document_position(cx);
+                }
+                let mut removed = 0usize;
+                for path in &missing {
+                    if this.session.close_document(path).is_some() {
+                        removed += 1;
+                    }
+                }
+                if removed == 0 {
+                    toast::info(window, cx, t!("docs.no_missing_documents"));
+                    cx.notify();
+                    return;
+                }
+                this.window_session.session_revision += 1;
+                if active_removed {
+                    this.pause_document_images(true, cx);
+                    this.doc = None;
+                    this.cancel_document_open(window, cx);
+                    this.docs_state.doc_open_failed = false;
+                    this.docs_state.doc_reload_warning = None;
+                    if let Some(next) = this.session.document.clone() {
+                        this.open_doc(next, None, window, cx);
+                    }
+                }
+                if this.docs_state.open_documents_list {
+                    if this.open_documents().is_empty() || !this.shows_document_list() {
+                        this.dismiss_document_list(window, cx);
+                    } else if active_removed {
+                        this.focus_active_document_row(cx);
+                        this.docs_state.document_list_focus.focus(window, cx);
+                    } else {
+                        let index = this
+                            .docs_state
+                            .document_list_selection
+                            .min(this.open_documents().len() - 1);
+                        this.select_document_row(index, cx);
+                        this.docs_state.document_list_focus.focus(window, cx);
+                    }
+                }
+                let message = if removed == 1 {
+                    t!("docs.cleaned_missing_documents_one")
+                } else {
+                    t!("docs.cleaned_missing_documents_other", count = removed)
+                };
+                toast::info(window, cx, message);
+                cx.notify();
+            });
+        });
     }
 
     fn dismiss_document_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -323,8 +442,8 @@ impl Workspace {
             .trigger(trigger)
             .content(move |_, window, cx| {
                 workspace
-                    .read_with(cx, |this, _| {
-                        this.document_list_content(workspace.clone(), window, colors)
+                    .read_with(cx, |this, cx| {
+                        this.document_list_content(workspace.clone(), window, cx, colors)
                             .into_any_element()
                     })
                     .unwrap_or_else(|_| div().into_any_element())
@@ -349,6 +468,7 @@ impl Workspace {
         &self,
         workspace: WeakEntity<Self>,
         window: &Window,
+        cx: &App,
         colors: Palette,
     ) -> impl IntoElement + use<> {
         let width = px(440.).min((window.viewport_size().width - px(32.)).max(px(0.)));
@@ -366,6 +486,8 @@ impl Workspace {
                 .thumb(|thumb| thumb.width(thumb_width).inset((padding - thumb_width) / 2.))
         });
         let keys_workspace = workspace.clone();
+        let clean_workspace = workspace.clone();
+        let cleaning = self.docs_state.cleaning_open_documents;
         let focus = self.docs_state.document_list_focus.clone();
         let rows = uniform_list("open-documents-list", length, move |range, _, cx| {
             workspace
@@ -414,12 +536,41 @@ impl Workspace {
                 });
             })
             .child(
-                div()
+                h_flex()
                     .px_2()
-                    .py_1()
-                    .text_size(px(12.))
-                    .text_color(colors.muted)
-                    .child(t!("docs.open_documents")),
+                    .py(px(2.))
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.))
+                            .text_color(colors.muted)
+                            .child(t!("docs.open_documents")),
+                    )
+                    .child(
+                        compact_icon_button(
+                            "clean-missing-documents",
+                            IconName::BrushCleaning,
+                            t!("docs.clean_missing_documents"),
+                        )
+                        .custom(
+                            ButtonCustomVariant::new(cx)
+                                .foreground(colors.accent)
+                                .hover(colors.accent.opacity(0.12))
+                                .active(colors.accent.opacity(0.20)),
+                        )
+                        .debug_selector(|| "clean-missing-documents".into())
+                        .flex_shrink_0()
+                        .disabled(length == 0 || cleaning)
+                        .on_click(move |_, window, cx| {
+                            _ = clean_workspace.update(cx, |this, cx| {
+                                this.clean_missing_open_documents(window, cx);
+                            });
+                        }),
+                    ),
             )
             .when(length == 0, |list| {
                 list.child(
@@ -531,6 +682,48 @@ impl Workspace {
                 }),
             )
     }
+}
+
+fn find_missing_open_documents(
+    repo: Option<&Repository>,
+    paths: Vec<PathBuf>,
+) -> anyhow::Result<Vec<PathBuf>> {
+    let relative_indices: Vec<usize> = paths
+        .iter()
+        .enumerate()
+        .filter_map(|(index, path)| (!path.is_absolute()).then_some(index))
+        .collect();
+    let remote_openable = if !relative_indices.is_empty()
+        && let Some(repo) = repo
+        && let Some(ssh) = &repo.ssh
+    {
+        let request = relative_indices
+            .iter()
+            .map(|&index| paths[index].to_str().map(str::to_owned))
+            .collect();
+        Some(ssh.call::<Vec<bool>>(crate::remote::Request::Openable(request))?)
+    } else {
+        None
+    };
+    let mut remote_cursor = 0usize;
+    let mut missing = Vec::new();
+    for path in paths {
+        let exists = if path.is_absolute() {
+            crate::repository::resolve_local_file(&path).is_ok()
+        } else if let Some(openable) = &remote_openable {
+            let exists = openable.get(remote_cursor).copied().unwrap_or(false);
+            remote_cursor += 1;
+            exists
+        } else if let Some(repo) = repo {
+            repo.resolve(&path).is_ok()
+        } else {
+            false
+        };
+        if !exists {
+            missing.push(path);
+        }
+    }
+    Ok(missing)
 }
 
 #[cfg(test)]
@@ -1471,6 +1664,172 @@ mod tests {
             assert!(this.open_documents().is_empty());
             assert!(this.doc.is_none());
             assert!(this.session.documents.contains_key(&readme));
+        });
+        Ok(())
+    }
+
+    #[test]
+    fn clean_missing_open_documents_removes_only_missing_entries() -> anyhow::Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("repo");
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .arg(&root)
+                .status()?
+                .success()
+        );
+        let gone_active = PathBuf::from("gone-active.md");
+        let keep = PathBuf::from("keep.md");
+        let gone_other = PathBuf::from("gone-other.md");
+        fs::write(root.join(&gone_active), "# Gone Active\n")?;
+        fs::write(root.join(&keep), "# Keep\n")?;
+        fs::write(root.join(&gone_other), "# Gone Other\n")?;
+
+        let mut session = WorktreeSession::default();
+        session.remember_document(&gone_active);
+        session.remember_document(&keep);
+        session.remember_document(&gone_other);
+        session.select_document(&gone_active);
+        session.documents.insert(
+            gone_active.clone(),
+            crate::session::DocumentPosition {
+                source_offset: None,
+                block: 2,
+                inset: 0.,
+                line: None,
+            },
+        );
+
+        let repository = Repository::open(&root)?;
+        let store = Arc::new(Store::new(fixture.path().join("state"))?);
+        let config = ConfigFile::load(Some(fixture.path().join("config.toml")));
+        let mut app = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            crate::test_support::text_system(true),
+        );
+        app.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let mut workspace = None;
+        let (_, visual) = app.add_window_view(|window, cx| {
+            let view =
+                cx.new(|cx| Workspace::with_config(store, config, WorkspaceView::Docs, window, cx));
+            workspace = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workspace = workspace.unwrap();
+        let draw = |visual: &mut VisualTestContext| {
+            visual.update(|window, cx| {
+                window.simulate_next_frame(cx);
+                window.draw(cx).clear(cx);
+            });
+            visual.run_until_parked();
+        };
+        let wait_clean = |visual: &mut VisualTestContext| {
+            use std::time::{Duration, Instant};
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                visual.run_until_parked();
+                draw(visual);
+                let busy =
+                    visual.update(|_, cx| workspace.read(cx).docs_state.cleaning_open_documents);
+                if !busy {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "cleanup task did not finish");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        visual.simulate_resize(size(px(1120.), px(760.)));
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.apply_repository(repository, session, None, None, window, cx);
+            });
+        });
+        draw(visual);
+        let trigger = visual.debug_bounds("open-documents-trigger").unwrap();
+        visual.simulate_click(trigger.center(), Modifiers::none());
+        draw(visual);
+
+        let clean = visual.debug_bounds("clean-missing-documents").unwrap();
+        let close = visual.debug_bounds("close-open-document-0").unwrap();
+        assert!((clean.right() - close.right()).abs() <= px(1.));
+        assert!(clean.bottom() <= close.top());
+
+        // Nothing missing yet: all entries remain and a notification is shown.
+        visual.simulate_click(clean.center(), Modifiers::none());
+        wait_clean(visual);
+        visual.update(|_, cx| {
+            let this = workspace.read(cx);
+            assert_eq!(this.open_documents().len(), 3);
+            assert!(this.docs_state.open_documents_list);
+            let latest = this.messages.read(cx).latest_posted();
+            let expected = t!("docs.no_missing_documents");
+            assert!(
+                matches!(
+                    latest,
+                    Some((gpui_component::notification::NotificationType::Info, text))
+                        if text == expected.as_ref()
+                ),
+                "unexpected notification: {latest:?}"
+            );
+        });
+
+        // Remove the active and one inactive document; cleanup keeps only `keep.md`.
+        fs::remove_file(root.join(&gone_active))?;
+        fs::remove_file(root.join(&gone_other))?;
+        let clean = visual.debug_bounds("clean-missing-documents").unwrap();
+        visual.simulate_click(clean.center(), Modifiers::none());
+        wait_clean(visual);
+        visual.update(|_, cx| {
+            let this = workspace.read(cx);
+            assert_eq!(
+                this.open_documents()
+                    .iter()
+                    .map(|doc| doc.path.as_path())
+                    .collect::<Vec<_>>(),
+                vec![keep.as_path()]
+            );
+            assert_eq!(this.session.document.as_ref(), Some(&keep));
+            assert!(this.session.documents.contains_key(&gone_active));
+            assert!(this.docs_state.open_documents_list);
+            let latest = this.messages.read(cx).latest_posted();
+            let expected = t!("docs.cleaned_missing_documents_other", count = 2);
+            assert!(
+                matches!(
+                    latest,
+                    Some((gpui_component::notification::NotificationType::Info, text))
+                        if text == expected.as_ref()
+                ),
+                "unexpected notification: {latest:?}"
+            );
+        });
+
+        // Remove the last document; cleanup empties the list and dismisses the popover.
+        fs::remove_file(root.join(&keep))?;
+        let clean = visual.debug_bounds("clean-missing-documents").unwrap();
+        visual.simulate_click(clean.center(), Modifiers::none());
+        wait_clean(visual);
+        visual.update(|_, cx| {
+            let this = workspace.read(cx);
+            assert!(this.open_documents().is_empty());
+            assert!(this.session.document.is_none());
+            assert!(this.doc.is_none());
+            assert!(!this.docs_state.open_documents_list);
+            let latest = this.messages.read(cx).latest_posted();
+            let expected = t!("docs.cleaned_missing_documents_one");
+            assert!(
+                matches!(
+                    latest,
+                    Some((gpui_component::notification::NotificationType::Info, text))
+                        if text == expected.as_ref()
+                ),
+                "unexpected notification: {latest:?}"
+            );
         });
         Ok(())
     }

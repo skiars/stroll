@@ -3672,6 +3672,7 @@ impl Workspace {
                 v_flex()
                     .id("agent-interaction-bar")
                     .debug_selector(|| "agent-interaction-bar".into())
+                    .min_w_0()
                     .track_focus(&self.agent_panel.interaction_focus)
                     .capture_action(cx.listener(move |this, _: &InputEscape, window, cx| {
                         window.prevent_default();
@@ -3763,9 +3764,11 @@ impl Workspace {
                     .border_color(colors.accent.opacity(0.35))
                     .child(
                         v_flex()
+                            .min_w_0()
                             .gap_0p5()
                             .child(
                                 h_flex()
+                                    .min_w_0()
                                     .items_center()
                                     .justify_between()
                                     .gap_1p5()
@@ -3820,6 +3823,8 @@ impl Workspace {
                         card.child(
                             v_flex()
                                 .id("agent-interaction-form-fields")
+                                .w_full()
+                                .min_w_0()
                                 .max_h(px(320.))
                                 .overflow_y_scroll()
                                 .gap_2p5()
@@ -3836,6 +3841,8 @@ impl Workspace {
                                                 .and_then(|f| f.single_select.get(&field.name))
                                                 .map(String::as_str);
                                             v_flex()
+                                                .w_full()
+                                                .min_w_0()
                                                 .gap_1()
                                                 .children(options.iter().enumerate().map(
                                                     |(opt_idx, opt)| {
@@ -3879,6 +3886,8 @@ impl Workspace {
                                             let selected_set = form_state
                                                 .and_then(|f| f.multi_select.get(&field.name));
                                             v_flex()
+                                                .w_full()
+                                                .min_w_0()
                                                 .gap_1()
                                                 .children(options.iter().enumerate().map(
                                                     |(opt_idx, opt)| {
@@ -4009,34 +4018,52 @@ impl Workspace {
                                     };
 
                                     v_flex()
+                                        .w_full()
+                                        .min_w_0()
                                         .gap_1()
                                         .debug_selector(move || {
                                             format!("agent-interaction-field:{field_idx}")
                                         })
                                         .child(
-                                            h_flex()
-                                                .gap_1()
-                                                .items_center()
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .font_medium()
-                                                        .text_color(colors.ink)
-                                                        .child(field.title.clone()),
-                                                )
-                                                .when(field.required, |row| {
-                                                    row.child(
-                                                        div()
-                                                            .text_xs()
-                                                            .font_semibold()
-                                                            .text_color(colors.danger)
-                                                            .child("*"),
+                                            div()
+                                                .debug_selector(move || {
+                                                    format!(
+                                                        "agent-interaction-field:{field_idx}:title"
                                                     )
+                                                })
+                                                .w_full()
+                                                .min_w_0()
+                                                .text_xs()
+                                                .font_medium()
+                                                .text_color(colors.ink)
+                                                .child(if field.required {
+                                                    let text = if field.title.is_empty() {
+                                                        "*".to_owned()
+                                                    } else {
+                                                        format!("{} *", field.title)
+                                                    };
+                                                    let star_start = text.len() - 1;
+                                                    StyledText::new(text)
+                                                        .with_highlights(vec![(
+                                                            star_start..star_start + 1,
+                                                            HighlightStyle {
+                                                                color: Some(colors.danger),
+                                                                font_weight: Some(
+                                                                    FontWeight::SEMIBOLD,
+                                                                ),
+                                                                ..Default::default()
+                                                            },
+                                                        )])
+                                                        .into_any_element()
+                                                } else {
+                                                    field.title.clone().into_any_element()
                                                 }),
                                         )
                                         .when_some(field_desc, |col, desc| {
                                             col.child(
                                                 div()
+                                                    .w_full()
+                                                    .min_w_0()
                                                     .text_size(micro_size)
                                                     .text_color(colors.muted)
                                                     .child(desc),
@@ -4050,6 +4077,8 @@ impl Workspace {
                         card.child(
                             div()
                                 .debug_selector(|| "agent-interaction-validation-error".into())
+                                .w_full()
+                                .min_w_0()
                                 .text_xs()
                                 .text_color(colors.danger)
                                 .child(err),

@@ -484,6 +484,8 @@ pub(in crate::workspace) struct DocsState {
     pub(in crate::workspace) document_list_selection: usize,
     pub(in crate::workspace) document_list_trigger: FocusHandle,
     pub(in crate::workspace) document_list_focus: FocusHandle,
+    pub(in crate::workspace) cleaning_open_documents: bool,
+    pub(in crate::workspace) clean_open_documents_task: Task<()>,
 }
 
 impl DocsState {
@@ -510,6 +512,8 @@ impl DocsState {
             document_list_selection: 0,
             document_list_trigger: cx.focus_handle(),
             document_list_focus: cx.focus_handle(),
+            cleaning_open_documents: false,
+            clean_open_documents_task: Task::ready(()),
         }
     }
 }

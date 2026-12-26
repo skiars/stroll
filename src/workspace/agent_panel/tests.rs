@@ -14496,6 +14496,126 @@ fn agent_panel_pi_docked_queue_strip_and_bulk_restore() -> Result<()> {
 }
 
 #[test]
+fn agent_queue_item_tooltip_lays_out_horizontally() -> Result<()> {
+    use crate::agent::{
+        AgentEndpoint, AgentProfile, AgentProtocol, ProjectAgentHub,
+        protocol::{AgentCapabilities, AgentSessionSnapshot, DeliveryMode},
+    };
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(&root)?;
+    fs::write(root.join("README.md"), "# Demo\n")?;
+    init_git_repo(&root)?;
+
+    let (app, workspace, handle) = setup_workspace(&root, "[lsp]\nenabled = false\n", None)?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    let project_key = visual.update(|_, cx| {
+        workspace
+            .read(cx)
+            .repository
+            .as_deref()
+            .map(ProjectAgentHub::project_key)
+            .unwrap()
+    });
+    let profile = AgentProfile {
+        id: "acp".into(),
+        label: "ACP".into(),
+        protocol: AgentProtocol::Acp,
+        command: "mock-acp".into(),
+        args: Vec::new(),
+        env: Default::default(),
+    };
+    let driver = MockBatch2Driver::new(AgentCapabilities::default());
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.session.agent_open = Some(true);
+            let h = this.agent_panel.hub.insert(
+                project_key.clone(),
+                root.clone(),
+                profile.clone(),
+                AgentEndpoint::Local,
+                driver.clone(),
+            );
+            this.attach_agent_handle(h, window, cx);
+        });
+    });
+
+    driver.emit(AgentEvent::Ready {
+        state: AgentSessionSnapshot {
+            session_id: Some("sess-queue-tooltip".into()),
+            is_streaming: false,
+            ..Default::default()
+        },
+        models: Vec::new(),
+        thinking_levels: Vec::new(),
+        messages: vec![TranscriptItem::User {
+            id: "u1".into(),
+            text: "Start".into(),
+            timestamp_ms: None,
+        }],
+    });
+    wait(visual, "agent ready", |visual| {
+        visual.update(|_, cx| {
+            matches!(
+                workspace.read(cx).agent_panel.run_state,
+                AgentRunState::Idle
+            )
+        })
+    })?;
+
+    driver.emit(AgentEvent::RunStateChanged(AgentRunState::Streaming));
+    wait(visual, "streaming", |visual| {
+        visual.update(|_, cx| {
+            matches!(
+                workspace.read(cx).agent_panel.run_state,
+                AgentRunState::Streaming
+            )
+        })
+    })?;
+
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.composer_input.update(cx, |input, cx| {
+                input.set_value(
+                    "docs/plans/store-update-and-placeholder-lambdas.md 提案现在已经完全实施了吗？或者还有未完成的部分？",
+                    window,
+                    cx,
+                );
+            });
+            this.send_agent_prompt(DeliveryMode::FollowUp, window, cx);
+        });
+    });
+
+    wait(visual, "local queue row visible", |visual| {
+        visual.debug_bounds("agent-local-queue-row:0").is_some()
+    })?;
+    let row_bounds = visual.debug_bounds("agent-local-queue-row:0").unwrap();
+    visual.simulate_mouse_move(
+        point(row_bounds.left() + px(80.), row_bounds.center().y),
+        None,
+        Modifiers::none(),
+    );
+    visual.executor().advance_clock(Duration::from_millis(600));
+    wait(visual, "queue item tooltip visible", |visual| {
+        visual.debug_bounds("agent-queue-item-tooltip").is_some()
+    })?;
+    let tooltip_bounds = visual.debug_bounds("agent-queue-item-tooltip").unwrap();
+    assert!(
+        tooltip_bounds.size.width > tooltip_bounds.size.height,
+        "queue item tooltip should lay out horizontally, not as a narrow vertical pill: {tooltip_bounds:?}"
+    );
+    assert!(
+        tooltip_bounds.bottom() <= row_bounds.top() + px(1.),
+        "queue item tooltip should render above row: tooltip={tooltip_bounds:?}, row={row_bounds:?}"
+    );
+
+    Ok(())
+}
+
+#[test]
 fn agent_panel_builtin_slash_commands_and_input_interaction_enter_and_timeout() -> Result<()> {
     use crate::agent::{
         AgentEndpoint, AgentProfile, AgentProtocol, ProjectAgentHub,
@@ -18468,6 +18588,169 @@ fn agent_panel_form_antigravity_style_select_multi_bool_number_and_validation() 
     );
     assert_eq!(accepted.1.get("dry_run"), Some(&serde_json::json!(true)));
     assert_eq!(accepted.1.get("replicas"), Some(&serde_json::json!(4)));
+
+    Ok(())
+}
+
+#[test]
+fn agent_panel_form_long_field_titles_wrap_without_horizontal_overflow() -> Result<()> {
+    use crate::agent::{
+        AgentEndpoint, AgentProfile, ProjectAgentHub,
+        protocol::{
+            AgentCapabilities, AgentSessionSnapshot, FormField, FormFieldKind, FormOption,
+            InteractionRequest,
+        },
+    };
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(&root)?;
+    fs::write(root.join("README.md"), "# Demo\n")?;
+    init_git_repo(&root)?;
+
+    let (app, workspace, handle) = setup_workspace(&root, "[lsp]\nenabled = false\n", None)?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    let project_key = visual.update(|_, cx| {
+        workspace
+            .read(cx)
+            .repository
+            .as_deref()
+            .map(ProjectAgentHub::project_key)
+            .unwrap()
+    });
+    let profile = AgentProfile::preset_antigravity();
+    let driver = MockBatch2Driver::new(AgentCapabilities::default());
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.session.agent_open = Some(true);
+            let h = this.agent_panel.hub.insert(
+                project_key.clone(),
+                root.clone(),
+                profile.clone(),
+                AgentEndpoint::Local,
+                driver.clone(),
+            );
+            this.attach_agent_handle(h, window, cx);
+        });
+    });
+    driver.emit(AgentEvent::Ready {
+        state: AgentSessionSnapshot {
+            session_id: Some("agy-wrap-1".into()),
+            ..Default::default()
+        },
+        models: Vec::new(),
+        thinking_levels: Vec::new(),
+        messages: Vec::new(),
+    });
+    wait(visual, "antigravity session ready", |visual| {
+        visual.update(|_, cx| {
+            matches!(
+                workspace.read(cx).agent_panel.run_state,
+                AgentRunState::Idle
+            )
+        })
+    })?;
+
+    driver.emit(AgentEvent::InteractionRequested(InteractionRequest::Form {
+        id: "agy-wrap-form".into(),
+        title: Some("The agent has 3 questions.".into()),
+        message: "Choose how to proceed".into(),
+        description: None,
+        fields: vec![
+            FormField {
+                name: "short".into(),
+                title: "Short".into(),
+                description: None,
+                required: false,
+                kind: FormFieldKind::SingleSelect {
+                    options: vec![FormOption {
+                        value: "a".into(),
+                        label: "Option A".into(),
+                        description: None,
+                    }],
+                    default: None,
+                },
+            },
+            FormField {
+                name: "long_required".into(),
+                title: "The current workspace has 397 tracked modified files (src/crates/lib/tests/examples/packages/tools/benchmarks + docs cleanup + formal + README.md) and 18 untracked files — how would you like to commit them?".into(),
+                description: None,
+                required: true,
+                kind: FormFieldKind::SingleSelect {
+                    options: vec![FormOption {
+                        value: "code".into(),
+                        label: "Commit tracked code changes only".into(),
+                        description: None,
+                    }],
+                    default: None,
+                },
+            },
+            FormField {
+                name: "long_optional".into(),
+                title: "Before running the full release verification suite across src/workspace/agent_panel and docs/headless-validation.md, would you like to include the optional snapshot and performance benchmarks too?".into(),
+                description: None,
+                required: false,
+                kind: FormFieldKind::SingleSelect {
+                    options: vec![FormOption {
+                        value: "skip".into(),
+                        label: "Skip optional benchmarks".into(),
+                        description: None,
+                    }],
+                    default: None,
+                },
+            },
+        ],
+        source_session_id: None,
+        source_session_title: None,
+    }));
+
+    wait(visual, "form field titles rendered", |visual| {
+        visual
+            .debug_bounds("agent-interaction-field:0:title")
+            .is_some()
+            && visual
+                .debug_bounds("agent-interaction-field:1:title")
+                .is_some()
+            && visual
+                .debug_bounds("agent-interaction-field:2:title")
+                .is_some()
+    })?;
+
+    let panel_bounds = visual.debug_bounds("agent-panel").unwrap();
+    let bar_bounds = visual.debug_bounds("agent-interaction-bar").unwrap();
+    let short_bounds = visual
+        .debug_bounds("agent-interaction-field:0:title")
+        .unwrap();
+    let req_bounds = visual
+        .debug_bounds("agent-interaction-field:1:title")
+        .unwrap();
+    let opt_bounds = visual
+        .debug_bounds("agent-interaction-field:2:title")
+        .unwrap();
+
+    assert!(
+        bar_bounds.left() >= panel_bounds.left() - px(1.)
+            && bar_bounds.right() <= panel_bounds.right() + px(1.),
+        "form bar overflowed agent panel horizontally: bar={bar_bounds:?}, panel={panel_bounds:?}"
+    );
+    assert!(
+        req_bounds.right() <= bar_bounds.right() + px(1.),
+        "required long field title overflowed bar horizontally: title={req_bounds:?}, bar={bar_bounds:?}"
+    );
+    assert!(
+        req_bounds.size.height > short_bounds.size.height * 1.5,
+        "required long field title did not wrap: req={req_bounds:?}, short={short_bounds:?}"
+    );
+    assert!(
+        opt_bounds.right() <= bar_bounds.right() + px(1.),
+        "optional long field title overflowed bar horizontally: title={opt_bounds:?}, bar={bar_bounds:?}"
+    );
+    assert!(
+        opt_bounds.size.height > short_bounds.size.height * 1.5,
+        "optional long field title did not wrap: opt={opt_bounds:?}, short={short_bounds:?}"
+    );
 
     Ok(())
 }

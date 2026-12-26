@@ -552,6 +552,8 @@ impl Workspace {
         self.docs_state.doc_open_failed = false;
         self.docs_state.doc_reload_warning = None;
         self.docs_state.open_documents_list = false;
+        self.docs_state.cleaning_open_documents = false;
+        self.docs_state.clean_open_documents_task = Task::ready(());
         self.reset_workspace_tree(cx);
         self.seed_markdown_titles_from_session();
         if !self.session.worktree_lsp_trusted {
@@ -788,6 +790,8 @@ impl Workspace {
         self.docs_state.doc_open_failed = false;
         self.docs_state.doc_reload_warning = None;
         self.docs_state.open_documents_list = false;
+        self.docs_state.cleaning_open_documents = false;
+        self.docs_state.clean_open_documents_task = Task::ready(());
         self.docs_state.open_documents_scroll = UniformListScrollHandle::new();
         self.docs_state
             .docs_expanded
