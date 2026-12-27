@@ -85,6 +85,11 @@ impl EditorGit {
     }
 
     #[cfg(test)]
+    pub(in crate::workspace) fn selected_for_test(&self) -> Option<usize> {
+        self.selected
+    }
+
+    #[cfg(test)]
     pub(in crate::workspace) fn blame_commit_for_test(&self) -> Option<&git::BlameLine> {
         self.blame.shown_commit()
     }
@@ -945,6 +950,48 @@ impl Workspace {
         };
         if let Some(line) = line {
             self.reveal_git_hunk(path, line, anchor, source, window, cx);
+        }
+    }
+
+    pub(super) fn vim_hunk_action_at_cursor(&self, file: &OpenFile, cx: &App) -> Option<usize> {
+        if file.conflict.active || file.git.stale || file.committed != file.saved {
+            return None;
+        }
+        let changes = file.git.changes.as_ref()?;
+        let row = {
+            use gpui_component::input::RopeExt as _;
+            let editor = file.editor.read(cx);
+            editor.text().offset_to_point(editor.cursor()).row
+        };
+        editor_hunks(changes)
+            .enumerate()
+            .find_map(|(id, (patch, block))| {
+                worktree_ranges(changes, patch.layer, block)
+                    .any(|range| {
+                        if range.is_empty() {
+                            row == range.start || (range.start > 0 && row == range.start - 1)
+                        } else {
+                            range.contains(&row)
+                        }
+                    })
+                    .then_some(id)
+            })
+            .or(file.git.selected)
+    }
+
+    pub(super) fn vim_toggle_editor_hunk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(file) = self.active_file() else {
+            return;
+        };
+        let path = file.path.clone();
+        let Some(action) = self.vim_hunk_action_at_cursor(file, cx) else {
+            return;
+        };
+        let is_open = self.files.get(&path).and_then(|file| file.git.selected) == Some(action);
+        self.toggle_editor_git(&path, action, cx);
+        if !is_open {
+            let _ = window;
+            cx.notify();
         }
     }
 

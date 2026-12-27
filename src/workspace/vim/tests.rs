@@ -4892,3 +4892,519 @@ fn vim_git_single_file_navigation_does_not_reenter_workspace() -> anyhow::Result
 
     Ok(())
 }
+
+#[::core::prelude::v1::test]
+fn vim_leader_file_operations_and_tree_creation() -> anyhow::Result<()> {
+    with_vim_repository(
+        "src/main.rs",
+        "fn main() {}\n",
+        &[("src/lib.rs", "pub fn lib() {}\n")],
+        |visual, workspace| {
+            let root =
+                visual.update(|_, cx| workspace.read(cx).repository.as_ref().unwrap().root.clone());
+            let wait_for = |visual: &mut VisualTestContext,
+                            cond: &dyn Fn(&Workspace, &App) -> bool,
+                            what: &str| {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                loop {
+                    visual
+                        .executor()
+                        .advance_clock(std::time::Duration::from_millis(50));
+                    draw(visual);
+                    if visual.update(|_, cx| cond(workspace.read(cx), cx)) {
+                        return;
+                    }
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "Timed out waiting for {what}"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            };
+
+            // Wait for initial repository tree rows to load.
+            wait_for(visual, &|ws, _| !ws.rows.is_empty(), "initial tree rows");
+
+            // Space f n creates a new untitled draft tab.
+            let initial_tabs = visual.update(|_, cx| workspace.read(cx).tabs.paths().len());
+            visual.simulate_keystrokes("space f n");
+            draw(visual);
+            visual.update(|_, cx| {
+                let ws = workspace.read(cx);
+                assert_eq!(ws.tabs.paths().len(), initial_tabs + 1);
+                assert!(super::super::untitled::is_untitled(
+                    ws.tabs.active().unwrap()
+                ));
+            });
+
+            // Close draft, edit src/main.rs and src/lib.rs, then save via Space f s and Space f W.
+            visual.simulate_keystrokes("space b d");
+            draw(visual);
+            visual.update(|window, cx| {
+                workspace.update(cx, |this, cx| {
+                    this.open_file(PathBuf::from("src/main.rs"), false, window, cx);
+                });
+            });
+            draw(visual);
+            visual.simulate_keystrokes("o a escape");
+            draw(visual);
+            assert!(
+                visual.update(|_, cx| workspace.read(cx).tab_is_dirty(Path::new("src/main.rs")))
+            );
+            visual.simulate_keystrokes("space f s");
+            wait_for(
+                visual,
+                &|ws, _| !ws.tab_is_dirty(Path::new("src/main.rs")),
+                "Space f s save",
+            );
+
+            // Dirty both files and save all with Space f W.
+            visual.simulate_keystrokes("o b escape");
+            draw(visual);
+            visual.update(|window, cx| {
+                workspace.update(cx, |this, cx| {
+                    this.open_file(PathBuf::from("src/lib.rs"), false, window, cx);
+                });
+            });
+            draw(visual);
+            visual.simulate_keystrokes("o c escape");
+            draw(visual);
+            visual.update(|_, cx| {
+                let ws = workspace.read(cx);
+                assert!(ws.tab_is_dirty(Path::new("src/main.rs")));
+                assert!(ws.tab_is_dirty(Path::new("src/lib.rs")));
+            });
+            visual.simulate_keystrokes("space f shift-w");
+            wait_for(
+                visual,
+                &|ws, _| {
+                    !ws.tab_is_dirty(Path::new("src/main.rs"))
+                        && !ws.tab_is_dirty(Path::new("src/lib.rs"))
+                },
+                "Space f W save all",
+            );
+
+            // Hide sidebar, then Space f a from src/lib.rs opens inline file creation inside src/.
+            visual.update(|_, cx| {
+                workspace.update(cx, |this, _| this.set_file_tree_visible(false));
+            });
+            draw(visual);
+            visual.simulate_keystrokes("space f a");
+            draw(visual);
+            assert!(visual.debug_bounds("workspace-tree-edit").is_some());
+            visual.simulate_keystrokes("n e s t e d / d i r / n e w . r s enter");
+            wait_for(
+                visual,
+                &|ws, _| !ws.tree_busy && root.join("src/nested/dir/new.rs").is_file(),
+                "nested file creation via Space f a",
+            );
+
+            // Space f d from src/nested/dir/new.rs creates nested directory inside src/nested/dir/.
+            visual.simulate_keystrokes("space f d");
+            draw(visual);
+            assert!(visual.debug_bounds("workspace-tree-edit").is_some());
+            visual.simulate_keystrokes("s u b / f o l d e r enter");
+            wait_for(
+                visual,
+                &|ws, _| !ws.tree_busy && root.join("src/nested/dir/sub/folder").is_dir(),
+                "nested dir creation via Space f d",
+            );
+
+            // Focus file tree on src/main.rs and press `a` to create a sibling file.
+            visual.update(|window, cx| {
+                workspace.update(cx, |this, cx| {
+                    this.focus_tree(PathBuf::from("src/main.rs"), window, cx);
+                });
+            });
+            draw(visual);
+            visual.simulate_keystrokes("a");
+            draw(visual);
+            assert!(visual.debug_bounds("workspace-tree-edit").is_some());
+            visual.simulate_keystrokes("s i b l i n g . r s enter");
+            wait_for(
+                visual,
+                &|ws, _| !ws.tree_busy && root.join("src/sibling.rs").is_file(),
+                "sibling file creation via tree `a`",
+            );
+
+            // Trailing slash with `a` creates a directory.
+            visual.update(|window, cx| {
+                workspace.update(cx, |this, cx| {
+                    this.focus_tree(PathBuf::from("src/main.rs"), window, cx);
+                });
+            });
+            draw(visual);
+            visual.simulate_keystrokes("a");
+            draw(visual);
+            visual.simulate_keystrokes("t r a i l i n g / enter");
+            wait_for(
+                visual,
+                &|ws, _| !ws.tree_busy && root.join("src/trailing").is_dir(),
+                "directory creation via trailing slash",
+            );
+
+            // Tree `A` creates a directory.
+            visual.update(|window, cx| {
+                workspace.update(cx, |this, cx| {
+                    this.focus_tree(PathBuf::from("src/main.rs"), window, cx);
+                });
+            });
+            draw(visual);
+            visual.simulate_keystrokes("shift-a");
+            draw(visual);
+            visual.simulate_keystrokes("c r e a t e d enter");
+            wait_for(
+                visual,
+                &|ws, _| !ws.tree_busy && root.join("src/created").is_dir(),
+                "directory creation via tree `A`",
+            );
+        },
+    )
+}
+
+#[::core::prelude::v1::test]
+fn vim_leader_tab_and_ui_commands() -> anyhow::Result<()> {
+    with_vim_repository(
+        "notes.md",
+        "# Hello\n\nBody text.\n",
+        &[
+            ("a.rs", "fn a() {}\n"),
+            ("b.rs", "fn b() {}\n"),
+            ("c.rs", "fn c() {}\n"),
+            ("proof.lean", "theorem t : True := trivial\n"),
+        ],
+        |visual, workspace| {
+            // Open multiple tabs in order: notes.md, a.rs, b.rs, c.rs.
+            for path in ["a.rs", "b.rs", "c.rs"] {
+                visual.update(|window, cx| {
+                    workspace.update(cx, |this, cx| {
+                        this.open_file(PathBuf::from(path), false, window, cx);
+                    });
+                });
+                draw(visual);
+            }
+            // Space b b switches between c.rs and b.rs.
+            visual.simulate_keystrokes("space b b");
+            draw(visual);
+            assert_eq!(
+                visual.update(|_, cx| workspace.read(cx).tabs.active().map(Path::to_path_buf)),
+                Some(PathBuf::from("b.rs"))
+            );
+            visual.simulate_keystrokes("space b b");
+            draw(visual);
+            assert_eq!(
+                visual.update(|_, cx| workspace.read(cx).tabs.active().map(Path::to_path_buf)),
+                Some(PathBuf::from("c.rs"))
+            );
+
+            // Switch back to b.rs and close tabs to the right (c.rs).
+            visual.simulate_keystrokes("space b b space b r");
+            draw(visual);
+            assert_eq!(
+                visual.update(|_, cx| workspace.read(cx).tabs.paths().to_vec()),
+                vec![
+                    PathBuf::from("notes.md"),
+                    PathBuf::from("a.rs"),
+                    PathBuf::from("b.rs")
+                ]
+            );
+
+            // Dirty b.rs and run Space b s (close saved tabs) -> only b.rs remains.
+            visual.simulate_keystrokes("o / / d i r t y escape");
+            draw(visual);
+            visual.simulate_keystrokes("space b s");
+            draw(visual);
+            assert_eq!(
+                visual.update(|_, cx| workspace.read(cx).tabs.paths().to_vec()),
+                vec![PathBuf::from("b.rs")]
+            );
+
+            // Save b.rs, open notes.md and a.rs, then Space b o closes others leaving only a.rs.
+            visual.simulate_keystrokes("space f s");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                visual
+                    .executor()
+                    .advance_clock(std::time::Duration::from_millis(50));
+                draw(visual);
+                if !visual.update(|_, cx| workspace.read(cx).tab_is_dirty(Path::new("b.rs"))) {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "Timed out saving b.rs"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            visual.update(|window, cx| {
+                workspace.update(cx, |this, cx| {
+                    this.open_file(PathBuf::from("notes.md"), false, window, cx);
+                    this.open_file(PathBuf::from("a.rs"), false, window, cx);
+                });
+            });
+            draw(visual);
+            visual.simulate_keystrokes("space b o");
+            draw(visual);
+            assert_eq!(
+                visual.update(|_, cx| workspace.read(cx).tabs.paths().to_vec()),
+                vec![PathBuf::from("a.rs")]
+            );
+
+            // Space b a closes all tabs (a.rs is clean).
+            visual.simulate_keystrokes("space b a");
+            draw(visual);
+            assert!(visual.update(|_, cx| workspace.read(cx).tabs.paths().is_empty()));
+
+            // Re-open notes.md to test UI toggles, preview cycle, language picker, and Lean group.
+            visual.update(|window, cx| {
+                workspace.update(cx, |this, cx| {
+                    this.open_file(PathBuf::from("notes.md"), false, window, cx);
+                });
+            });
+            draw(visual);
+
+            // Space u e hides and shows sidebar, restoring focus when hidden from tree.
+            visual.update(|window, cx| {
+                workspace.update(cx, |this, cx| {
+                    this.set_file_tree_visible(true);
+                    this.tree.tree_focus.focus(window, cx);
+                });
+            });
+            draw(visual);
+            visual.simulate_keystrokes("space u e");
+            draw(visual);
+            visual.update(|window, cx| {
+                let ws = workspace.read(cx);
+                assert!(!ws.session.panels.editor_tree);
+                assert!(!ws.tree.tree_focus.is_focused(window));
+            });
+            visual.simulate_keystrokes("space u e");
+            draw(visual);
+            assert!(visual.update(|_, cx| workspace.read(cx).session.panels.editor_tree));
+
+            // Space u p cycles markdown preview mode.
+            let mode_before =
+                visual.update(|_, cx| workspace.read(cx).active_editor_preview_mode());
+            visual.simulate_keystrokes("space u p");
+            draw(visual);
+            let mode_after = visual.update(|_, cx| workspace.read(cx).active_editor_preview_mode());
+            let expected_after = match mode_before {
+                crate::session::EditorPreviewMode::Full => crate::session::EditorPreviewMode::Split,
+                crate::session::EditorPreviewMode::Split => {
+                    crate::session::EditorPreviewMode::Source
+                }
+                crate::session::EditorPreviewMode::Source => {
+                    crate::session::EditorPreviewMode::Full
+                }
+            };
+            assert_eq!(mode_after, expected_after);
+            // Return to source mode for editor toggles.
+            visual.update(|window, cx| {
+                workspace.update(cx, |this, cx| {
+                    this.set_editor_preview_mode(
+                        Path::new("notes.md"),
+                        crate::session::EditorPreviewMode::Source,
+                    );
+                    this.focus_workspace_content(None, window, cx);
+                });
+            });
+            draw(visual);
+
+            // Space u w / u h / u n / u W toggle editor settings.
+            let before = visual.update(|_, cx| {
+                let ws = workspace.read(cx);
+                let cfg = ws.config.current();
+                (
+                    ws.active_file().unwrap().wrap,
+                    cfg.editor.inlay_hints,
+                    cfg.editor.line_numbers,
+                    cfg.editor.render_whitespace,
+                )
+            });
+            visual.simulate_keystrokes("space u w");
+            visual.simulate_keystrokes("space u h");
+            visual.simulate_keystrokes("space u n");
+            visual.simulate_keystrokes("space u shift-w");
+            draw(visual);
+            let after = visual.update(|_, cx| {
+                let ws = workspace.read(cx);
+                let cfg = ws.config.current();
+                (
+                    ws.active_file().unwrap().wrap,
+                    cfg.editor.inlay_hints,
+                    cfg.editor.line_numbers,
+                    cfg.editor.render_whitespace,
+                )
+            });
+            assert_ne!(after.0, before.0);
+            assert_ne!(after.1, before.1);
+            assert_ne!(after.2, before.2);
+            assert_ne!(after.3, before.3);
+
+            // Space u t cycles theme.
+            let theme_before =
+                visual.update(|_, cx| workspace.read(cx).config.current().appearance.theme);
+            visual.simulate_keystrokes("space u t");
+            draw(visual);
+            let theme_after =
+                visual.update(|_, cx| workspace.read(cx).config.current().appearance.theme);
+            assert_eq!(theme_after, theme_before.next());
+
+            // Space c l opens the language picker.
+            visual.simulate_keystrokes("space c l");
+            draw(visual);
+            assert!(visual.update(|_, cx| workspace.read(cx).language_picker.open));
+            visual.simulate_keystrokes("escape");
+            draw(visual);
+
+            // Lean group is hidden for notes.md and visible for proof.lean.
+            visual.simulate_keystrokes("space");
+            visual.executor().advance_clock(HINT_DELAY);
+            draw(visual);
+            assert!(visual.debug_bounds("vim-leader-key-l").is_none());
+            visual.simulate_keystrokes("escape");
+            draw(visual);
+
+            visual.update(|window, cx| {
+                workspace.update(cx, |this, cx| {
+                    this.open_file(PathBuf::from("proof.lean"), false, window, cx);
+                });
+            });
+            draw(visual);
+            visual.simulate_keystrokes("space");
+            visual.executor().advance_clock(HINT_DELAY);
+            draw(visual);
+            assert!(visual.debug_bounds("vim-leader-key-l").is_some());
+            visual.simulate_keystrokes("l");
+            draw(visual);
+            assert!(visual.debug_bounds("vim-leader-key-i").is_some());
+            assert!(visual.debug_bounds("vim-leader-key-r").is_some());
+            visual.simulate_keystrokes("escape");
+            draw(visual);
+
+            // Space f t opens terminal, Space u T maximizes it.
+            visual.simulate_keystrokes("space f t");
+            draw(visual);
+            assert!(visual.update(|_, cx| workspace.read(cx).terminal_open()));
+            visual.update(|window, cx| {
+                workspace.update(cx, |this, cx| {
+                    this.focus_workspace_content(None, window, cx);
+                });
+            });
+            draw(visual);
+            visual.simulate_keystrokes("space u shift-t");
+            draw(visual);
+            assert!(visual.update(|_, cx| workspace.read(cx).terminal_maximized()));
+        },
+    )
+}
+
+#[::core::prelude::v1::test]
+fn vim_leader_git_file_history_and_hunk_preview() -> anyhow::Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let repository = fixture.path().join("repo");
+    let config = fixture.path().join("config.toml");
+    let git = |args: &[&str]| -> anyhow::Result<()> {
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(&repository)
+                .args(args)
+                .status()?
+                .success()
+        );
+        Ok(())
+    };
+    fs::create_dir(&repository)?;
+    git(&["init", "-q"])?;
+    git(&["config", "user.name", "Tester"])?;
+    git(&["config", "user.email", "tester@example.invalid"])?;
+    git(&["config", "commit.gpgsign", "false"])?;
+    fs::write(repository.join("a.rs"), "line 1\nline 2\nline 3\n")?;
+    git(&["add", "a.rs"])?;
+    git(&["commit", "-qm", "Initial"])?;
+    fs::write(repository.join("a.rs"), "line 1\nline 2 modified\nline 3\n")?;
+    fs::write(
+        &config,
+        "[keyboard]\nvim_mode = true\n[lsp]\nenabled = false\n",
+    )?;
+    let store = Arc::new(Store::new(fixture.path().join("state"))?);
+    let config = ConfigFile::load(Some(config));
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        crate::test_support::text_system(true),
+    );
+    app.update(gpui_component::init);
+    let mut workspace = None;
+    let (_, visual) = app.add_window_view(|window, cx| {
+        let view =
+            cx.new(|cx| Workspace::with_config(store, config, WorkspaceView::Editor, window, cx));
+        workspace = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let workspace = workspace.unwrap();
+    visual.simulate_resize(size(px(1200.), px(760.)));
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.open_repository(
+                super::super::Location {
+                    root: repository.clone(),
+                    file: Some(PathBuf::from("a.rs")),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        visual
+            .executor()
+            .advance_clock(std::time::Duration::from_millis(50));
+        draw(visual);
+        let ready = visual.update(|_, cx| {
+            workspace
+                .read(cx)
+                .active_file()
+                .and_then(|file| file.git.changes_for_test())
+                .is_some()
+        });
+        if ready {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Timed out waiting for editor git changes"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    // Move to the modified line (line 2) and toggle inline hunk preview with Space g p.
+    visual.simulate_keystrokes("j space g p");
+    draw(visual);
+    assert!(visual.update(|_, cx| {
+        workspace
+            .read(cx)
+            .active_file()
+            .is_some_and(|file| file.git.selected_for_test().is_some())
+    }));
+    visual.simulate_keystrokes("space g p");
+    draw(visual);
+    assert!(visual.update(|_, cx| {
+        workspace
+            .read(cx)
+            .active_file()
+            .is_some_and(|file| file.git.selected_for_test().is_none())
+    }));
+
+    // Space g f opens file Git history in Git view.
+    visual.simulate_keystrokes("space g f");
+    draw(visual);
+    assert_eq!(
+        visual.update(|_, cx| workspace.read(cx).view),
+        WorkspaceView::Git
+    );
+
+    Ok(())
+}

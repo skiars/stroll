@@ -113,21 +113,48 @@ enum Command {
     Text,
     Symbols,
     Projects,
+    NewFile,
+    TreeNewFile,
+    TreeNewDirectory,
+    SaveFile,
+    SaveFileAs,
+    SaveAll,
+    OpenLocalFile,
     View(WorkspaceView),
     Tree,
     Git,
     Status,
     Diff,
     Log,
+    GitFileHistory,
+    GitPreviewHunk,
     Terminal,
+    AlternateTab,
     Close,
+    CloseOtherTabs,
+    CloseAllTabs,
+    CloseSavedTabs,
+    CloseRightTabs,
     Comment,
     CodeActions,
     Diagnostics,
     Rename,
     Format,
+    SelectLanguage,
     CopyPathAndLine,
     CopyCodeScreenshot,
+    LeanToggleInfoView,
+    LeanPinGoal,
+    LeanRestartFile,
+    ToggleSidebar,
+    CyclePreviewMode,
+    ToggleWrap,
+    ToggleInlayHints,
+    ToggleLineNumbers,
+    ToggleRenderWhitespace,
+    CycleTheme,
+    ToggleTerminalMaximized,
+    ToggleSettings,
     AgentToggle,
     AgentFocus,
     AgentNewSession,
@@ -188,6 +215,41 @@ const LEADER_BINDINGS: &[Binding] = &[
         label: "vim.terminal",
     },
     Binding {
+        keys: "fn",
+        command: Command::NewFile,
+        label: "vim.new_untitled_file",
+    },
+    Binding {
+        keys: "fa",
+        command: Command::TreeNewFile,
+        label: "vim.tree_new_file",
+    },
+    Binding {
+        keys: "fd",
+        command: Command::TreeNewDirectory,
+        label: "vim.tree_new_directory",
+    },
+    Binding {
+        keys: "fs",
+        command: Command::SaveFile,
+        label: "shortcut.command.file.save",
+    },
+    Binding {
+        keys: "fS",
+        command: Command::SaveFileAs,
+        label: "shortcut.command.file.save_as",
+    },
+    Binding {
+        keys: "fW",
+        command: Command::SaveAll,
+        label: "vim.save_all",
+    },
+    Binding {
+        keys: "fo",
+        command: Command::OpenLocalFile,
+        label: "shortcut.command.file.open",
+    },
+    Binding {
         keys: "sg",
         command: Command::Text,
         label: "vim.text",
@@ -228,9 +290,44 @@ const LEADER_BINDINGS: &[Binding] = &[
         label: "git.history",
     },
     Binding {
+        keys: "gf",
+        command: Command::GitFileHistory,
+        label: "vim.git_file_history",
+    },
+    Binding {
+        keys: "gp",
+        command: Command::GitPreviewHunk,
+        label: "vim.git_preview_hunk",
+    },
+    Binding {
+        keys: "bb",
+        command: Command::AlternateTab,
+        label: "vim.alternate_tab",
+    },
+    Binding {
         keys: "bd",
         command: Command::Close,
         label: "vim.close_tab",
+    },
+    Binding {
+        keys: "bo",
+        command: Command::CloseOtherTabs,
+        label: "tabs.close_others",
+    },
+    Binding {
+        keys: "ba",
+        command: Command::CloseAllTabs,
+        label: "vim.close_all_tabs",
+    },
+    Binding {
+        keys: "bs",
+        command: Command::CloseSavedTabs,
+        label: "tabs.close_saved",
+    },
+    Binding {
+        keys: "br",
+        command: Command::CloseRightTabs,
+        label: "tabs.close_right",
     },
     Binding {
         keys: "/",
@@ -258,6 +355,11 @@ const LEADER_BINDINGS: &[Binding] = &[
         label: "vim.format",
     },
     Binding {
+        keys: "cl",
+        command: Command::SelectLanguage,
+        label: "shortcut.command.editor.language",
+    },
+    Binding {
         keys: "cy",
         command: Command::CopyPathAndLine,
         label: "editor.copy_path_and_line",
@@ -266,6 +368,66 @@ const LEADER_BINDINGS: &[Binding] = &[
         keys: "cs",
         command: Command::CopyCodeScreenshot,
         label: "editor.copy_code_screenshot",
+    },
+    Binding {
+        keys: "li",
+        command: Command::LeanToggleInfoView,
+        label: "shortcut.command.lean.toggle_infoview",
+    },
+    Binding {
+        keys: "lp",
+        command: Command::LeanPinGoal,
+        label: "shortcut.command.lean.pin_goal",
+    },
+    Binding {
+        keys: "lr",
+        command: Command::LeanRestartFile,
+        label: "shortcut.command.lean.restart_file",
+    },
+    Binding {
+        keys: "ue",
+        command: Command::ToggleSidebar,
+        label: "vim.toggle_sidebar",
+    },
+    Binding {
+        keys: "up",
+        command: Command::CyclePreviewMode,
+        label: "vim.cycle_preview_mode",
+    },
+    Binding {
+        keys: "uw",
+        command: Command::ToggleWrap,
+        label: "shortcut.command.editor.toggle_wrap",
+    },
+    Binding {
+        keys: "uh",
+        command: Command::ToggleInlayHints,
+        label: "shortcut.command.editor.toggle_inlay_hints",
+    },
+    Binding {
+        keys: "un",
+        command: Command::ToggleLineNumbers,
+        label: "shortcut.command.editor.toggle_line_numbers",
+    },
+    Binding {
+        keys: "uW",
+        command: Command::ToggleRenderWhitespace,
+        label: "shortcut.command.editor.toggle_whitespace",
+    },
+    Binding {
+        keys: "ut",
+        command: Command::CycleTheme,
+        label: "menu.toggle_theme",
+    },
+    Binding {
+        keys: "uT",
+        command: Command::ToggleTerminalMaximized,
+        label: "shortcut.command.terminal.maximize",
+    },
+    Binding {
+        keys: "u,",
+        command: Command::ToggleSettings,
+        label: "shortcut.command.app.settings",
     },
     Binding {
         keys: "aa",
@@ -386,7 +548,9 @@ fn group_label(key: char) -> &'static str {
         'c' => "vim.code",
         'f' => "locator.files",
         'g' => "vim.git_group",
+        'l' => "vim.lean",
         's' => "vim.search",
+        'u' => "vim.ui",
         _ => unreachable!("leader groups are defined by the binding table"),
     }
 }
@@ -1152,6 +1316,12 @@ impl Workspace {
                 self.open_tree_file(false, window, cx);
             }
             Some('p') => self.open_tree_file(true, window, cx),
+            Some('a') if self.view == WorkspaceView::Editor => {
+                self.tree_key_action(super::file_tree::TreeAction::Create(false), window, cx);
+            }
+            Some('A') if self.view == WorkspaceView::Editor => {
+                self.tree_key_action(super::file_tree::TreeAction::Create(true), window, cx);
+            }
             _ => return false,
         }
         consume(window, cx);
@@ -1343,11 +1513,70 @@ impl Workspace {
 
     fn vim_command_available(&self, command: Command, window: &Window, cx: &App) -> bool {
         let source = self.vim_source(window, cx);
+        let tree_mutable = !self.standalone_state.standalone
+            && self.repository.as_ref().is_some_and(|repo| {
+                repo.ssh
+                    .as_ref()
+                    .is_none_or(|ssh| ssh.supports_workspace_files())
+            })
+            && !self.tree_busy
+            && self.tree.tree_edit.is_none();
         match command {
             Command::Symbols => self.locator_symbols_available(cx),
             Command::Projects => self.repository.is_some() && !self.standalone_state.standalone,
+            Command::NewFile => self.repository_ui.opening.is_none(),
+            Command::TreeNewFile | Command::TreeNewDirectory => tree_mutable,
+            Command::SaveFile => {
+                (self.view == WorkspaceView::Git
+                    && self
+                        .git
+                        .as_ref()
+                        .is_some_and(|panel| panel.read(cx).editing_path(window, cx).is_some()))
+                    || (self.view == WorkspaceView::Editor
+                        && self.active_file_information().is_none()
+                        && self.active_file().is_some_and(|file| {
+                            !self.saving.contains(&file.path)
+                                && !self.formatting_for_save.contains(&file.path)
+                        }))
+            }
+            Command::SaveFileAs => {
+                self.view == WorkspaceView::Editor
+                    && self.active_file_information().is_none()
+                    && self
+                        .active_file()
+                        .is_some_and(|file| !self.saving.contains(&file.path))
+            }
+            Command::SaveAll => self.view == WorkspaceView::Editor && !self.tabs.paths().is_empty(),
+            Command::OpenLocalFile => true,
             Command::Terminal => self.can_open_terminal(),
+            Command::AlternateTab => {
+                self.view == WorkspaceView::Editor && self.tabs.previous().is_some()
+            }
             Command::Close => self.view == WorkspaceView::Editor && self.tabs.active().is_some(),
+            Command::CloseOtherTabs => {
+                self.view == WorkspaceView::Editor
+                    && self.tabs.active().is_some()
+                    && self.tabs.paths().len() > 1
+            }
+            Command::CloseAllTabs => {
+                self.view == WorkspaceView::Editor && !self.tabs.paths().is_empty()
+            }
+            Command::CloseSavedTabs => {
+                self.view == WorkspaceView::Editor
+                    && self
+                        .tabs
+                        .paths()
+                        .iter()
+                        .any(|path| !self.tab_is_dirty(path))
+            }
+            Command::CloseRightTabs => {
+                self.view == WorkspaceView::Editor
+                    && self
+                        .tabs
+                        .active()
+                        .and_then(|path| self.tabs.index(path))
+                        .is_some_and(|index| index + 1 < self.tabs.paths().len())
+            }
             Command::Comment => source.is_some_and(|file| !self.file_editor_locked(file)),
             Command::CodeActions => {
                 source.is_some_and(|file| file.editor.read(cx).can_open_code_actions())
@@ -1364,9 +1593,70 @@ impl Workspace {
             Command::Format => source.is_some_and(|file| {
                 !self.file_editor_locked(file) && file.language_server.is_some()
             }),
+            Command::SelectLanguage => {
+                self.view == WorkspaceView::Editor && self.active_file().is_some()
+            }
             Command::CopyPathAndLine => self.vim_path_and_line(window, cx).is_some(),
             Command::CopyCodeScreenshot => {
                 source.is_some_and(|file| file.editor.read(cx).can_capture_code_selection())
+            }
+            Command::LeanToggleInfoView => {
+                self.view == WorkspaceView::Editor
+                    && (self
+                        .active_file()
+                        .is_some_and(|file| self.is_lean_file(&file.path))
+                        || !self.lean_infoview.pins.is_empty())
+            }
+            Command::LeanPinGoal => {
+                self.view == WorkspaceView::Editor
+                    && self
+                        .active_file()
+                        .is_some_and(|file| self.is_lean_file(&file.path))
+                    && self
+                        .lean_infoview
+                        .live
+                        .as_ref()
+                        .is_some_and(|live| live.snapshot.is_some())
+            }
+            Command::LeanRestartFile => {
+                self.view == WorkspaceView::Editor
+                    && self
+                        .active_file()
+                        .is_some_and(|file| self.is_lean_file(&file.path))
+            }
+            Command::ToggleSidebar => {
+                !self.standalone_state.standalone
+                    && self.repository.is_some()
+                    && matches!(self.view, WorkspaceView::Docs | WorkspaceView::Editor)
+            }
+            Command::CyclePreviewMode => {
+                self.view == WorkspaceView::Editor
+                    && self
+                        .tabs
+                        .active()
+                        .is_some_and(|path| self.preview_kind_for(path).is_some())
+            }
+            Command::ToggleWrap => {
+                (self.view == WorkspaceView::Git && self.git.is_some())
+                    || (self.view == WorkspaceView::Editor && self.active_file().is_some())
+            }
+            Command::ToggleInlayHints
+            | Command::ToggleLineNumbers
+            | Command::ToggleRenderWhitespace => {
+                self.repository.is_some() || self.standalone_state.standalone
+            }
+            Command::CycleTheme | Command::ToggleSettings => true,
+            Command::ToggleTerminalMaximized => {
+                self.view == WorkspaceView::Editor && self.terminal_open()
+            }
+            Command::GitFileHistory => {
+                self.view == WorkspaceView::Editor
+                    && self
+                        .active_file()
+                        .is_some_and(|file| self.git_target_for_path(&file.path).is_some())
+            }
+            Command::GitPreviewHunk => {
+                source.is_some_and(|file| self.vim_hunk_action_at_cursor(file, cx).is_some())
             }
             Command::AgentToggle
             | Command::AgentFocus
@@ -1406,6 +1696,21 @@ impl Workspace {
             Command::Text => self.open_text_locator(window, cx),
             Command::Symbols => self.open_symbol_locator(window, cx),
             Command::Projects => self.open_project_locator(window, cx),
+            Command::NewFile => self.new_file(&super::NewFile, window, cx),
+            Command::TreeNewFile => self.start_vim_tree_create(false, window, cx),
+            Command::TreeNewDirectory => self.start_vim_tree_create(true, window, cx),
+            Command::SaveFile => self.save(&super::SaveFile, window, cx),
+            Command::SaveFileAs => self.save_as(&super::SaveFileAs, window, cx),
+            Command::SaveAll => self.vim_save_all(window, cx),
+            Command::OpenLocalFile => {
+                if self.start_page_available() {
+                    self.choose_local_file(window, cx);
+                } else if cx.has_global::<super::app_coordinator::AppCoordinator>() {
+                    Self::prompt_and_open_local_files(Some(window.window_handle()), false, cx);
+                } else {
+                    self.choose_local_file(window, cx);
+                }
+            }
             Command::View(view) => {
                 self.switch_view_shortcut(&super::SwitchWorkspaceView(view), window, cx);
             }
@@ -1441,7 +1746,54 @@ impl Workspace {
                     });
                 }
             }
+            Command::GitFileHistory => {
+                let selected = self.vim_source(window, cx).is_some_and(|file| {
+                    let editor = file.editor.read(cx);
+                    file.vim.mode().visual()
+                        && !editor.selected_range().is_empty()
+                        && !editor.is_composing()
+                });
+                self.open_editor_git_history(selected, window, cx);
+            }
+            Command::GitPreviewHunk => self.vim_toggle_editor_hunk(window, cx),
+            Command::AlternateTab => {
+                if let Some(previous) = self.tabs.previous().map(std::path::Path::to_owned) {
+                    self.activate_tab(&previous, window, cx);
+                }
+            }
             Command::Close => self.close_active_tab(&super::CloseTab, window, cx),
+            Command::CloseOtherTabs => {
+                if let Some(active) = self.tabs.active().map(std::path::Path::to_owned) {
+                    let closing = self
+                        .tabs
+                        .paths()
+                        .iter()
+                        .filter(|path| **path != active)
+                        .cloned()
+                        .collect();
+                    self.close_tabs(closing, window, cx);
+                }
+            }
+            Command::CloseAllTabs => {
+                let closing = self.tabs.paths().to_vec();
+                self.close_tabs(closing, window, cx);
+            }
+            Command::CloseSavedTabs => {
+                let closing = self
+                    .tabs
+                    .paths()
+                    .iter()
+                    .filter(|path| !self.tab_is_dirty(path))
+                    .cloned()
+                    .collect();
+                self.close_tabs(closing, window, cx);
+            }
+            Command::CloseRightTabs => {
+                if let Some(index) = self.tabs.active().and_then(|path| self.tabs.index(path)) {
+                    let closing = self.tabs.paths()[index + 1..].to_vec();
+                    self.close_tabs(closing, window, cx);
+                }
+            }
             Command::Comment => self.vim_source_action(source::Action::Comment, window, cx),
             Command::CodeActions => window.dispatch_action(Box::new(input::ToggleCodeActions), cx),
             Command::Diagnostics => {
@@ -1451,6 +1803,9 @@ impl Workspace {
             }
             Command::Rename => window.dispatch_action(Box::new(gpui_base::input::RenameSymbol), cx),
             Command::Format => self.format_document(&super::FormatDocument, window, cx),
+            Command::SelectLanguage => {
+                self.toggle_language_picker(&super::SelectLanguage, window, cx);
+            }
             Command::CopyPathAndLine => {
                 if let Some(location) = self.vim_path_and_line(window, cx) {
                     location.copy_with_feedback(window, cx);
@@ -1462,6 +1817,52 @@ impl Workspace {
                         super::code_screenshot::CopyCodeScreenshot(file.editor.entity_id());
                     self.copy_code_screenshot(&action, window, cx);
                 }
+            }
+            Command::LeanToggleInfoView => self.toggle_lean_infoview(cx),
+            Command::LeanPinGoal => self.pin_current_lean_goal(cx),
+            Command::LeanRestartFile => self.restart_active_lean_file(Some(window), cx),
+            Command::ToggleSidebar => {
+                let visible = if self.view == WorkspaceView::Docs {
+                    self.session.panels.docs_tree
+                } else {
+                    self.session.panels.editor_tree
+                };
+                let next = !visible;
+                self.set_file_tree_visible(next);
+                if next {
+                    self.resume_tree_reveal(window, cx);
+                } else if self.tree.tree_focus.is_focused(window) {
+                    if let Some(focus) = self.vim.return_from_tree.take() {
+                        focus.focus(window, cx);
+                    } else if self.view == WorkspaceView::Docs {
+                        self.focus_document_content(window, cx);
+                    } else {
+                        self.focus_workspace_content(None, window, cx);
+                    }
+                }
+                cx.notify();
+            }
+            Command::CyclePreviewMode => self.cycle_active_editor_preview(window, cx),
+            Command::ToggleWrap => self.toggle_wrap(&super::ToggleWrap, window, cx),
+            Command::ToggleInlayHints => {
+                self.toggle_inlay_hints(&super::ToggleInlayHints, window, cx);
+            }
+            Command::ToggleLineNumbers => {
+                self.toggle_line_numbers(&super::ToggleLineNumbers, window, cx);
+            }
+            Command::ToggleRenderWhitespace => {
+                self.toggle_render_whitespace(&super::ToggleRenderWhitespace, window, cx);
+            }
+            Command::CycleTheme => self.cycle_theme_action(&super::CycleTheme, window, cx),
+            Command::ToggleTerminalMaximized => {
+                self.toggle_terminal_maximized_shortcut(
+                    &super::terminal::ToggleTerminalMaximized,
+                    window,
+                    cx,
+                );
+            }
+            Command::ToggleSettings => {
+                self.toggle_settings(&super::ToggleSettings, window, cx);
             }
             Command::AgentToggle => self.toggle_agent_panel(window, cx),
             Command::AgentFocus => self.open_agent_panel_and_focus(window, cx),

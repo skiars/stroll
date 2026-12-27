@@ -300,6 +300,25 @@ impl Workspace {
         Some(self.editor_preview_menu_trigger(button, path, kind, cx))
     }
 
+    pub(super) fn cycle_active_editor_preview(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.view != WorkspaceView::Editor {
+            return;
+        }
+        let Some(path) = self.tabs.active().map(Path::to_owned) else {
+            return;
+        };
+        let Some(kind) = self.preview_kind_for(&path) else {
+            return;
+        };
+        self.close_editor_preview_menu(cx);
+        let next = self.editor_preview_mode(&path).next();
+        self.change_editor_preview_mode(&path, kind, next, window, cx);
+    }
+
     pub(super) fn cancel_editor_preview_history(&mut self) {
         self.editor_previews.pending_history = None;
     }

@@ -1289,7 +1289,7 @@ impl Workspace {
             .iter()
             .find(|row| row.entry.path == self.tree.tree_keyboard_path)
             .map(|row| row.entry.clone());
-        if entry.is_some() || matches!(action, TreeAction::Refresh) {
+        if entry.is_some() || matches!(action, TreeAction::Refresh | TreeAction::Create(_)) {
             self.tree_action(action, entry, window, cx);
         }
     }
@@ -1416,7 +1416,13 @@ impl Workspace {
                 self.tree_paste(directory, false, window, cx);
             }
             TreeAction::Create(directory) => {
-                self.begin_tree_edit(path, directory, None, window, cx)
+                let target = match entry.as_ref() {
+                    Some(entry) if !entry.directory => {
+                        entry.path.parent().unwrap_or(Path::new("")).to_owned()
+                    }
+                    _ => path,
+                };
+                self.begin_tree_edit(target, directory, None, window, cx)
             }
             TreeAction::Rename | TreeAction::Delete => {
                 if self.tree_busy || self.tree.tree_edit.is_some() {
@@ -1521,7 +1527,12 @@ impl Workspace {
                 },
             );
         if version.is_none() && !path.as_os_str().is_empty() {
-            self.expanded.insert(path.clone());
+            for ancestor in path
+                .ancestors()
+                .take_while(|ancestor| !ancestor.as_os_str().is_empty())
+            {
+                self.expanded.insert(ancestor.to_owned());
+            }
             self.load_expanded_tree_directories(window, cx);
             self.rebuild_tree();
         }
@@ -1544,6 +1555,53 @@ impl Workspace {
         });
         self.tree.tree_edit = Some(edit);
         cx.notify();
+    }
+
+    pub(super) fn start_vim_tree_create(
+        &mut self,
+        directory: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.standalone_state.standalone || self.tree_busy || self.tree.tree_edit.is_some() {
+            return;
+        }
+        let Some(repo) = &self.repository else {
+            return;
+        };
+        if repo
+            .ssh
+            .as_ref()
+            .is_some_and(|ssh| !ssh.supports_workspace_files())
+        {
+            return;
+        }
+        let target_dir =
+            if self.view == WorkspaceView::Editor && self.tree.tree_focus.is_focused(window) {
+                self.rows
+                    .iter()
+                    .find(|row| row.entry.path == self.tree.tree_keyboard_path)
+                    .map(|row| {
+                        if row.entry.directory {
+                            row.entry.path.clone()
+                        } else {
+                            row.entry.path.parent().unwrap_or(Path::new("")).to_owned()
+                        }
+                    })
+                    .unwrap_or_default()
+            } else {
+                self.tabs
+                    .active()
+                    .filter(|path| !super::untitled::is_untitled(path) && !path.is_absolute())
+                    .and_then(|path| path.parent())
+                    .map(Path::to_path_buf)
+                    .unwrap_or_default()
+            };
+        if self.view != WorkspaceView::Editor {
+            self.switch_view(WorkspaceView::Editor, window, cx);
+        }
+        self.set_file_tree_visible(true);
+        self.begin_tree_edit(target_dir, directory, None, window, cx);
     }
 
     pub(super) fn finish_tree_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1591,8 +1649,15 @@ impl Workspace {
                 )
             }
             None => {
-                let parts = || name.split(|ch| ch == '/' || cfg!(windows) && ch == '\\');
-                if !parts().all(valid_name) {
+                let is_sep = |ch: char| ch == '/' || cfg!(windows) && ch == '\\';
+                let trailing_sep = name.ends_with(is_sep);
+                let trimmed = if trailing_sep {
+                    &name[..name.len() - name.chars().next_back().unwrap().len_utf8()]
+                } else {
+                    name.as_str()
+                };
+                let parts = || trimmed.split(is_sep);
+                if trimmed.is_empty() || !parts().all(valid_name) {
                     edit.error = Some(TreeEditError {
                         value: name,
                         message: t!("workspace.tree_invalid_create_path").into_owned().into(),
@@ -1605,7 +1670,7 @@ impl Workspace {
                 (
                     path,
                     FileOperation::Create {
-                        directory: edit.directory,
+                        directory: edit.directory || trailing_sep,
                     },
                 )
             }
