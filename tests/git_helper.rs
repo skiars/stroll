@@ -1023,14 +1023,96 @@ fn workspace_file_protocol_lists_mutates_and_reads_large_files() {
     #[cfg(unix)]
     {
         let outside = tempfile::tempdir().unwrap();
-        std::os::unix::fs::symlink(outside.path(), root.join("linked")).unwrap();
+        let outside_root = outside.path().canonicalize().unwrap();
+        fs::write(outside_root.join("shared.txt"), "hello\n").unwrap();
+        std::os::unix::fs::symlink(&outside_root, root.join("linked")).unwrap();
+        std::os::unix::fs::symlink(outside_root.join("shared.txt"), root.join("linked.txt"))
+            .unwrap();
+        std::os::unix::fs::symlink(root.join(".git"), root.join("git_link")).unwrap();
+        std::os::unix::fs::symlink(root.join("absent"), root.join("broken_link")).unwrap();
+
+        assert_eq!(helper.ok(json!({"Hello": 62})), 62);
+        let listing = helper.ok(json!({"TreeDirectories": ["", "linked"]}));
+        let top = listing[""].as_array().unwrap();
+        let linked = top.iter().find(|e| e["path"] == "linked").unwrap();
+        assert_eq!(linked["directory"], true);
+        assert_eq!(linked["symlink"], true);
+        assert!(linked.get("broken_symlink").is_none());
+        assert_eq!(
+            linked["symlink_target"].as_str(),
+            Some(outside_root.to_str().unwrap())
+        );
+        let linked_file = top.iter().find(|e| e["path"] == "linked.txt").unwrap();
+        assert_eq!(linked_file["directory"], false);
+        assert_eq!(linked_file["symlink"], true);
+        assert!(linked_file.get("broken_symlink").is_none());
+        let broken = top.iter().find(|e| e["path"] == "broken_link").unwrap();
+        assert_eq!(broken["symlink"], true);
+        assert_eq!(broken["broken_symlink"], true);
+        let git_link = top.iter().find(|e| e["path"] == "git_link").unwrap();
+        assert_eq!(git_link["symlink"], true);
+        assert_eq!(git_link["broken_symlink"], true);
+        assert!(
+            listing["linked"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["path"] == "linked/shared.txt")
+        );
+
+        // Creating inside a valid symlinked directory works.
+        helper.ok(create("linked/deep/note.txt", false));
+        assert!(outside_root.join("deep/note.txt").is_file());
+        // Creating inside a symlink to .git or a broken symlink fails.
         assert!(
             helper
-                .call(create("linked/deep/forbidden.txt", false))
+                .call(create("git_link/forbidden.txt", false))
                 .get("Err")
                 .is_some()
         );
-        assert!(!outside.path().join("deep").exists());
+        assert!(
+            helper
+                .call(create("broken_link/forbidden.txt", false))
+                .get("Err")
+                .is_some()
+        );
+
+        // Reading, ReadCopyChunk, and saving a symlinked file preserve the symlink.
+        let file_version = helper.ok(json!({"EntryVersion": "linked.txt"}));
+        let chunk = helper.ok(json!({"ReadCopyChunk": ["linked.txt", file_version, 0]}));
+        assert_eq!(
+            STANDARD.decode(chunk.as_str().unwrap()).unwrap(),
+            b"hello\n"
+        );
+        let read_reply = helper.ok(json!({"ReadEditor": "linked.txt"}));
+        let read_bytes = STANDARD
+            .decode(read_reply["Bytes"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(read_bytes, b"hello\n");
+        let baseline = {
+            use sha2::Digest as _;
+            let digest: [u8; 32] = sha2::Sha256::digest(b"hello\n").into();
+            digest
+        };
+        let saved = helper.ok(json!({
+            "Save": {
+                "path": "linked.txt",
+                "baseline": baseline,
+                "bytes": STANDARD.encode(b"updated\n"),
+            }
+        }));
+        assert_eq!(saved, true);
+        assert!(root.join("linked.txt").is_symlink());
+        assert_eq!(
+            fs::read_to_string(outside_root.join("shared.txt")).unwrap(),
+            "updated\n"
+        );
+
+        // Deleting a symlinked directory removes only the symlink.
+        let link_version = helper.ok(json!({"EntryVersion": "linked"}));
+        helper.ok(json!({"FileOperation": ["linked", {"Delete": {"version": link_version}}]}));
+        assert!(root.join("linked").symlink_metadata().is_err());
+        assert!(outside_root.join("shared.txt").is_file());
     }
 }
 

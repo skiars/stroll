@@ -336,6 +336,7 @@ impl Server {
                             | super::AGENT_VERSION
                             | super::REMOTE_AGENT_CONFIG_VERSION
                             | super::SUBREPOS_VERSION
+                            | super::SYMLINK_TREE_VERSION
                     ),
                     "SSH workspace protocol version mismatch. Update the remote helper."
                 );

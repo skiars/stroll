@@ -130,7 +130,22 @@ pub struct Entry {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) symlink: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) broken_symlink: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) symlink_target: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) ignored: bool,
+}
+
+impl Entry {
+    pub(crate) fn is_openable_file(&self) -> bool {
+        !self.directory && !self.broken_symlink
+    }
+}
+
+pub(crate) fn path_contains_git_dir(path: &Path) -> bool {
+    path.components()
+        .any(|part| matches!(part, Component::Normal(name) if name.eq_ignore_ascii_case(".git")))
 }
 
 impl Repository {
@@ -255,6 +270,8 @@ impl Repository {
                         path,
                         directory: !file,
                         symlink: false,
+                        broken_symlink: false,
+                        symlink_target: None,
                         ignored: false,
                     })
                     .collect();
@@ -774,14 +791,13 @@ pub(crate) fn file_details_at(path: &Path) -> Result<FileDetails> {
 pub(crate) fn resolve_file(root: &Path, path: &Path) -> Result<PathBuf> {
     ensure!(
         !path.as_os_str().is_empty()
-            && path
-                .components()
-                .all(|p| matches!(p, Component::Normal(name) if name != ".git")),
+            && path.components().all(|p| matches!(p, Component::Normal(_)))
+            && !path_contains_git_dir(path),
         t!("common.path_outside_repo")
     );
-    let target = root.join(path);
+    let target = root.join(path).canonicalize()?;
     ensure!(
-        target.canonicalize()? == target && target.is_file(),
+        target.is_file() && !path_contains_git_dir(&target),
         t!("storage.regular_file")
     );
     Ok(target)
@@ -2011,7 +2027,8 @@ fn recreate_document_rope(root: &Path, path: &Path, encoded: &EncodedRope<'_>) -
             && !path.as_os_str().is_empty()
             && path
                 .components()
-                .all(|part| matches!(part, Component::Normal(name) if name != ".git")),
+                .all(|part| matches!(part, Component::Normal(_)))
+            && !path_contains_git_dir(path),
         t!("common.path_outside_repo")
     );
     create_document_at_rope(&root.join(path), encoded)
@@ -2020,12 +2037,15 @@ fn recreate_document_rope(root: &Path, path: &Path, encoded: &EncodedRope<'_>) -
 #[cfg(feature = "desktop")]
 fn create_document_at_rope(target: &Path, encoded: &EncodedRope<'_>) -> Result<bool> {
     ensure!(
-        target.is_absolute() && target.components().all(|part| part.as_os_str() != ".git"),
+        target.is_absolute() && !path_contains_git_dir(target),
         t!("storage.local_regular_file")
     );
+    let name = target
+        .file_name()
+        .context(t!("storage.local_regular_file"))?;
     let parent = target.parent().context(t!("storage.no_parent"))?;
-    ensure_document_parent(parent)?;
-    let mut staged = NamedTempFile::new_in(parent)?;
+    let parent = ensure_document_parent(parent)?;
+    let mut staged = NamedTempFile::new_in(&parent)?;
     {
         let mut writer = BufWriter::new(staged.as_file_mut());
         let written = encoded.write_with(|bytes| writer.write_all(bytes))?;
@@ -2037,10 +2057,10 @@ fn create_document_at_rope(target: &Path, encoded: &EncodedRope<'_>) -> Result<b
     }
     staged.as_file().sync_all()?;
     ensure!(
-        parent.canonicalize()? == parent,
+        parent.canonicalize()? == parent && !path_contains_git_dir(&parent),
         t!("storage.local_regular_file")
     );
-    match staged.persist_noclobber(target) {
+    match staged.persist_noclobber(parent.join(name)) {
         Ok(_) => Ok(true),
         Err(error) if error.error.kind() == ErrorKind::AlreadyExists => Ok(false),
         Err(error) => Err(error.error.into()),
@@ -2088,7 +2108,8 @@ pub(crate) fn recreate_document(root: &Path, path: &Path, bytes: &[u8]) -> Resul
             && !path.as_os_str().is_empty()
             && path
                 .components()
-                .all(|part| matches!(part, Component::Normal(name) if name != ".git")),
+                .all(|part| matches!(part, Component::Normal(_)))
+            && !path_contains_git_dir(path),
         t!("common.path_outside_repo")
     );
     create_document_at(&root.join(path), bytes)
@@ -2100,43 +2121,55 @@ fn create_document_at(target: &Path, bytes: &[u8]) -> Result<bool> {
         t!("storage.file_limit")
     );
     ensure!(
-        target.is_absolute() && target.components().all(|part| part.as_os_str() != ".git"),
+        target.is_absolute() && !path_contains_git_dir(target),
         t!("storage.local_regular_file")
     );
+    let name = target
+        .file_name()
+        .context(t!("storage.local_regular_file"))?;
     let parent = target.parent().context(t!("storage.no_parent"))?;
-    ensure_document_parent(parent)?;
-    let mut staged = NamedTempFile::new_in(parent)?;
+    let parent = ensure_document_parent(parent)?;
+    let mut staged = NamedTempFile::new_in(&parent)?;
     staged.write_all(bytes)?;
     staged.as_file().sync_all()?;
     ensure!(
-        parent.canonicalize()? == parent,
+        parent.canonicalize()? == parent && !path_contains_git_dir(&parent),
         t!("storage.local_regular_file")
     );
-    match staged.persist_noclobber(target) {
+    match staged.persist_noclobber(parent.join(name)) {
         Ok(_) => Ok(true),
         Err(error) if error.error.kind() == ErrorKind::AlreadyExists => Ok(false),
         Err(error) => Err(error.error.into()),
     }
 }
 
-fn ensure_document_parent(path: &Path) -> Result<()> {
+fn ensure_document_parent(path: &Path) -> Result<PathBuf> {
     match fs::symlink_metadata(path) {
         Ok(_) => {}
         Err(error) if error.kind() == ErrorKind::NotFound => {
-            ensure_document_parent(path.parent().context(t!("storage.no_parent"))?)?;
-            match fs::create_dir(path) {
+            let parent = ensure_document_parent(path.parent().context(t!("storage.no_parent"))?)?;
+            let name = path.file_name().context(t!("storage.local_regular_file"))?;
+            let target = parent.join(name);
+            match fs::create_dir(&target) {
                 Ok(()) => {}
                 Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error.into()),
             }
+            let canonical = target.canonicalize()?;
+            ensure!(
+                canonical.is_dir() && !path_contains_git_dir(&canonical),
+                t!("storage.local_regular_file")
+            );
+            return Ok(canonical);
         }
         Err(error) => return Err(error.into()),
     }
+    let canonical = path.canonicalize()?;
     ensure!(
-        path.canonicalize()? == path && path.is_dir(),
+        canonical.is_dir() && !path_contains_git_dir(&canonical),
         t!("storage.local_regular_file")
     );
-    Ok(())
+    Ok(canonical)
 }
 
 pub(crate) fn write_checked(
@@ -2179,17 +2212,16 @@ fn write_resolved(
 
 fn resolve_asset(root: &Path, path: &Path) -> Result<PathBuf> {
     ensure!(
-        path.components()
-            .all(|part| matches!(part, Component::Normal(name) if name != ".git")),
+        !path.as_os_str().is_empty()
+            && path
+                .components()
+                .all(|part| matches!(part, Component::Normal(_)))
+            && !path_contains_git_dir(path),
         t!("storage.invalid_image_path")
     );
     let target = root.join(path).canonicalize()?;
     ensure!(
-        target.is_file()
-            && target
-                .strip_prefix(root)?
-                .components()
-                .all(|part| part.as_os_str() != ".git"),
+        target.is_file() && !path_contains_git_dir(&target),
         t!("storage.image_outside_repo")
     );
     Ok(target)
@@ -2646,18 +2678,102 @@ mod document_recreation_tests {
 
     #[cfg(unix)]
     #[test]
-    fn recreation_rejects_symlinked_parents_and_preserves_dangling_symlinks() -> Result<()> {
+    fn recreation_follows_valid_symlinked_parents_rejects_git_and_preserves_dangling_symlinks()
+    -> Result<()> {
         use std::os::unix::fs::symlink;
 
         let fixture = tempfile::tempdir()?;
         let root = fixture.path().canonicalize()?;
         fs::create_dir(root.join("real"))?;
+        fs::create_dir(root.join(".git"))?;
         symlink(root.join("real"), root.join("linked"))?;
+        symlink(root.join(".git"), root.join("git_link"))?;
         symlink(root.join("absent"), root.join("target.txt"))?;
-        assert!(recreate_document(&root, Path::new("linked/file.txt"), b"no").is_err());
+        assert!(recreate_document(
+            &root,
+            Path::new("linked/file.txt"),
+            b"ok\n"
+        )?);
+        assert_eq!(fs::read(root.join("real/file.txt"))?, b"ok\n");
+        assert!(recreate_document(&root, Path::new("git_link/config"), b"no").is_err());
         assert!(!recreate_document(&root, Path::new("target.txt"), b"no")?);
-        assert!(!root.join("real/file.txt").exists() && !root.join("absent").exists());
+        assert!(!root.join("absent").exists());
         assert!(root.join("target.txt").is_symlink());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_and_save_follow_valid_symlinks_and_preserve_link_entries() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let fixture = tempfile::tempdir()?;
+        let outside_dir = tempfile::tempdir()?;
+        let root = fixture.path().canonicalize()?;
+        let outside = outside_dir.path().canonicalize()?;
+        fs::create_dir_all(root.join(".git"))?;
+        fs::write(root.join(".git/config"), "[core]\n")?;
+        fs::write(root.join("inner.txt"), "inner\n")?;
+        fs::write(outside.join("ext.txt"), "ext\n")?;
+        fs::write(outside.join("img.png"), "png")?;
+        symlink(root.join("inner.txt"), root.join("link_inner.txt"))?;
+        symlink(outside.join("ext.txt"), root.join("link_ext.txt"))?;
+        symlink(&outside, root.join("link_dir"))?;
+        symlink(root.join("missing.txt"), root.join("broken.txt"))?;
+        symlink(root.join("loop_a"), root.join("loop_b"))?;
+        symlink(root.join("loop_b"), root.join("loop_a"))?;
+        symlink(root.join(".git/config"), root.join("git_cfg_link"))?;
+        symlink(root.join(".git"), root.join("git_dir_link"))?;
+
+        assert_eq!(
+            resolve_file(&root, Path::new("link_inner.txt"))?,
+            root.join("inner.txt")
+        );
+        assert_eq!(
+            resolve_file(&root, Path::new("link_ext.txt"))?,
+            outside.join("ext.txt")
+        );
+        assert_eq!(
+            resolve_file(&root, Path::new("link_dir/ext.txt"))?,
+            outside.join("ext.txt")
+        );
+        assert_eq!(
+            resolve_asset(&root, Path::new("link_dir/img.png"))?,
+            outside.join("img.png")
+        );
+        assert!(resolve_file(&root, Path::new("broken.txt")).is_err());
+        assert!(resolve_file(&root, Path::new("loop_a")).is_err());
+        assert!(resolve_file(&root, Path::new("git_cfg_link")).is_err());
+        assert!(resolve_file(&root, Path::new("git_dir_link/config")).is_err());
+        assert!(resolve_asset(&root, Path::new("git_cfg_link")).is_err());
+
+        let expected = digest(b"ext\n");
+        assert!(write_checked(
+            &root,
+            Path::new("link_ext.txt"),
+            expected,
+            b"updated\n"
+        )?);
+        assert!(root.join("link_ext.txt").is_symlink());
+        assert_eq!(fs::read_to_string(outside.join("ext.txt"))?, "updated\n");
+
+        #[cfg(feature = "desktop")]
+        {
+            let rope = Rope::from_str("rope-updated\n");
+            let invalid = Arc::default();
+            let encoded = EncodedRope::new(&rope, false, false, &invalid);
+            assert!(write_resolved_rope(
+                || resolve_file(&root, Path::new("link_dir/ext.txt")),
+                digest(b"updated\n"),
+                encoded.digest(),
+                &encoded,
+            )?);
+            assert!(root.join("link_dir").is_symlink());
+            assert_eq!(
+                fs::read_to_string(outside.join("ext.txt"))?,
+                "rope-updated\n"
+            );
+        }
         Ok(())
     }
 }

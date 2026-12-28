@@ -1421,6 +1421,22 @@ impl Workspace {
                         .iter()
                         .chain(&changes.ignored_paths)
                         .any(|changed| path.starts_with(changed))
+                    || (repo.ssh.is_none()
+                        && (!changes.paths.is_empty() || !changes.ignored_paths.is_empty())
+                        && repo
+                            .resolve(path)
+                            .ok()
+                            .and_then(|target| {
+                                target.strip_prefix(&repo.root).ok().map(Path::to_owned)
+                            })
+                            .is_some_and(|target| {
+                                target != path
+                                    && changes
+                                        .paths
+                                        .iter()
+                                        .chain(&changes.ignored_paths)
+                                        .any(|changed| target.starts_with(changed))
+                            }))
                     || changes
                         .local_paths
                         .iter()

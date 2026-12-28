@@ -74,8 +74,7 @@ impl Workspace {
                 .or(self.repository.as_ref())
             && let Some(entries) = repo.children.get(Path::new(""))
             && let Some(readme) = entries.iter().find(|entry| {
-                !entry.directory
-                    && !entry.symlink
+                entry.is_openable_file()
                     && crate::docs::is_markdown(&entry.path)
                     && crate::docs::is_root_readme(&entry.path)
             })

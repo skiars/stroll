@@ -82,6 +82,7 @@ pub(crate) const AGENT_VERSION: u32 = 58;
 pub(crate) const LSP_MEMORY_GUARD_VERSION: u32 = 59;
 pub(crate) const REMOTE_AGENT_CONFIG_VERSION: u32 = 60;
 pub(crate) const SUBREPOS_VERSION: u32 = 61;
+pub(crate) const SYMLINK_TREE_VERSION: u32 = 62;
 const MAX_FRAME: usize = 40 * 1024 * 1024;
 
 #[cfg(feature = "desktop")]

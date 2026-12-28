@@ -176,7 +176,7 @@ pub(crate) fn lsp_edit_target(
     path: &Path,
     before: std::time::SystemTime,
 ) -> Result<EntryVersion> {
-    let path = operation_path(root, path)?;
+    let path = resolve_file(root, path)?;
     let (metadata, version) = entry_kind(&path)?;
     ensure!(
         metadata.is_file() && !metadata.file_type().is_symlink(),
@@ -213,22 +213,45 @@ fn validate_operation_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn ensure_operation_directory(metadata: &fs::Metadata) -> Result<()> {
-    ensure!(
-        metadata.is_dir() && !is_link(metadata),
-        t!("common.path_outside_repo")
-    );
-    Ok(())
+fn resolve_operation_directory(path: &Path) -> Result<PathBuf> {
+    let metadata = path.symlink_metadata()?;
+    if is_link(&metadata) {
+        let canonical = path.canonicalize()?;
+        ensure!(
+            canonical.is_dir() && !super::path_contains_git_dir(&canonical),
+            t!("common.path_outside_repo")
+        );
+        Ok(canonical)
+    } else {
+        ensure!(metadata.is_dir(), t!("common.path_outside_repo"));
+        Ok(path.to_owned())
+    }
+}
+
+fn has_symlink_component(root: &Path, relative: &Path) -> bool {
+    let mut current = root.to_owned();
+    for part in relative.components() {
+        current.push(part);
+        if current
+            .symlink_metadata()
+            .is_ok_and(|metadata| is_link(&metadata))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 pub(crate) fn operation_path(root: &Path, path: &Path) -> Result<PathBuf> {
     validate_operation_path(path)?;
     let mut parent = root.to_owned();
     for part in path.parent().into_iter().flat_map(Path::components) {
-        parent.push(part);
-        ensure_operation_directory(&parent.symlink_metadata()?)?;
+        parent = resolve_operation_directory(&parent.join(part))?;
     }
-    Ok(root.join(path))
+    let name = path
+        .file_name()
+        .context(t!("workspace.tree_invalid_name"))?;
+    Ok(parent.join(name))
 }
 
 fn create_entry(path: &Path, directory: bool) -> Result<()> {
@@ -273,9 +296,11 @@ fn create_with_parents(root: &Path, path: &Path, directory: bool) -> Result<()> 
                 }
                 return rename_no_replace(&branch, &target);
             }
-            metadata => ensure_operation_directory(&metadata?)?,
+            metadata => {
+                metadata?;
+                parent = resolve_operation_directory(&target)?;
+            }
         }
-        parent = target;
     }
     unreachable!("Validated creation paths contain at least one component")
 }
@@ -345,7 +370,7 @@ impl Repository {
             FileOperation::Delete { version } => {
                 let (metadata, current) = entry_kind(&target)?;
                 ensure!(current == version, t!("workspace.tree_entry_changed"));
-                if metadata.is_dir() {
+                if metadata.is_dir() && !is_link(&metadata) {
                     fs::remove_dir_all(target)?;
                 } else {
                     #[cfg(windows)]
@@ -388,7 +413,10 @@ impl Repository {
         }
         let target = operation_path(&self.root, path)?;
         match target.symlink_metadata() {
-            Ok(metadata) => Ok(Some(metadata.is_dir())),
+            Ok(metadata) => Ok(Some(
+                metadata.is_dir()
+                    || (is_link(&metadata) && target.metadata().is_ok_and(|meta| meta.is_dir())),
+            )),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error.into()),
         }
@@ -442,17 +470,19 @@ impl Repository {
         version: &EntryVersion,
         offset: u64,
     ) -> Result<Vec<u8>> {
-        let path = resolve_file(&self.root, path)?;
+        let entry_path = operation_path(&self.root, path)?;
         ensure!(
-            &entry_kind(&path)?.1 == version,
+            &entry_kind(&entry_path)?.1 == version,
             t!("workspace.tree_entry_changed")
         );
-        let mut file = File::open(&path)?;
+        let resolved = resolve_file(&self.root, path)?;
+        let target_version = entry_kind(&resolved)?.1;
+        let mut file = File::open(&resolved)?;
         file.seek(SeekFrom::Start(offset))?;
         let mut chunk = Vec::new();
         file.take(COPY_CHUNK as u64).read_to_end(&mut chunk)?;
         ensure!(
-            &entry_kind(&path)?.1 == version,
+            &entry_kind(&entry_path)?.1 == version && entry_kind(&resolved)?.1 == target_version,
             t!("workspace.tree_entry_changed")
         );
         Ok(chunk)
@@ -586,8 +616,15 @@ fn transfer_entry(
 ) -> Result<()> {
     let (metadata, current) = entry_kind(source)?;
     ensure!(&current == version, t!("workspace.tree_entry_changed"));
+    let real_dir = metadata.is_dir() && !is_link(&metadata);
+    let destination_in_source = real_dir
+        && (destination.starts_with(source)
+            || source
+                .canonicalize()
+                .ok()
+                .is_some_and(|canonical| destination.starts_with(&canonical)));
     ensure!(
-        source != destination && !(metadata.is_dir() && destination.starts_with(source)),
+        source != destination && !destination_in_source,
         t!("workspace.tree_invalid_destination")
     );
     if !overwrite {
@@ -833,8 +870,17 @@ fn ignored_paths(root: &Path, paths: &[PathBuf]) -> Result<BTreeSet<PathBuf>> {
 fn mark_ignored(root: &Path, listing: &mut BTreeMap<PathBuf, Vec<Entry>>) -> Result<()> {
     let mut paths = BTreeMap::<&Path, Vec<PathBuf>>::new();
     let mut scopes = BTreeMap::<&Path, &Path>::new();
+    let mut symlink_dirs = Vec::<(&Path, Vec<PathBuf>)>::new();
     for (directory, children) in listing.iter() {
         if children.is_empty() {
+            continue;
+        }
+        if !directory.as_os_str().is_empty() && has_symlink_component(root, directory) {
+            let names = children
+                .iter()
+                .filter_map(|entry| entry.path.file_name().map(PathBuf::from))
+                .collect();
+            symlink_dirs.push((directory.as_path(), names));
             continue;
         }
         let scope = directory
@@ -864,6 +910,14 @@ fn mark_ignored(root: &Path, listing: &mut BTreeMap<PathBuf, Vec<Entry>>) -> Res
             matches.unwrap_or_default()
         };
         ignored.extend(matches.into_iter().map(|path| scope.join(path)));
+    }
+    for (directory, names) in symlink_dirs {
+        if let Ok(canonical_dir) = root.join(directory).canonicalize()
+            && !super::path_contains_git_dir(&canonical_dir)
+        {
+            let matches = ignored_paths(&canonical_dir, &names).unwrap_or_default();
+            ignored.extend(matches.into_iter().map(|name| directory.join(name)));
+        }
     }
     for entry in listing.values_mut().flatten() {
         entry.ignored = ignored.contains(&entry.path);
@@ -910,11 +964,36 @@ pub(crate) fn visit_tree_directory(
 fn read_tree_directory(root: &Path, parent: &Path) -> Result<Option<Vec<Entry>>> {
     let mut children = Vec::new();
     let readable = visit_tree_directory(root, parent, |name, kind| {
-        if kind.is_file() || kind.is_dir() || kind.is_symlink() {
+        if kind.is_symlink() {
+            let full = root.join(parent).join(&name);
+            let symlink_target = fs::read_link(&full)
+                .ok()
+                .map(|target| crate::paths::display(&target));
+            let (directory, broken_symlink) = match full.canonicalize() {
+                Ok(canonical) if !super::path_contains_git_dir(&canonical) => {
+                    match fs::metadata(&canonical) {
+                        Ok(meta) if meta.is_dir() => (true, false),
+                        Ok(meta) if meta.is_file() => (false, false),
+                        _ => (false, true),
+                    }
+                }
+                _ => (false, true),
+            };
+            children.push(Entry {
+                path: parent.join(name),
+                directory,
+                symlink: true,
+                broken_symlink,
+                symlink_target,
+                ignored: false,
+            });
+        } else if kind.is_file() || kind.is_dir() {
             children.push(Entry {
                 path: parent.join(name),
                 directory: kind.is_dir(),
-                symlink: kind.is_symlink(),
+                symlink: false,
+                broken_symlink: false,
+                symlink_target: None,
                 ignored: false,
             });
         }
@@ -1019,7 +1098,7 @@ pub(crate) fn scan_tree(root: &Path) -> Result<BTreeMap<PathBuf, Vec<Entry>>> {
             pending.extend(
                 children
                     .iter()
-                    .filter(|entry| entry.directory)
+                    .filter(|entry| entry.directory && !entry.symlink)
                     .map(|entry| entry.path.clone()),
             );
             listing.insert(parent, children);
@@ -1042,13 +1121,24 @@ pub(crate) fn scan_directories(
 ) -> Result<BTreeMap<PathBuf, Vec<Entry>>> {
     let mut listing = BTreeMap::new();
     for directory in directories {
-        if !directory.as_os_str().is_empty()
-            && !operation_path(root, &directory).is_ok_and(|path| {
-                path.symlink_metadata()
-                    .is_ok_and(|metadata| metadata.is_dir())
-            })
-        {
-            continue;
+        if !directory.as_os_str().is_empty() {
+            let valid = validate_operation_path(&directory).is_ok() && {
+                let mut current = root.to_owned();
+                let mut ok = true;
+                for part in directory.components() {
+                    match resolve_operation_directory(&current.join(part)) {
+                        Ok(next) => current = next,
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                ok
+            };
+            if !valid {
+                continue;
+            }
         }
         if let Some(children) = read_tree_directory(root, &directory)? {
             listing.insert(directory, children);
@@ -1309,6 +1399,140 @@ mod transfer_tests {
 
         assert!(replace_entry(&root.join("does-not-exist"), &root.join("existing.txt")).is_err());
         assert_eq!(fs::read_to_string(root.join("existing.txt"))?, "new-file");
+        Ok(())
+    }
+
+    #[test]
+    fn symlink_tree_scanning_ignore_and_operations() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let fixture = tempfile::tempdir()?;
+        let outside_dir = tempfile::tempdir()?;
+        let ext_repo_dir = tempfile::tempdir()?;
+        let root = fixture.path().canonicalize()?;
+        let outside = outside_dir.path().canonicalize()?;
+        let ext_repo = ext_repo_dir.path().canonicalize()?;
+
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .arg(&root)
+                .status()?
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .arg(&ext_repo)
+                .status()?
+                .success()
+        );
+        fs::write(ext_repo.join(".gitignore"), "*.log\n")?;
+        fs::write(ext_repo.join("kept.txt"), "ok")?;
+        fs::write(ext_repo.join("drop.log"), "ignored")?;
+        fs::create_dir(root.join("real_dir"))?;
+        fs::write(root.join("real_dir/item.txt"), "inner")?;
+        fs::write(outside.join("ext.txt"), "ext")?;
+
+        symlink(root.join("real_dir/item.txt"), root.join("file_link.txt"))?;
+        symlink(root.join("real_dir"), root.join("dir_link"))?;
+        symlink(&outside, root.join("ext_link"))?;
+        symlink(&ext_repo, root.join("ext_repo_link"))?;
+        symlink(root.join("missing"), root.join("broken_link"))?;
+        symlink(root.join(".git"), root.join("git_link"))?;
+        symlink(root.join("real_dir"), root.join("real_dir/self_loop"))?;
+
+        // Eager full scan terminates cleanly and does not traverse symlinked dirs.
+        let full = scan_tree(&root)?;
+        assert!(!full.contains_key(Path::new("dir_link")));
+        assert!(!full.contains_key(Path::new("ext_link")));
+        assert!(!full.contains_key(Path::new("real_dir/self_loop")));
+
+        let top = &full[Path::new("")];
+        let find = |name: &str| {
+            top.iter()
+                .find(|entry| entry.path == Path::new(name))
+                .unwrap()
+        };
+
+        let file_link = find("file_link.txt");
+        assert!(file_link.symlink && !file_link.directory && !file_link.broken_symlink);
+        assert!(file_link.symlink_target.is_some());
+
+        let dir_link = find("dir_link");
+        assert!(dir_link.symlink && dir_link.directory && !dir_link.broken_symlink);
+
+        let ext_link = find("ext_link");
+        assert!(ext_link.symlink && ext_link.directory && !ext_link.broken_symlink);
+
+        let broken_link = find("broken_link");
+        assert!(broken_link.symlink && !broken_link.directory && broken_link.broken_symlink);
+
+        let git_link = find("git_link");
+        assert!(git_link.symlink && !git_link.directory && git_link.broken_symlink);
+
+        // Lazy directory scan enters valid symlinked dirs and handles gitignore safely.
+        let lazy = scan_directories(
+            &root,
+            vec![
+                PathBuf::from("ext_link"),
+                PathBuf::from("ext_repo_link"),
+                PathBuf::from("git_link"),
+                PathBuf::from("broken_link"),
+            ],
+        )?;
+        assert!(!lazy.contains_key(Path::new("git_link")));
+        assert!(!lazy.contains_key(Path::new("broken_link")));
+        assert!(
+            lazy[Path::new("ext_link")]
+                .iter()
+                .any(|entry| entry.path == Path::new("ext_link/ext.txt") && !entry.ignored)
+        );
+        let ext_repo_entries = &lazy[Path::new("ext_repo_link")];
+        assert!(
+            ext_repo_entries
+                .iter()
+                .any(|entry| entry.path == Path::new("ext_repo_link/kept.txt") && !entry.ignored)
+        );
+        assert!(
+            ext_repo_entries
+                .iter()
+                .any(|entry| entry.path == Path::new("ext_repo_link/drop.log") && entry.ignored)
+        );
+
+        // File operations inside a symlinked directory modify the target dir.
+        let repo = Repository::open(&root)?;
+        repo.operate(
+            Path::new("ext_link/created.txt"),
+            FileOperation::Create { directory: false },
+        )?;
+        assert!(outside.join("created.txt").is_file());
+        let created_ver = repo.entry_version(Path::new("ext_link/created.txt"))?;
+        repo.operate(
+            Path::new("ext_link/created.txt"),
+            FileOperation::Rename {
+                name: "renamed.txt".into(),
+                version: created_ver,
+            },
+        )?;
+        assert!(outside.join("renamed.txt").is_file());
+        let renamed_ver = repo.entry_version(Path::new("ext_link/renamed.txt"))?;
+        repo.operate(
+            Path::new("ext_link/renamed.txt"),
+            FileOperation::Delete {
+                version: renamed_ver,
+            },
+        )?;
+        assert!(!outside.join("renamed.txt").exists());
+
+        // Deleting a symlinked directory removes only the symlink.
+        let link_ver = repo.entry_version(Path::new("ext_link"))?;
+        repo.operate(
+            Path::new("ext_link"),
+            FileOperation::Delete { version: link_ver },
+        )?;
+        assert!(!root.join("ext_link").symlink_metadata().is_ok());
+        assert!(outside.join("ext.txt").is_file());
         Ok(())
     }
 }

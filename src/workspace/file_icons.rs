@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use gpui::{Styled as _, px, rgb};
+use gpui::{AnyElement, Hsla, IntoElement as _, ParentElement as _, Styled as _, div, px, rgb};
 use gpui_component::{Icon, Sizable as _};
 use gpui_kit_assets::IconName;
 
@@ -23,6 +23,32 @@ impl KnownFormat {
             Self::Text => None,
         }
     }
+}
+
+pub(super) fn symlink_badge(
+    base: AnyElement,
+    badge_color: Hsla,
+    badge_bg: Hsla,
+    size: f32,
+) -> AnyElement {
+    let badge_icon = (size * 0.54).round().clamp(7., 9.);
+    let badge_box = badge_icon + 1.;
+    div()
+        .relative()
+        .size(px(size))
+        .flex_shrink_0()
+        .child(base)
+        .child(
+            div()
+                .absolute()
+                .right(px(-1.))
+                .bottom(px(-1.))
+                .size(px(badge_box))
+                .rounded(px(2.))
+                .bg(badge_bg)
+                .child(icon(IconName::ArrowUpRight, badge_color, badge_icon)),
+        )
+        .into_any_element()
 }
 
 pub(super) fn file_type_icon(

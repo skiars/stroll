@@ -85,7 +85,7 @@ impl DocumentTree {
             .children
             .values()
             .flatten()
-            .filter(|entry| !entry.directory && !entry.symlink && is_markdown(&entry.path))
+            .filter(|entry| entry.is_openable_file() && is_markdown(&entry.path))
         {
             if !entry.ignored {
                 fast.insert(entry.path.clone());
@@ -175,6 +175,8 @@ impl DocumentTree {
                         path: parent.to_owned(),
                         directory: true,
                         symlink: false,
+                        broken_symlink: false,
+                        symlink_target: None,
                         ignored: false,
                     });
             }
@@ -185,6 +187,8 @@ impl DocumentTree {
                     path,
                     directory: false,
                     symlink: false,
+                    broken_symlink: false,
+                    symlink_target: None,
                     ignored: false,
                 });
         }

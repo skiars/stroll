@@ -1414,6 +1414,8 @@ fn worktree_drag_pastes_one_path_into_the_terminal(cx: &mut TestAppContext) {
         path: "a b-项目.txt".into(),
         directory: false,
         symlink: false,
+        broken_symlink: false,
+        symlink_target: None,
         ignored: false,
     };
     let path = fixture.path().join(&entry.path);

@@ -1030,9 +1030,10 @@ impl Workspace {
             self.tree.tree_selection_anchor =
                 (!entry.path.as_os_str().is_empty()).then(|| entry.path.clone());
         }
+        let openable_file = entry.is_openable_file() && !self.is_legacy_ssh_symlink(&entry);
         if self.view == WorkspaceView::Docs
             || (self.view == WorkspaceView::Editor
-                && (entry.directory || entry.symlink || !audio_preview::is_audio(&entry.path)))
+                && (!openable_file || !audio_preview::is_audio(&entry.path)))
         {
             if event.click_count() < 2 {
                 self.focus_tree(entry.path.clone(), window, cx);
@@ -1042,7 +1043,7 @@ impl Workspace {
         }
         if entry.directory {
             self.toggle_tree_directory(entry.path, window, cx);
-        } else if entry.symlink {
+        } else if !openable_file {
         } else if self.view == WorkspaceView::Editor && audio_preview::is_audio(&entry.path) {
             if event.click_count() < 2 {
                 self.preview_audio(entry.path, window, cx);

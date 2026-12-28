@@ -222,6 +222,10 @@ impl Workspace {
         let font_size = px(file_name_font_size(cx));
         let row_drop_hover = drop_hover.clone();
         let row_drop_target = active_drop_target.clone();
+        let legacy_ssh_symlinks = repository
+            .as_ref()
+            .and_then(|repo| repo.ssh.as_ref())
+            .is_some_and(|ssh| !ssh.supports_symlink_tree());
         let list = tree_motion::tree_list(
             cx.entity(),
             "file-tree",
@@ -262,10 +266,11 @@ impl Workspace {
                 let row = &rows[row_index];
                 let entry = row.entry.clone();
                 let directory = entry.directory;
+                let legacy_symlink = entry.symlink && legacy_ssh_symlinks;
+                let openable_file = entry.is_openable_file() && !legacy_symlink;
                 if in_workspace
                     && !editing
-                    && !directory
-                    && !entry.symlink
+                    && openable_file
                     && !visual.exiting
                     && !formats.contains_key(&entry.path)
                     && !probed.borrow().contains(&entry.path)
@@ -296,8 +301,7 @@ impl Workspace {
                 }
                 if show_doc_titles
                     && !editing
-                    && !directory
-                    && !entry.symlink
+                    && openable_file
                     && !visual.exiting
                     && docs::is_markdown(&entry.path)
                     && !doc_titles.contains_key(&entry.path)
@@ -329,11 +333,11 @@ impl Workspace {
                     active.as_ref() == Some(&entry.path)
                 };
                 let focused_cursor = has_selection && tree_focused && cursor_path == entry.path;
-                let dimmed = row.dimmed && !selected;
+                let dimmed = (row.dimmed || entry.broken_symlink || legacy_symlink) && !selected;
                 let view = weak.clone();
                 let clicked = entry.clone();
                 let row_id = format!("workspace-tree-row:{}", paths::display(&entry.path));
-                let name = if show_doc_titles && !directory && !entry.symlink {
+                let name = if show_doc_titles && openable_file {
                     doc_titles
                         .get(&entry.path)
                         .and_then(|title| title.as_ref())
@@ -346,19 +350,53 @@ impl Workspace {
                     .then(|| status.decoration_color(&entry, colors, cx))
                     .flatten();
                 let directory_color = file_tree::directory_icon_color(row, selected, colors);
-                let entry_icon = if directory {
+                let badge_bg = if selected {
+                    colors.bg.blend(colors.accent.opacity(0.15))
+                } else {
+                    colors.bg
+                };
+                let badge_color = if selected {
+                    colors.accent
+                } else {
+                    colors.muted
+                };
+                let entry_icon = if directory && entry.symlink {
+                    folder_icons::symlink_folder_icon(
+                        row.expanded,
+                        directory_color,
+                        badge_color,
+                        badge_bg,
+                    )
+                } else if directory {
                     folder_icons::folder_icon(&entry.path, row.expanded, directory_color, colors)
-                } else if entry.symlink {
+                } else if entry.broken_symlink {
                     icon(
-                        IconName::Link,
+                        IconName::Unlink2,
                         if selected {
                             colors.accent
                         } else {
-                            colors.muted
+                            colors.danger.opacity(0.8)
                         },
                         file_tree::TREE_ICON_SIZE,
                     )
                     .into_any_element()
+                } else if legacy_symlink {
+                    icon(IconName::Link, badge_color, file_tree::TREE_ICON_SIZE).into_any_element()
+                } else if entry.symlink {
+                    file_icons::symlink_badge(
+                        file_type_icon(
+                            repository.as_deref(),
+                            &associations,
+                            &entry.path,
+                            formats.get(&entry.path).copied(),
+                            colors,
+                            file_tree::TREE_ICON_SIZE,
+                        )
+                        .into_any_element(),
+                        badge_color,
+                        badge_bg,
+                        file_tree::TREE_ICON_SIZE,
+                    )
                 } else {
                     file_type_icon(
                         repository.as_deref(),
@@ -393,10 +431,7 @@ impl Workspace {
                     })
                     .cursor_pointer()
                     .when(
-                        in_workspace
-                            && !directory
-                            && !entry.symlink
-                            && audio_preview::is_audio(&entry.path),
+                        in_workspace && openable_file && audio_preview::is_audio(&entry.path),
                         |row| {
                             row.on_mouse_down(MouseButton::Left, |_, window, _| {
                                 window.prevent_default()
@@ -419,7 +454,7 @@ impl Workspace {
                             .when_some(status_color, |name, color| name.text_color(color))
                             .child(name),
                     );
-                let info = (!directory).then(|| {
+                let info = (!directory || entry.symlink).then(|| {
                     hover_info::FileInfo::new(weak.clone(), entry.path.clone())
                         .at_tree_edge(hover_edge.clone())
                 });
@@ -430,8 +465,7 @@ impl Workspace {
                         element
                     }
                 } else if in_workspace
-                    && !directory
-                    && !entry.symlink
+                    && openable_file
                     && crate::image_viewer::is_image(&entry.path)
                     && let Some(repo) = repository.clone()
                 {

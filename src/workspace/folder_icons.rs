@@ -195,6 +195,25 @@ fn folder_theme(path: &Path) -> Option<&'static FolderTheme> {
     })
 }
 
+pub(super) fn symlink_folder_icon(
+    expanded: bool,
+    color: Hsla,
+    badge_color: Hsla,
+    badge_bg: Hsla,
+) -> AnyElement {
+    let name = if expanded {
+        IconName::FolderOpen
+    } else {
+        IconName::Folder
+    };
+    super::file_icons::symlink_badge(
+        icon(name, color, FOLDER_SIZE).into_any_element(),
+        badge_color,
+        badge_bg,
+        FOLDER_SIZE,
+    )
+}
+
 pub(super) fn folder_icon(path: &Path, expanded: bool, color: Hsla, colors: Palette) -> AnyElement {
     let name = if expanded {
         IconName::FolderOpen

@@ -193,7 +193,7 @@ impl Workspace {
             return menu;
         }
         let target = repo.root.join(path);
-        let reveal = if target.exists() {
+        let reveal = if target.symlink_metadata().is_ok() {
             Some(target.clone())
         } else if git_row {
             target

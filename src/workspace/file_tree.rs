@@ -112,8 +112,7 @@ impl TreeHorizontalScroll {
                 let label = if row.entry.directory && row.depth > 0 {
                     // The first sticky row may include a marker for omitted ancestors.
                     std::borrow::Cow::Owned(format!("…/{name}"))
-                } else if !row.entry.directory
-                    && !row.entry.symlink
+                } else if row.entry.is_openable_file()
                     && let Some((map, _)) = titles
                     && let Some(title) = map.get(&row.entry.path).and_then(|t| t.as_deref())
                 {
@@ -600,7 +599,12 @@ pub(super) fn tree_menu(
                 }
                 menu = menu.separator();
             } else if let Some(entry) = &entry
-                && !entry.symlink
+                && entry.is_openable_file()
+                && !(entry.symlink
+                    && repo
+                        .ssh
+                        .as_ref()
+                        .is_some_and(|ssh| !ssh.supports_symlink_tree()))
             {
                 if audio_preview::is_audio(&entry.path) {
                     menu = menu.item(item(
@@ -723,9 +727,7 @@ pub(super) fn document_tree_menu(
             let colors = Palette::for_mode(cx.theme().mode);
             let item = tree_action_item(&workspace, &repo, &entry, WorkspaceView::Docs, colors);
             let menu = menu.when(
-                entry
-                    .as_ref()
-                    .is_some_and(|entry| !entry.directory && !entry.symlink),
+                entry.as_ref().is_some_and(Entry::is_openable_file),
                 |menu| {
                     menu.item(item(
                         TreeAction::OpenSource,
@@ -1137,6 +1139,15 @@ impl Workspace {
             .reveal_row(index, &self.tree_scroll);
     }
 
+    pub(super) fn is_legacy_ssh_symlink(&self, entry: &Entry) -> bool {
+        entry.symlink
+            && self
+                .repository
+                .as_ref()
+                .and_then(|repo| repo.ssh.as_ref())
+                .is_some_and(|ssh| !ssh.supports_symlink_tree())
+    }
+
     pub(super) fn open_tree_file(
         &mut self,
         preview: bool,
@@ -1151,7 +1162,9 @@ impl Workspace {
             return;
         }
         let Some(entry) = self.rows.iter().map(|row| &row.entry).find(|entry| {
-            entry.path == self.tree.tree_keyboard_path && !entry.directory && !entry.symlink
+            entry.path == self.tree.tree_keyboard_path
+                && entry.is_openable_file()
+                && !self.is_legacy_ssh_symlink(entry)
         }) else {
             return;
         };
@@ -2765,10 +2778,18 @@ impl TreeStatus {
         cx: &App,
     ) -> Option<Hsla> {
         let code = if entry.directory {
-            match self.directories.get(&entry.path)? {
-                DirectoryStatus::Added => 'A',
-                DirectoryStatus::Changed => 'M',
-                DirectoryStatus::Conflict => 'U',
+            if let Some(status) = self.directories.get(&entry.path) {
+                match status {
+                    DirectoryStatus::Added => 'A',
+                    DirectoryStatus::Changed => 'M',
+                    DirectoryStatus::Conflict => 'U',
+                }
+            } else if entry.symlink {
+                let key = entry.path.to_str()?.replace(std::path::MAIN_SEPARATOR, "/");
+                let status = self.files.get(&key)?;
+                if status.conflict { 'U' } else { status.code }
+            } else {
+                return None;
             }
         } else {
             let key = entry.path.to_str()?.replace(std::path::MAIN_SEPARATOR, "/");

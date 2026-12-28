@@ -276,7 +276,21 @@ fn directory_row(
             .h_full()
             .flex_shrink_0()
             .cursor_pointer()
-            .child(folder_icons::folder_icon(path, true, icon_color, colors))
+            .child(if row.entry.symlink {
+                let badge_bg = if selected {
+                    colors.bg.blend(colors.accent.opacity(0.15))
+                } else {
+                    colors.bg
+                };
+                let badge_color = if selected {
+                    colors.accent
+                } else {
+                    colors.muted
+                };
+                folder_icons::symlink_folder_icon(true, icon_color, badge_color, badge_bg)
+            } else {
+                folder_icons::folder_icon(path, true, icon_color, colors)
+            })
             .on_click(move |_, window, cx| {
                 _ = collapse_target.update(cx, |this, cx| {
                     this.navigate_sticky_directory(&collapsed, true, window, cx)
@@ -373,6 +387,8 @@ mod tests {
                     path: PathBuf::new(),
                     directory: index < 5,
                     symlink: false,
+                    broken_symlink: false,
+                    symlink_target: None,
                     ignored: false,
                 },
                 depth: index.min(5),

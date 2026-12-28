@@ -354,12 +354,16 @@ fn editor_gutter_blame_and_tree_status_route_to_nested_subrepo() {
             path: target.clone(),
             directory: false,
             symlink: false,
+            broken_symlink: false,
+            symlink_target: None,
             ignored: true,
         };
         let dir_entry = crate::repository::Entry {
             path: PathBuf::from("packages/nested"),
             directory: true,
             symlink: false,
+            broken_symlink: false,
+            symlink_target: None,
             ignored: true,
         };
         assert!(

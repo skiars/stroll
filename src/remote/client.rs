@@ -116,6 +116,8 @@ struct Connection {
     #[cfg(feature = "desktop")]
     subrepos: std::sync::OnceLock<bool>,
     #[cfg(feature = "desktop")]
+    symlink_tree: std::sync::OnceLock<bool>,
+    #[cfg(feature = "desktop")]
     #[allow(dead_code)]
     agent: std::sync::OnceLock<bool>,
     #[cfg(all(test, feature = "desktop"))]
@@ -375,6 +377,14 @@ impl SshSession {
     pub(crate) fn supports_image_diff_resource(&self) -> bool {
         *self.0.image_diff_resource.get_or_init(|| {
             let version = super::IMAGE_DIFF_RESOURCE_VERSION;
+            self.call::<u32>(Request::Hello(version)).ok() == Some(version)
+        })
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn supports_symlink_tree(&self) -> bool {
+        *self.0.symlink_tree.get_or_init(|| {
+            let version = super::SYMLINK_TREE_VERSION;
             self.call::<u32>(Request::Hello(version)).ok() == Some(version)
         })
     }
@@ -714,6 +724,7 @@ impl Connection {
             #[cfg(feature = "desktop")]
             reflog_and_history_tools: Default::default(),
             subrepos: Default::default(),
+            symlink_tree: Default::default(),
             #[cfg(feature = "desktop")]
             agent: Default::default(),
             #[cfg(all(test, feature = "desktop"))]

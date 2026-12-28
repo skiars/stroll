@@ -705,7 +705,7 @@ impl Workspace {
 fn adjacent_image(entries: &[Entry], current: &Path, forward: bool) -> Option<PathBuf> {
     let images = entries
         .iter()
-        .filter(|entry| !entry.directory && !entry.symlink && image_viewer::is_image(&entry.path))
+        .filter(|entry| entry.is_openable_file() && image_viewer::is_image(&entry.path))
         .map(|entry| &entry.path)
         .collect::<Vec<_>>();
     let count = images.len();

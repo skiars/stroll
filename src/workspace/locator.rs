@@ -5107,12 +5107,45 @@ impl Workspace {
                                                     } else {
                                                         colors.ink
                                                     })
-                                                    .child(if entry.directory {
+                                                    .child(if entry.directory && entry.symlink {
+                                                        super::file_icons::symlink_badge(
+                                                            icon(
+                                                                IconName::Folder,
+                                                                colors.muted,
+                                                                13.,
+                                                            )
+                                                            .into_any_element(),
+                                                            colors.muted,
+                                                            colors.elevated,
+                                                            13.,
+                                                        )
+                                                    } else if entry.directory {
                                                         icon(IconName::Folder, colors.muted, 13.)
                                                             .into_any_element()
+                                                    } else if entry.broken_symlink {
+                                                        icon(
+                                                            IconName::Unlink2,
+                                                            colors.danger.opacity(0.8),
+                                                            13.,
+                                                        )
+                                                        .into_any_element()
                                                     } else if entry.symlink {
-                                                        icon(IconName::Link, colors.muted, 13.)
-                                                            .into_any_element()
+                                                        super::file_icons::symlink_badge(
+                                                            file_type_icon(
+                                                                this.repository.as_deref(),
+                                                                &this.config.file_associations,
+                                                                &entry.path,
+                                                                this.file_formats
+                                                                    .get(&entry.path)
+                                                                    .copied(),
+                                                                colors,
+                                                                13.,
+                                                            )
+                                                            .into_any_element(),
+                                                            colors.muted,
+                                                            colors.elevated,
+                                                            13.,
+                                                        )
                                                     } else {
                                                         file_type_icon(
                                                             this.repository.as_deref(),
@@ -5356,6 +5389,8 @@ impl Workspace {
                 path: path.join(format!("mod_{i:03}.rs")),
                 directory: i % 10 == 0,
                 symlink: false,
+                broken_symlink: false,
+                symlink_target: None,
                 ignored: false,
             })
             .collect();

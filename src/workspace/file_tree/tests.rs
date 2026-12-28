@@ -59,6 +59,8 @@ fn tree_directories_use_added_color_when_all_changes_are_additions() {
                 path: path.into(),
                 directory: true,
                 symlink: false,
+                broken_symlink: false,
+                symlink_target: None,
                 ignored: false,
             };
             assert_eq!(
@@ -3524,6 +3526,8 @@ fn clipboard_image_paste_names_saves_and_reveals_the_file() -> Result<()> {
                     path: "images/readme.txt".into(),
                     directory: false,
                     symlink: false,
+                    broken_symlink: false,
+                    symlink_target: None,
                     ignored: false,
                 }),
                 window,
@@ -3684,6 +3688,8 @@ fn same_dir_copy_and_cross_dir_conflict_dialogs_with_draft_cleanup_and_paste_fal
                     path: PathBuf::from("src/dup.txt"),
                     directory: false,
                     symlink: false,
+                    broken_symlink: false,
+                    symlink_target: None,
                     ignored: false,
                 }),
                 window,
@@ -3715,6 +3721,8 @@ fn same_dir_copy_and_cross_dir_conflict_dialogs_with_draft_cleanup_and_paste_fal
                     path: PathBuf::from("dst/other.txt"),
                     directory: false,
                     symlink: false,
+                    broken_symlink: false,
+                    symlink_target: None,
                     ignored: false,
                 }),
                 window,
@@ -3741,6 +3749,8 @@ fn same_dir_copy_and_cross_dir_conflict_dialogs_with_draft_cleanup_and_paste_fal
                     path: PathBuf::from("dst/other.txt"),
                     directory: false,
                     symlink: false,
+                    broken_symlink: false,
+                    symlink_target: None,
                     ignored: false,
                 }),
                 window,
@@ -4773,5 +4783,167 @@ fn tree_multi_drag_moves_entries_and_rejects_descendant_drop() -> Result<()> {
             && !root.join("dir").exists()
             && !root.join("a.txt").exists()
     });
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[::core::prelude::v1::test]
+fn file_tree_supports_symlinks_to_files_directories_and_broken_links() -> Result<()> {
+    use std::os::unix::fs::symlink;
+
+    let fixture = tempfile::tempdir()?;
+    let outside_dir = tempfile::tempdir()?;
+    let outside = outside_dir.path().canonicalize()?;
+    fs::write(outside.join("ext.txt"), "external initial\n")?;
+    let (root, workspace, mut visual) = multi_select_workspace(
+        &fixture,
+        &[
+            ("real_dir/child.txt", "inner child\n"),
+            ("real.txt", "real initial\n"),
+        ],
+    )?;
+    let root_canon = root.canonicalize()?;
+    symlink(root_canon.join("real.txt"), root.join("link_file.txt"))?;
+    symlink(root_canon.join("real_dir"), root.join("link_in_dir"))?;
+    symlink(&outside, root.join("link_ext_dir"))?;
+    symlink(outside.join("ext.txt"), root.join("link_ext.txt"))?;
+    symlink(root_canon.join("missing.txt"), root.join("broken_link"))?;
+
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| this.rescan_workspace(window, cx));
+    });
+    settle(&mut visual, &workspace, |this| {
+        !this.workspace_refreshing
+            && tree_row(this, "link_file.txt").is_some()
+            && tree_row(this, "link_in_dir").is_some()
+            && tree_row(this, "link_ext_dir").is_some()
+            && tree_row(this, "link_ext.txt").is_some()
+            && tree_row(this, "broken_link").is_some()
+    });
+
+    visual.update(|_, cx| {
+        let this = workspace.read(cx);
+        let file_row = tree_row(this, "link_file.txt").unwrap();
+        assert!(
+            file_row.entry.symlink && !file_row.entry.directory && !file_row.entry.broken_symlink
+        );
+        let in_dir = tree_row(this, "link_in_dir").unwrap();
+        assert!(in_dir.entry.symlink && in_dir.entry.directory && !in_dir.entry.broken_symlink);
+        let ext_dir = tree_row(this, "link_ext_dir").unwrap();
+        assert!(ext_dir.entry.symlink && ext_dir.entry.directory && !ext_dir.entry.broken_symlink);
+        let broken = tree_row(this, "broken_link").unwrap();
+        assert!(broken.entry.symlink && !broken.entry.directory && broken.entry.broken_symlink);
+
+        let target_label = t!("hover.symlink_target");
+        for (rel, expected_badge, expect_details) in [
+            ("link_ext.txt", t!("hover.symlink"), true),
+            ("link_ext_dir", t!("hover.symlink_directory"), false),
+            ("broken_link", t!("hover.broken_symlink"), false),
+        ] {
+            let (info, _, probe_details) = this.file_hover_info(Path::new(rel), cx);
+            assert_eq!(
+                info.badge.as_deref(),
+                Some(expected_badge.as_ref()),
+                "{rel}"
+            );
+            assert_eq!(probe_details, expect_details, "{rel}");
+            assert!(
+                info.rows
+                    .iter()
+                    .any(|(label, _)| label.as_ref() == target_label.as_ref()),
+                "missing Target row for {rel}"
+            );
+        }
+    });
+
+    // Clicking a symlinked directory expands it and loads its children.
+    let ext_dir_pos = visual
+        .debug_bounds("workspace-tree-row:link_ext_dir")
+        .unwrap()
+        .center();
+    visual.simulate_click(ext_dir_pos, Modifiers::none());
+    settle(&mut visual, &workspace, |this| {
+        !this.workspace_refreshing && tree_row(this, "link_ext_dir/ext.txt").is_some()
+    });
+
+    // Clicking a broken symlink must not open a tab.
+    let broken_pos = visual
+        .debug_bounds("workspace-tree-row:broken_link")
+        .unwrap()
+        .center();
+    visual.simulate_click(broken_pos, Modifiers::none());
+    settle(&mut visual, &workspace, |this| this.loading_file.is_none());
+    visual.update(|_, cx| {
+        assert!(workspace.read(cx).tabs.active().is_none());
+    });
+
+    // Clicking a valid symlinked file opens it; editing and saving updates the target
+    // while keeping the symlink intact.
+    let link_file_pos = visual
+        .debug_bounds("workspace-tree-row:link_ext.txt")
+        .unwrap()
+        .center();
+    visual.simulate_click(link_file_pos, Modifiers::none());
+    settle(&mut visual, &workspace, |this| {
+        this.loading_file.is_none()
+            && this.tabs.active() == Some(Path::new("link_ext.txt"))
+            && this.files.contains_key(Path::new("link_ext.txt"))
+    });
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            let editor = this.files[Path::new("link_ext.txt")].editor.clone();
+            editor.update(cx, |editor, cx| {
+                editor.set_value("edited via symlink\n", window, cx);
+            });
+            this.editor_changed(editor, window, cx);
+            this.start_save(PathBuf::from("link_ext.txt"), false, window, cx);
+        });
+    });
+    settle(&mut visual, &workspace, |this| {
+        this.saving.is_empty()
+            && fs::read_to_string(outside.join("ext.txt")).ok().as_deref()
+                == Some("edited via symlink\n")
+    });
+    assert!(root.join("link_ext.txt").is_symlink());
+
+    // Creating a file inside an expanded symlinked directory works.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.run_tree_operation(
+                PathBuf::from("link_ext_dir/created.txt"),
+                FileOperation::Create { directory: false },
+                window,
+                cx,
+            );
+        });
+    });
+    settle(&mut visual, &workspace, |this| {
+        !this.tree_busy && outside.join("created.txt").is_file()
+    });
+
+    // Deleting a symlinked directory removes only the symlink.
+    let ext_ver = visual.update(|_, cx| {
+        workspace
+            .read(cx)
+            .repository
+            .as_ref()
+            .unwrap()
+            .entry_version(Path::new("link_ext_dir"))
+    })?;
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.run_tree_operation(
+                PathBuf::from("link_ext_dir"),
+                FileOperation::Delete { version: ext_ver },
+                window,
+                cx,
+            );
+        });
+    });
+    settle(&mut visual, &workspace, |this| {
+        !this.tree_busy && root.join("link_ext_dir").symlink_metadata().is_err()
+    });
+    assert!(outside.join("ext.txt").is_file());
+    assert!(outside.join("created.txt").is_file());
     Ok(())
 }

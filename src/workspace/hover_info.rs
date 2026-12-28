@@ -309,7 +309,7 @@ impl FileInfo {
     }
 
     pub(super) fn build(&self, arrow: Option<ArrowHover>, cx: &mut App) -> Entity<Card> {
-        let Ok(((info, needs_title_probe), repo)) =
+        let Ok(((info, needs_title_probe, probe_file_details), repo)) =
             self.workspace.read_with(cx, |workspace, cx| {
                 (
                     workspace.file_hover_info(&self.path, cx),
@@ -319,17 +319,13 @@ impl FileInfo {
         else {
             return Card::new(Info::new(file_name(&self.path).to_owned()), None, arrow, cx);
         };
-        Card::new(
-            info,
-            Some(FileProbe {
-                repo,
-                path: self.path.clone(),
-                needs_title_probe,
-                workspace: self.workspace.clone(),
-            }),
-            arrow,
-            cx,
-        )
+        let probe = probe_file_details.then(|| FileProbe {
+            repo,
+            path: self.path.clone(),
+            needs_title_probe,
+            workspace: self.workspace.clone(),
+        });
+        Card::new(info, probe, arrow, cx)
     }
 }
 
@@ -341,8 +337,37 @@ struct FileProbe {
 }
 
 impl Workspace {
-    fn file_hover_info(&self, path: &Path, cx: &App) -> (Info, bool) {
+    fn tree_entry(&self, path: &Path) -> Option<&Entry> {
+        let parent = path.parent().unwrap_or(Path::new(""));
+        self.tree_snapshot()?
+            .children
+            .get(parent)?
+            .iter()
+            .find(|entry| entry.path == path)
+    }
+
+    pub(super) fn file_hover_info(&self, path: &Path, cx: &App) -> (Info, bool, bool) {
+        let entry = self.tree_entry(path);
         let mut info = Info::new(file_name(path).to_owned());
+        if let Some(entry) = entry.filter(|entry| entry.symlink) {
+            if entry.broken_symlink {
+                info.badge = Some(t!("hover.broken_symlink").into());
+                info.row(t!("hover.path"), paths::display(path));
+                if let Some(target) = &entry.symlink_target {
+                    info.row(t!("hover.symlink_target"), target.clone());
+                }
+                return (info, false, false);
+            }
+            if entry.directory {
+                info.badge = Some(t!("hover.symlink_directory").into());
+                info.row(t!("hover.path"), paths::display(path));
+                if let Some(target) = &entry.symlink_target {
+                    info.row(t!("hover.symlink_target"), target.clone());
+                }
+                return (info, false, false);
+            }
+            info.badge = Some(t!("hover.symlink").into());
+        }
         let mut needs_title_probe = false;
         if crate::docs::is_markdown(path) {
             let title = if let Some(file) = self.files.get(path) {
@@ -360,6 +385,12 @@ impl Workspace {
             }
         }
         info.row(t!("hover.path"), paths::display(path));
+        if let Some(target) = entry
+            .filter(|entry| entry.symlink)
+            .and_then(|entry| entry.symlink_target.as_ref())
+        {
+            info.row(t!("hover.symlink_target"), target.clone());
+        }
         let kind: SharedString = if let Some(kind) = self
             .file_formats
             .get(path)
@@ -412,7 +443,7 @@ impl Workspace {
                 },
             );
         }
-        (info, needs_title_probe)
+        (info, needs_title_probe, true)
     }
 }
 
