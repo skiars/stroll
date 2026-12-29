@@ -343,13 +343,17 @@ impl WrapMap {
         self.wrapper.set_inline_metrics(metrics, cx);
     }
 
-    pub(super) fn on_layout_changed(&mut self, wrap_width: Option<Pixels>, cx: &mut App) {
-        self.wrapper.set_wrap_width(wrap_width, cx);
+    pub(super) fn on_layout_changed(&mut self, wrap_width: Option<Pixels>, cx: &mut App) -> bool {
+        self.wrapper.set_wrap_width(wrap_width, cx)
     }
 
     /// Set the wrapping indent mode for continuation lines.
-    pub(super) fn set_wrapping_indent(&mut self, wrapping_indent: WrappingIndent, cx: &mut App) {
-        self.wrapper.set_wrapping_indent(wrapping_indent, cx);
+    pub(super) fn set_wrapping_indent(
+        &mut self,
+        wrapping_indent: WrappingIndent,
+        cx: &mut App,
+    ) -> bool {
+        self.wrapper.set_wrapping_indent(wrapping_indent, cx)
     }
 
     /// Set the number of spaces per tab stop. Returns whether it changed.
@@ -358,8 +362,8 @@ impl WrapMap {
     }
 
     /// Set font parameters
-    pub(super) fn set_font(&mut self, font: Font, font_size: Pixels, cx: &mut App) {
-        self.wrapper.set_font(font, font_size, cx);
+    pub(super) fn set_font(&mut self, font: Font, font_size: Pixels, cx: &mut App) -> bool {
+        self.wrapper.set_font(font, font_size, cx)
     }
 
     /// Ensure text is prepared (initializes wrapper if needed)

@@ -1073,9 +1073,9 @@ impl TextWrapper {
         }
     }
 
-    pub(crate) fn set_wrap_width(&mut self, wrap_width: Option<Pixels>, cx: &mut App) {
+    pub(crate) fn set_wrap_width(&mut self, wrap_width: Option<Pixels>, cx: &mut App) -> bool {
         if wrap_width == self.wrap_width {
-            return;
+            return false;
         }
 
         let width_only = self.wrap_width.is_some() && wrap_width.is_some();
@@ -1090,7 +1090,7 @@ impl TextWrapper {
             self.next_wrap_row = None;
             self.lines = SumTree::new(&());
             self.unwrapped_identity = true;
-            return;
+            return true;
         }
         if self.progressive {
             self.cancel_wrap_job();
@@ -1098,14 +1098,16 @@ impl TextWrapper {
             if let Some(width) = wrap_width {
                 if self.unwrapped_identity {
                     self.reset_progressive_wrap(&self.text.clone());
+                    return true;
                 } else {
                     self.next_wrap_row =
                         (!self.lines.summary().valid_widths.contains(width)).then_some(0);
+                    return false;
                 }
             } else {
                 self.reset_progressive_wrap(&self.text.clone());
+                return true;
             }
-            return;
         }
         let was_unwrapped_identity = self.unwrapped_identity;
         self.wrap_width = wrap_width;
@@ -1117,7 +1119,7 @@ impl TextWrapper {
                 .valid_widths
                 .contains(wrap_width.unwrap())
         {
-            return;
+            return false;
         }
         let text = self.text.clone();
         self.update_wrapped(
@@ -1127,15 +1129,21 @@ impl TextWrapper {
             width_only && !was_unwrapped_identity,
             cx,
         );
+        true
     }
 
-    pub(crate) fn set_wrapping_indent(&mut self, wrapping_indent: WrappingIndent, cx: &mut App) {
+    pub(crate) fn set_wrapping_indent(
+        &mut self,
+        wrapping_indent: WrappingIndent,
+        cx: &mut App,
+    ) -> bool {
         if wrapping_indent == self.wrapping_indent {
-            return;
+            return false;
         }
 
         self.wrapping_indent = wrapping_indent;
         self.update_all(&self.text.clone(), cx);
+        true
     }
 
     /// Returns whether the tab size changed, and so the wrapping.
@@ -1145,18 +1153,22 @@ impl TextWrapper {
         }
 
         self.tab_size = tab_size;
+        if !self.text.chunks().any(|chunk| chunk.contains('\t')) {
+            return false;
+        }
         self.update_all(&self.text.clone(), cx);
         true
     }
 
-    pub(crate) fn set_font(&mut self, font: Font, font_size: Pixels, cx: &mut App) {
+    pub(crate) fn set_font(&mut self, font: Font, font_size: Pixels, cx: &mut App) -> bool {
         if self.font.eq(&font) && self.font_size == font_size {
-            return;
+            return false;
         }
 
         self.font = font;
         self.font_size = font_size;
         self.update_all(&self.text.clone(), cx);
+        true
     }
 
     pub(crate) fn prepare_if_need(&mut self, text: &Rope, cx: &mut App) -> bool {

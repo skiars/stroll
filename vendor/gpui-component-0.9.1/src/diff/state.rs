@@ -906,6 +906,40 @@ impl DiffState {
         });
     }
 
+    /// If the current list scroll anchor lies inside `path`'s placeholder rows, advance it
+    /// to the following file's header so replacing `path` expands upward instead of snapping
+    /// back to `path`'s top header.
+    pub fn anchor_below_placeholder_if_at(
+        &self,
+        path: &str,
+        header_height: Pixels,
+        notice_height: Pixels,
+    ) -> bool {
+        let Some(ix) = self.file_ix(path) else {
+            return false;
+        };
+        let Some(&start) = self.header_rows.get(ix) else {
+            return false;
+        };
+        let Some(&next_start) = self.header_rows.get(ix + 1) else {
+            return false;
+        };
+        let top = self.list.logical_scroll_top();
+        if top.item_ix >= start && top.item_ix < next_start {
+            let remaining = if top.item_ix == start {
+                ((header_height + notice_height) - top.offset_in_item).max(px(0.))
+            } else {
+                (notice_height - top.offset_in_item).max(px(0.))
+            };
+            self.list.scroll_to(ListOffset {
+                item_ix: next_start,
+                offset_in_item: -remaining,
+            });
+            return true;
+        }
+        false
+    }
+
     /// The projected row and pixel offset after an anchor or navigation is applied.
     pub fn editor_viewport_position(&self) -> (usize, Pixels) {
         let top = self.list.logical_scroll_top();

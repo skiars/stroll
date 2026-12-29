@@ -32,7 +32,7 @@ use std::{
     time::Instant,
 };
 
-const FILE_HEADER_HEIGHT: Pixels = px(32.);
+pub(super) const FILE_HEADER_HEIGHT: Pixels = px(32.);
 
 struct FileHeaderPosition {
     top: Pixels,
@@ -1001,6 +1001,7 @@ pub(super) struct ReviewEditor {
     split: bool,
     last_scroll: Rc<std::cell::Cell<(Pixels, Pixels)>>,
     scroll_from_left: Rc<std::cell::Cell<bool>>,
+    scrolling_up: Rc<Cell<bool>>,
     viewport: Rc<std::cell::Cell<(usize, usize, usize, Pixels)>>,
     navigation_row: usize,
     navigation_source: Option<DiffLinePosition>,
@@ -1011,7 +1012,8 @@ pub(super) struct ReviewEditor {
     tail_rows: Rc<Cell<Option<usize>>>,
     wrap_rows: Rc<RefCell<Rc<Vec<usize>>>>,
     wrap_revision: Rc<Cell<Option<(usize, usize)>>>,
-    block_layout: Option<(Pixels, Pixels, Pixels, f32, Option<usize>)>,
+    block_layout: Option<(Pixels, Pixels, Pixels, f32)>,
+    placeholder_notice_height: Pixels,
     notices: Rc<HashMap<usize, ArrowLabel>>,
     highlight_revision: usize,
     theme: Option<gpui_component::ThemeMode>,
@@ -1072,6 +1074,7 @@ impl ReviewEditor {
             split: false,
             last_scroll: Rc::default(),
             scroll_from_left: Rc::default(),
+            scrolling_up: Rc::default(),
             viewport: Rc::default(),
             navigation_row: 0,
             navigation_source: None,
@@ -1083,6 +1086,7 @@ impl ReviewEditor {
             wrap_rows: Rc::default(),
             wrap_revision: Rc::default(),
             block_layout: None,
+            placeholder_notice_height: px(0.),
             notices: Rc::default(),
             highlight_revision: 0,
             theme: None,
@@ -1305,6 +1309,7 @@ impl ReviewEditor {
 
     fn reset_viewport(&mut self) {
         self.navigation_source = None;
+        self.scrolling_up.set(false);
         self.viewport.set((usize::MAX, 0, 0, px(0.)));
     }
 
@@ -1344,8 +1349,20 @@ impl ReviewEditor {
         } else {
             &self.modified.editor
         };
-        self.restore_scroll_baseline = Some((driver.clone(), driver.read(cx).scroll_offset().y));
+        let state = driver.read(cx);
+        self.restore_scroll_baseline = Some((
+            driver.clone(),
+            state.scroll_offset().y - state.reflow_scroll_delta_y(),
+        ));
         self.restore_viewport = true;
+    }
+
+    pub(super) fn is_scrolling_up(&self) -> bool {
+        self.scrolling_up.get()
+    }
+
+    pub(super) fn placeholder_notice_height(&self) -> Pixels {
+        self.placeholder_notice_height
     }
 
     pub(super) fn row_revision(&self) -> Option<usize> {
@@ -1359,7 +1376,9 @@ impl ReviewEditor {
     pub(super) fn live_viewport_anchor(
         &self,
         replaced_path: Option<&str>,
-        was_pending: bool,
+        was_placeholder: bool,
+        scrolling_up: bool,
+        is_loaded: impl Fn(&str) -> bool,
         cx: &App,
     ) -> Option<(usize, Pixels)> {
         let driver = if self.split && self.scroll_from_left.get() {
@@ -1370,23 +1389,48 @@ impl ReviewEditor {
         let state = driver.read(cx);
         let (top_row, offset) = state.live_projected_viewport_top()?;
         let top_row = top_row.min(self.rows.len());
-        if was_pending && let Some(path) = replaced_path {
-            if let Some(header_pos) = self.headers.iter().position(|&row| {
+        if was_placeholder
+            && let Some(path) = replaced_path
+            && let Some(header_pos) = self.headers.iter().position(|&row| {
                 matches!(&self.rows[row], DiffEditorRow::File(header) if header.as_str() == path)
-            }) {
-                let old_start = self.headers[header_pos];
-                let old_end = self
-                    .headers
-                    .get(header_pos + 1)
-                    .copied()
-                    .unwrap_or(self.rows.len());
-                if top_row >= old_start && top_row < old_end && old_end < self.rows.len() {
-                    if let Some(next_y) = state.projected_line_viewport_y(old_end)
-                        && next_y >= px(0.)
-                        && next_y < state.input_bounds().size.height
-                    {
-                        return Some((old_end, -next_y));
+            })
+        {
+            let old_start = self.headers[header_pos];
+            let old_end = self
+                .headers
+                .get(header_pos + 1)
+                .copied()
+                .unwrap_or(self.rows.len());
+            let viewport_height = state.input_bounds().size.height;
+            let at_top = top_row >= old_start && top_row < old_end;
+            let inside_viewport_scrolling_up = scrolling_up
+                && top_row < old_start
+                && state
+                    .projected_line_viewport_y(old_start)
+                    .is_some_and(|y| y < viewport_height);
+            if (at_top || inside_viewport_scrolling_up) && old_end < self.rows.len() {
+                let mut fallback = None;
+                for &header_row in &self.headers[header_pos + 1..] {
+                    let Some(next_y) = state.projected_line_viewport_y(header_row) else {
+                        continue;
+                    };
+                    if next_y >= viewport_height {
+                        break;
                     }
+                    if next_y >= px(0.) {
+                        if fallback.is_none() {
+                            fallback = Some((header_row, -next_y));
+                        }
+                        if matches!(
+                            &self.rows[header_row],
+                            DiffEditorRow::File(header) if is_loaded(header.as_str())
+                        ) {
+                            return Some((header_row, -next_y));
+                        }
+                    }
+                }
+                if scrolling_up && let Some(anchor) = fallback {
+                    return Some(anchor);
                 }
             }
         }
@@ -1839,11 +1883,6 @@ impl ReviewEditor {
             summary_height,
             window.rem_size(),
             window.scale_factor(),
-            panel.active_file(cx).filter(|&ix| {
-                panel.review.as_ref().is_some_and(|review| {
-                    !review.image_files[ix] && review.patch_display[ix].truncated.is_none()
-                })
-            }),
         );
         let row_mapping = panel
             .editor
@@ -1853,6 +1892,18 @@ impl ReviewEditor {
             .row_mapping
             .clone();
         if changed || panel.editor.block_layout != Some(block_layout) || row_mapping.is_some() {
+            let loading_height = render_notice(
+                "",
+                t!("git.loading_changes").into(),
+                Palette::for_mode(theme),
+                cx,
+            )
+            .layout_as_root(
+                size(width.max(px(1.)).into(), AvailableSpace::MinContent),
+                window,
+                cx,
+            )
+            .height;
             let mut heights = Vec::new();
             let mut notices = HashMap::new();
             for (row, entry) in panel.editor.rows.iter().enumerate() {
@@ -1871,6 +1922,18 @@ impl ReviewEditor {
                             if panel.has_image_diff(path) {
                                 // The thumbnail block already represents this file's notice.
                                 heights.push((row, px(0.)));
+                            } else if panel
+                                .review
+                                .as_ref()
+                                .and_then(|review| {
+                                    let &ix = review.by_path.get(path.as_str())?;
+                                    Some(review.patch_display[ix].truncated.is_none())
+                                })
+                                .unwrap_or(false)
+                            {
+                                // Keep unloaded non-image placeholders at the same height
+                                // as the active "Loading changes..." notice.
+                                heights.push((row, loading_height));
                             }
                             continue;
                         };
@@ -1912,6 +1975,7 @@ impl ReviewEditor {
                 });
             }
             panel.editor.notices = Rc::new(notices);
+            panel.editor.placeholder_notice_height = loading_height;
             panel.editor.block_layout = Some(block_layout);
         }
         if changed || panel.editor.highlight_revision != highlight_revision {
@@ -1969,6 +2033,7 @@ impl ReviewEditor {
             panel.editor.revealed_hunk.set(None);
             panel.editor.restore_viewport = false;
             panel.editor.restore_scroll_baseline = None;
+            panel.editor.scrolling_up.set(false);
             panel
                 .diff
                 .update(cx, |diff, _| diff.clear_projected_navigation());
@@ -2077,12 +2142,13 @@ impl ReviewEditor {
                 };
             }
             let inset = if preserve_offset && file_row.is_none() {
-                let live_delta = (!explicit)
-                    .then_some(scroll_baseline)
-                    .flatten()
-                    .map_or(px(0.), |(driver, baseline_y)| {
-                        driver.read(cx).scroll_offset().y - baseline_y
-                    });
+                let live_delta = (!explicit).then_some(scroll_baseline).flatten().map_or(
+                    px(0.),
+                    |(driver, baseline_user_y)| {
+                        let state = driver.read(cx);
+                        (state.scroll_offset().y - state.reflow_scroll_delta_y()) - baseline_user_y
+                    },
+                );
                 -offset + live_delta
             } else if matches!(
                 panel.editor.rows.get(target),
@@ -2160,6 +2226,7 @@ impl ReviewEditor {
         let last_scroll = self.last_scroll.clone();
         let scroll_from_left = self.scroll_from_left.clone();
         let wheel_scroll_from_left = self.scroll_from_left.clone();
+        let scrolling_up = self.scrolling_up.clone();
         let wheel_left = self.original.editor.clone();
         let wheel_right = self.modified.editor.clone();
         let viewport = self.viewport.clone();
@@ -2325,14 +2392,26 @@ impl ReviewEditor {
                     });
                 }
                 let report = (revision, start, end, offset);
-                let (expected_navigation, pending_file) = weak
+                let (expected_navigation, pending_file, pending_file_ready) = weak
                     .read_with(cx, |panel, cx| {
+                        let pending_file = panel.pending_file_reveal.clone();
+                        let pending_file_ready = pending_file.as_ref().is_none_or(|reveal| {
+                            panel.review.as_ref().is_none_or(|review| {
+                                review.by_path.get(&reveal.path).is_none_or(|&ix| {
+                                    !matches!(
+                                        review.patches[ix],
+                                        PatchState::Pending | PatchState::Loading
+                                    )
+                                })
+                            })
+                        });
                         (
                             panel.diff.read(cx).editor_viewport_position(),
-                            panel.pending_file_reveal.clone(),
+                            pending_file,
+                            pending_file_ready,
                         )
                     })
-                    .unwrap_or_default();
+                    .unwrap_or((Default::default(), None, true));
                 let aligned = pending_file.as_ref().is_some_and(|reveal| {
                     matches!(rows.get(start), Some(DiffEditorRow::File(header)) if header.as_str() == reveal.path)
                         && measured_offset.is_some_and(|offset| offset.abs() < px(0.5))
@@ -2342,6 +2421,7 @@ impl ReviewEditor {
                 });
                 let clamped_reveal = !aligned
                     && !tail_rows_changed
+                    && pending_file_ready
                     && pending_file.as_ref().is_some_and(|reveal| {
                         reveal.scroll == FileRevealScroll::Immediate
                             && headers
@@ -2717,6 +2797,7 @@ impl ReviewEditor {
                         image_hover.dismiss(window, cx);
                     }
                     if delta.y != px(0.) {
+                        scrolling_up.set(delta.y > px(0.));
                         if split {
                             let from_left = event.position.x < bounds.center().x;
                             if wheel_scroll_from_left.replace(from_left) != from_left {

@@ -292,9 +292,12 @@ impl DisplayMap {
         self.rebuild_fold_projection();
     }
 
-    pub fn on_layout_changed(&mut self, wrap_width: Option<Pixels>, cx: &mut App) {
-        self.wrap_map.on_layout_changed(wrap_width, cx);
-        self.rebuild_fold_projection();
+    pub fn on_layout_changed(&mut self, wrap_width: Option<Pixels>, cx: &mut App) -> bool {
+        if self.wrap_map.on_layout_changed(wrap_width, cx) {
+            self.rebuild_fold_projection();
+            return true;
+        }
+        false
     }
 
     pub(crate) fn set_inlays(&mut self, text: &Rope, hints: Vec<InlayHint>, cx: &mut App) -> bool {
@@ -323,30 +326,39 @@ impl DisplayMap {
     }
 
     /// Set the wrapping indent for continuation lines.
-    pub fn set_wrapping_indent(&mut self, wrapping_indent: WrappingIndent, cx: &mut App) {
-        self.wrap_map.set_wrapping_indent(wrapping_indent, cx);
-        self.rebuild_fold_projection();
+    pub fn set_wrapping_indent(&mut self, wrapping_indent: WrappingIndent, cx: &mut App) -> bool {
+        if self.wrap_map.set_wrapping_indent(wrapping_indent, cx) {
+            self.rebuild_fold_projection();
+            return true;
+        }
+        false
     }
 
     /// Set the number of spaces per tab stop.
-    pub(crate) fn set_tab_size(&mut self, tab_size: usize, cx: &mut App) {
+    pub(crate) fn set_tab_size(&mut self, tab_size: usize, cx: &mut App) -> bool {
         if self.wrap_map.set_tab_size(tab_size, cx) {
             self.rebuild_fold_projection();
+            return true;
         }
+        false
     }
 
     /// Set font parameters
-    pub fn set_font(&mut self, font: Font, font_size: Pixels, cx: &mut App) {
-        self.wrap_map.set_font(font, font_size, cx);
-        self.rebuild_fold_projection();
+    pub fn set_font(&mut self, font: Font, font_size: Pixels, cx: &mut App) -> bool {
+        if self.wrap_map.set_font(font, font_size, cx) {
+            self.rebuild_fold_projection();
+            return true;
+        }
+        false
     }
 
     /// Ensure text is prepared (initializes wrapper if needed)
-    pub fn ensure_text_prepared(&mut self, text: &Rope, cx: &mut App) {
+    pub fn ensure_text_prepared(&mut self, text: &Rope, cx: &mut App) -> bool {
         let did_initialize = self.wrap_map.ensure_text_prepared(text, cx);
         if did_initialize {
             self.rebuild_fold_projection();
         }
+        did_initialize
     }
 
     /// Initialize with text

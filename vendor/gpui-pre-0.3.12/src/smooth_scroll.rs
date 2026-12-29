@@ -28,6 +28,7 @@ pub struct SmoothScroll(Rc<ScrollOwner>);
 #[derive(Debug, Default)]
 struct ScrollOwner {
     navigation: RefCell<Weak<Cell<bool>>>,
+    pending_wheel_shift: Cell<Point<Pixels>>,
 }
 
 #[derive(Default)]
@@ -159,6 +160,7 @@ impl SmoothScroll {
         }
 
         self.cancel_navigation();
+        self.0.pending_wheel_shift.set(Point::default());
         window.smooth_scroll.active.remove(&id);
         if current == target {
             return false;
@@ -212,8 +214,26 @@ impl SmoothScroll {
             })
     }
 
+    /// Accumulates a wheel shift when content reflows without access to `Window`.
+    pub fn shift_wheel_pending(&self, delta: Point<Pixels>) {
+        if delta == Point::default() {
+            return;
+        }
+        self.0
+            .pending_wheel_shift
+            .set(self.0.pending_wheel_shift.get() + delta);
+    }
+
+    fn flush_pending_wheel_shift(&self, window: &mut Window) {
+        let pending = self.0.pending_wheel_shift.replace(Point::default());
+        if pending != Point::default() {
+            self.shift_wheel(pending, window);
+        }
+    }
+
     /// Shifts an active wheel smooth-scroll animation when content reflows around the viewport.
     pub fn shift_wheel(&self, delta: Point<Pixels>, window: &mut Window) {
+        let delta = delta + self.0.pending_wheel_shift.replace(Point::default());
         if delta == Point::default() {
             return;
         }
@@ -230,6 +250,7 @@ impl SmoothScroll {
 
     /// Cancels an active wheel smooth-scroll animation for this viewport.
     pub fn cancel_wheel(&self, window: &mut Window) {
+        self.0.pending_wheel_shift.set(Point::default());
         let id = Rc::as_ptr(&self.0) as usize;
         if window
             .smooth_scroll
@@ -249,11 +270,14 @@ impl SmoothScroll {
         delta: Point<Pixels>,
         window: &Window,
     ) -> Point<Pixels> {
+        let pending = self.0.pending_wheel_shift.get();
         let Some(animation) = window
             .smooth_scroll
             .active
             .get(&(Rc::as_ptr(&self.0) as usize))
-            .filter(|animation| animation.navigation.is_none() && animation.last == current)
+            .filter(|animation| {
+                animation.navigation.is_none() && animation.last + pending == current
+            })
         else {
             return current + delta;
         };
@@ -266,8 +290,8 @@ impl SmoothScroll {
             }
         };
         point(
-            add(current.x, animation.target.x, delta.x),
-            add(current.y, animation.target.y, delta.y),
+            add(current.x, animation.target.x + pending.x, delta.x),
+            add(current.y, animation.target.y + pending.y, delta.y),
         )
     }
 
@@ -294,13 +318,16 @@ impl SmoothScroll {
         }
         let id = Rc::as_ptr(&self.0) as usize;
         if !cx.smooth_scrolling() {
+            self.0.pending_wheel_shift.set(Point::default());
             window.smooth_scroll.active.remove(&id);
             return current != target && apply(current, target, window, cx).is_some();
         }
         if current == target {
+            self.0.pending_wheel_shift.set(Point::default());
             window.smooth_scroll.active.remove(&id);
             return false;
         }
+        self.flush_pending_wheel_shift(window);
         if let Some(active) = window.smooth_scroll.active.get_mut(&id)
             && active.navigation.is_none()
             && active.last == current
@@ -311,6 +338,7 @@ impl SmoothScroll {
             active.apply = Box::new(apply);
             return true;
         }
+        self.0.pending_wheel_shift.set(Point::default());
         window.smooth_scroll.active.insert(
             id,
             ScrollAnimation {
@@ -366,6 +394,13 @@ fn tick(window: &mut Window, cx: &mut App) {
                 )
             }
         } else {
+            if let Some(owner) = animation.owner.upgrade() {
+                let pending = owner.pending_wheel_shift.replace(Point::default());
+                if pending != Point::default() {
+                    animation.last += pending;
+                    animation.target += pending;
+                }
+            }
             let remaining = animation.target - animation.last;
             let finished = remaining.x.as_f32().abs().max(remaining.y.as_f32().abs())
                 <= SETTLE_DISTANCE

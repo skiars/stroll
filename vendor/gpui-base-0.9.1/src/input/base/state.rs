@@ -765,6 +765,8 @@ pub struct InputBaseState<M: InputModeKind> {
     pub(super) top_scroll_inset: Pixels,
     /// Whether the next deferred scroll adjustment should shift any active wheel animation.
     pub(super) preserve_wheel_scroll: bool,
+    /// Cumulative vertical scroll adjustment applied by internal reflows around the viewport.
+    pub(super) reflow_scroll_delta_y: Pixels,
     /// The size of the scrollable content.
     pub(crate) scroll_size: gpui::Size<Pixels>,
     pub(super) editor_scrollbar_snapshot: Cell<Option<EditorScrollbarSnapshot>>,
@@ -1373,6 +1375,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             deferred_scroll_offset: None,
             top_scroll_inset: px(0.),
             preserve_wheel_scroll: false,
+            reflow_scroll_delta_y: px(0.),
             placeholder: SharedString::default(),
             mask_pattern: MaskPattern::default(),
             mask_pattern_set: false,
@@ -5211,6 +5214,11 @@ impl<M: InputModeKind> InputBaseState<M> {
     /// Current scroll offset of the editor viewport.
     pub fn scroll_offset(&self) -> gpui::Point<gpui::Pixels> {
         self.scroll_handle.offset()
+    }
+
+    /// Cumulative vertical scroll adjustment applied by internal reflows around the viewport.
+    pub fn reflow_scroll_delta_y(&self) -> Pixels {
+        self.reflow_scroll_delta_y
     }
 
     /// Whether the editor viewport is scrolled to (or past) its bottom bound.

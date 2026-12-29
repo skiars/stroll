@@ -908,19 +908,28 @@ impl GitPanel {
                 .map(|first| (first, visible.last().unwrap_or(first)))
         };
         if let Some((first, last)) = visible {
-            let forward = first >= self.loader.prefetch_first.unwrap_or(first);
-            if self.loader.prefetch_first != Some(first) {
+            if self.loader.prefetch_first == Some(first) {
+                self.loader.prefetch_forward = !self.editor.is_scrolling_up();
+            } else {
+                let forward = first >= self.loader.prefetch_first.unwrap_or(first);
                 self.loader.prefetch_forward = forward;
                 self.loader.prefetch_first = Some(first);
             }
             let below = last + 1..(last + 5).min(review.patches.len());
-            let above = (first.saturating_sub(4)..first).rev();
-            let (leading, trailing): (Vec<_>, Vec<_>) = if self.loader.prefetch_forward {
-                (below.collect(), above.collect())
-            } else {
-                (above.collect(), below.collect())
-            };
-            for ix in (first..=last).chain(leading).chain(trailing) {
+            let above_count = if self.loader.prefetch_forward { 4 } else { 8 };
+            let above = (first.saturating_sub(above_count)..first).rev();
+            let (visible_order, leading, trailing): (Vec<_>, Vec<_>, Vec<_>) =
+                if self.loader.prefetch_forward {
+                    ((first..=last).collect(), below.collect(), above.collect())
+                } else {
+                    let visible_order = if self.editor.is_scrolling_up() {
+                        (first..=last).rev().collect()
+                    } else {
+                        (first..=last).collect()
+                    };
+                    (visible_order, above.collect(), below.collect())
+                };
+            for ix in visible_order.into_iter().chain(leading).chain(trailing) {
                 let file = &review.detail.files[ix];
                 if review.collapsed.contains(&file.path)
                     || (self.only_matching && !super::super::tree::matches(file, &self.filter))
@@ -1198,7 +1207,7 @@ impl GitPanel {
         };
         let mut document = None;
         let mut position = None;
-        let was_pending = matches!(review.patches[ix], PatchState::Pending);
+        let was_placeholder = review.patch_display[ix].truncated.is_none();
         let file_path = review.detail.files[ix].path.clone();
         let pending_anchor = self
             .pending_review_anchor
@@ -1282,22 +1291,52 @@ impl GitPanel {
             }
         }
         let mut synced_live_scroll = false;
+        let scrolling_up = self.editor.is_scrolling_up();
         if position.is_none()
             && document.is_some()
             && pending_anchor.is_none()
             && Some(self.diff.read(cx).editor_row_revision()) == self.editor.row_revision()
             && !self.editor.has_live_edit_mapping()
-            && let Some((row, offset)) =
-                self.editor
-                    .live_viewport_anchor(Some(&file_path), was_pending, cx)
         {
-            self.diff.read(cx).sync_editor_scroll_anchor(row, offset);
-            synced_live_scroll = true;
+            let is_loaded = |path: &str| {
+                self.review
+                    .as_ref()
+                    .and_then(|review| review.by_path.get(path).copied())
+                    .is_some_and(|file_ix| {
+                        file_ix != ix
+                            && self.review.as_ref().unwrap().patch_display[file_ix]
+                                .truncated
+                                .is_some()
+                    })
+            };
+            if let Some((row, offset)) = self.editor.live_viewport_anchor(
+                Some(&file_path),
+                was_placeholder,
+                scrolling_up,
+                is_loaded,
+                cx,
+            ) {
+                self.diff.read(cx).sync_editor_scroll_anchor(row, offset);
+                synced_live_scroll = true;
+            }
+        }
+        if !synced_live_scroll
+            && position.is_none()
+            && document.is_some()
+            && pending_anchor.is_none()
+            && was_placeholder
+            && scrolling_up
+        {
+            self.diff.read(cx).anchor_below_placeholder_if_at(
+                &file_path,
+                super::super::editor::FILE_HEADER_HEIGHT,
+                self.editor.placeholder_notice_height(),
+            );
         }
         let replacing_anchor = (position.is_none()
             && document.is_some()
             && pending_anchor.is_none()
-            && !was_pending
+            && !was_placeholder
             && self
                 .diff
                 .read(cx)
@@ -1366,10 +1405,9 @@ impl GitPanel {
             .visible_paths()
             .filter_map(|path| review.by_path.get(path.as_str()).copied());
         let Some((ix, assets)) = review.active.into_iter().chain(visible).find_map(|ix| {
-            review
-                .pending_assets
-                .get(&ix)
-                .cloned()
+            matches!(review.patches.get(ix), Some(PatchState::Ready))
+                .then(|| review.pending_assets.get(&ix).cloned())
+                .flatten()
                 .map(|assets| (ix, assets))
         }) else {
             return;

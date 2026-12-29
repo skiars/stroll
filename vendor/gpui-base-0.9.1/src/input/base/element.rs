@@ -1514,14 +1514,30 @@ impl<M: InputModeKind> TextElement<M> {
         if !update(state) {
             return false;
         }
+        if state.input_bounds.size.height > px(0.) {
+            let total_wrapped_lines =
+                state.display_map.wrap_row_count() + state.display_map.block_row_count();
+            let empty_bottom = empty_bottom_height(
+                state.is_code_editor(),
+                state.scroll_beyond_last_line,
+                state.input_bounds.size.height,
+                line_height,
+            );
+            state.scroll_size.height = (state
+                .display_map
+                .display_row_top(total_wrapped_lines, line_height)
+                + empty_bottom)
+                .max(state.input_bounds.size.height);
+        }
         if let Some(anchor) = viewport_anchor {
             let next = anchor(&state.display_map);
+            let delta = next - current;
             state.scroll_handle.set_offset(next);
+            state.reflow_scroll_delta_y += delta.y;
             if let Some(window) = window {
-                state
-                    .scroll_handle
-                    .smooth_scroll()
-                    .shift_wheel(next - current, window);
+                state.scroll_handle.smooth_scroll().shift_wheel(delta, window);
+            } else {
+                state.scroll_handle.smooth_scroll().shift_wheel_pending(delta);
             }
         }
         if let Some(anchor) = target_anchor {
@@ -5993,10 +6009,6 @@ impl<M: InputModeKind> Element for TextElement<M> {
         // to, inside the frame that clips it, and springs back over the next
         // frames. Scrolling and everything measured from it stay exact.
         let mut stretch = self.state.update(cx, |state, cx| {
-            state.display_map.set_font(font, text_size, cx);
-            let tab_size = state.mode.tab_size().tab_size;
-            state.display_map.set_tab_size(tab_size, cx);
-            state.display_map.ensure_text_prepared(&state.text, cx);
             if cx.reduce_motion() {
                 state.overscroll.reset();
             } else if state.overscroll.step(cx.background_executor().now()) {
@@ -6053,13 +6065,6 @@ impl<M: InputModeKind> Element for TextElement<M> {
             .map(|l| l.wrapping_indent != wrapping_indent)
             .unwrap_or(true);
 
-        if wrap_width_changed || wrapping_indent_changed {
-            self.state.update(cx, |state, cx| {
-                state.display_map.on_layout_changed(wrap_width, cx);
-                state.display_map.set_wrapping_indent(wrapping_indent, cx);
-            });
-        }
-
         let line_height = window.line_height();
         let deleted_lines = self.project_hunk_sections(wrap_width, text_size, window, cx);
         let virtual_section_lines =
@@ -6069,30 +6074,79 @@ impl<M: InputModeKind> Element for TextElement<M> {
             .iter()
             .map(Vec::len)
             .collect::<Vec<_>>();
-        let state = self.state.read(cx);
-        if !deleted_lines.is_empty()
-            || !virtual_section_lines.is_empty()
-            || state.display_map.block_row_count() != 0
-            || !state.projected_min_rows.is_empty()
-            || !state.projected_block_heights.is_empty()
-        {
-            self.state.update(cx, |state, _| {
-                let closing_hunk = deleted_lines.is_empty()
-                    && virtual_section_lines.is_empty()
-                    && state.display_map.block_row_count() != 0
-                    && state.deferred_scroll_offset.is_none()
-                    && state.projected_rows.is_none();
-                if line_height > px(0.) && (state.projected_rows.is_some() || closing_hunk) {
-                    // Anchor removal of inline deleted rows as well as padding
-                    // updates from the other projected diff column.
-                    Self::reflow_around_viewport(state, line_height, Some(window), |state| {
-                        Self::update_block_projection(state, &hunk_rows, &virtual_rows, line_height)
-                    });
-                } else {
-                    Self::update_block_projection(state, &hunk_rows, &virtual_rows, line_height);
+        self.state.update(cx, |state, cx| {
+            let tab_size = state.mode.tab_size().tab_size;
+            let needs_block_projection = !deleted_lines.is_empty()
+                || !virtual_section_lines.is_empty()
+                || state.display_map.block_row_count() != 0
+                || !state.projected_min_rows.is_empty()
+                || !state.projected_block_heights.is_empty();
+            let closing_hunk = deleted_lines.is_empty()
+                && virtual_section_lines.is_empty()
+                && state.display_map.block_row_count() != 0
+                && state.deferred_scroll_offset.is_none()
+                && state.projected_rows.is_none();
+            let can_anchor_reflow = state.last_layout.is_some() && line_height > px(0.);
+            let anchor_blocks =
+                line_height > px(0.) && (state.projected_rows.is_some() || closing_hunk);
+            let apply_layout = |state: &mut InputBaseState<M>, cx: &mut App| {
+                let mut layout_changed = false;
+                layout_changed |= state.display_map.set_font(font.clone(), text_size, cx);
+                layout_changed |= state.display_map.set_tab_size(tab_size, cx);
+                layout_changed |= state.display_map.ensure_text_prepared(&state.text, cx);
+                if wrap_width_changed {
+                    layout_changed |= state.display_map.on_layout_changed(wrap_width, cx);
                 }
-            });
-        }
+                if wrapping_indent_changed {
+                    layout_changed |= state
+                        .display_map
+                        .set_wrapping_indent(wrapping_indent, cx);
+                }
+                layout_changed
+            };
+            if can_anchor_reflow {
+                let top_y =
+                    (-state.scroll_handle.offset().y - state.editor_paddings.top).max(px(0.));
+                let anchor_row = state.display_map.display_row_at_y(top_y, line_height);
+                let anchor_line = state.display_map.projected_buffer_line(anchor_row);
+                let visible_lines = ((bounds.size.height / line_height).ceil() as usize).max(1) + 4;
+                Self::reflow_around_viewport(state, line_height, Some(window), |state| {
+                    let layout_changed = apply_layout(state, cx);
+                    if layout_changed && state.display_map.wrap_pending() {
+                        let total = state.text.lines_len();
+                        let start = anchor_line.saturating_sub(2).min(total);
+                        let end = (anchor_line + visible_lines).min(total);
+                        if start < end {
+                            state.display_map.prepare_wrap_rows(start..end, cx);
+                        }
+                    }
+                    let blocks_changed = if needs_block_projection {
+                        Self::update_block_projection(state, &hunk_rows, &virtual_rows, line_height)
+                    } else {
+                        false
+                    };
+                    layout_changed || (blocks_changed && anchor_blocks)
+                });
+            } else {
+                apply_layout(state, cx);
+                if needs_block_projection {
+                    if anchor_blocks {
+                        // Anchor removal of inline deleted rows as well as padding
+                        // updates from the other projected diff column.
+                        Self::reflow_around_viewport(state, line_height, Some(window), |state| {
+                            Self::update_block_projection(
+                                state,
+                                &hunk_rows,
+                                &virtual_rows,
+                                line_height,
+                            )
+                        });
+                    } else {
+                        Self::update_block_projection(state, &hunk_rows, &virtual_rows, line_height);
+                    }
+                }
+            }
+        });
         let projected_scroll = self.state.read(cx).pending_projected_scroll;
         if let Some(request) = projected_scroll {
             self.state.update(cx, |state, cx| {
@@ -6152,40 +6206,45 @@ impl<M: InputModeKind> Element for TextElement<M> {
                     let hunk_rows = hunk_rows.clone();
                     let virtual_rows = virtual_rows.clone();
                     let hunk_render = state.extras.gutter_hunk().map(|hunk| hunk.render.clone());
-                    cx.spawn(async move |editor, cx| {
+                    cx.spawn_in(window, async move |editor, cx| {
                         let (rows, items) = batch.await;
-                        _ = editor.update(cx, |state, cx| {
+                        _ = editor.update_in(cx, |state, window, cx| {
                             let line_height = state.line_height().unwrap_or(line_height);
-                            if Self::reflow_around_viewport(state, line_height, None, |state| {
-                                if !state.display_map.apply_wrap_batch(&job, rows, items) {
-                                    return false;
-                                }
-                                if !state.projected_min_rows.is_empty()
-                                    || !state.projected_block_heights.is_empty()
-                                    || !state.virtual_lines.is_empty()
-                                    || state
-                                        .extras
-                                        .gutter_hunk()
-                                        .zip(hunk_render.as_ref())
-                                        .is_some_and(|(hunk, render)| {
-                                            Rc::ptr_eq(render, &hunk.render)
-                                        })
-                                {
-                                    let virtual_rows =
-                                        if state.virtual_lines.len() == virtual_rows.len() {
-                                            virtual_rows.as_slice()
-                                        } else {
-                                            &[]
-                                        };
-                                    Self::update_block_projection(
-                                        state,
-                                        &hunk_rows,
-                                        virtual_rows,
-                                        line_height,
-                                    );
-                                }
-                                true
-                            }) {
+                            if Self::reflow_around_viewport(
+                                state,
+                                line_height,
+                                Some(window),
+                                |state| {
+                                    if !state.display_map.apply_wrap_batch(&job, rows, items) {
+                                        return false;
+                                    }
+                                    if !state.projected_min_rows.is_empty()
+                                        || !state.projected_block_heights.is_empty()
+                                        || !state.virtual_lines.is_empty()
+                                        || state
+                                            .extras
+                                            .gutter_hunk()
+                                            .zip(hunk_render.as_ref())
+                                            .is_some_and(|(hunk, render)| {
+                                                Rc::ptr_eq(render, &hunk.render)
+                                            })
+                                    {
+                                        let virtual_rows =
+                                            if state.virtual_lines.len() == virtual_rows.len() {
+                                                virtual_rows.as_slice()
+                                            } else {
+                                                &[]
+                                            };
+                                        Self::update_block_projection(
+                                            state,
+                                            &hunk_rows,
+                                            virtual_rows,
+                                            line_height,
+                                        );
+                                    }
+                                    true
+                                },
+                            ) {
                                 cx.notify();
                             }
                         });
@@ -7010,10 +7069,12 @@ impl<M: InputModeKind> Element for TextElement<M> {
             let old_scroll = state.scroll_handle.offset();
             state.update_scroll_offset(Some(cursor_scroll_offset), cx);
             if std::mem::take(&mut state.preserve_wheel_scroll) {
+                let delta = state.scroll_handle.offset() - old_scroll;
+                state.reflow_scroll_delta_y += delta.y;
                 state
                     .scroll_handle
                     .smooth_scroll()
-                    .shift_wheel(state.scroll_handle.offset() - old_scroll, window);
+                    .shift_wheel(delta, window);
             }
             state.deferred_scroll_offset = None;
             state.pending_projected_scroll = None;

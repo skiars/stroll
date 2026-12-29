@@ -24742,12 +24742,20 @@ fn user_timestamp_and_unified_turn_footer_layout_for_text_tool_and_error_turns()
     })?;
     frame(visual);
 
+    let user0 = visual
+        .debug_bounds("agent-user-msg:0")
+        .expect("user 0 bubble");
     let time0 = visual
         .debug_bounds("agent-user-time:0")
         .expect("user 0 relative timestamp");
     let copy0 = visual
         .debug_bounds("agent-user-copy:0")
         .expect("user 0 copy button");
+    let time_left_inset = f32::from(time0.left()) - f32::from(user0.left());
+    assert!(
+        (4.0..=8.0).contains(&time_left_inset),
+        "user timestamp ({time0:?}) should be optically inset from user bubble left edge ({user0:?}), got {time_left_inset}px"
+    );
     assert!(
         time0.right() < copy0.left(),
         "user timestamp ({time0:?}) should sit to the left of user copy button ({copy0:?})"

@@ -3666,6 +3666,7 @@ impl CachedRowSnapshot {
                         .gap_2()
                         .child(div().min_w_0().when_some(time_label, |slot, label| {
                             slot.debug_selector(move || format!("agent-user-time:{item_idx}"))
+                                .ml(px(5.))
                                 .text_size(self.micro_size)
                                 .text_color(colors.muted)
                                 .child(label)
