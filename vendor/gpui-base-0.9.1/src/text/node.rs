@@ -6,12 +6,13 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, App, Axis, Bounds, DefiniteLength, Div, Element, ElementId, FontStyle, FontWeight,
-    GlobalElementId, HighlightStyle, Hsla, Image, ImageSource, InspectorElementId,
-    InteractiveElement as _, IntoElement, IsZero as _, LayoutId, MouseButton, Overflow,
-    ParentElement, Pixels, Point, Refineable as _, Rems, ScrollHandle, SharedString, SharedUri,
-    StatefulInteractiveElement, StyleRefinement, Styled, TextAlign, TextStyleRefinement,
-    WhiteSpace, Window, div, prelude::FluentBuilder as _, px, relative, rems,
+    AbsoluteLength, AnyElement, App, AvailableSpace, Axis, Bounds, DefiniteLength, Div,
+    EdgesRefinement, Element, ElementId, FontStyle, FontWeight, GlobalElementId, HighlightStyle,
+    Hsla, Image, ImageSource, InspectorElementId, InteractiveElement as _, IntoElement,
+    IsZero as _, LayoutId, MouseButton, Overflow, ParentElement, Pixels, Point, Refineable as _,
+    Rems, ScrollHandle, SharedString, SharedUri, StatefulInteractiveElement, Style,
+    StyleRefinement, Styled, TextAlign, TextStyle, TextStyleRefinement, WhiteSpace, Window, div,
+    point, prelude::FluentBuilder as _, px, relative, rems, size,
 };
 use markdown::mdast;
 
@@ -303,6 +304,736 @@ impl Element for TableCellElement {
     }
 }
 
+const TABLE_VIRTUALIZE_MIN_ROWS: usize = 12;
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TABLE_ROW_RENDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+struct TableRowsElement {
+    table: Table,
+    columns: Vec<TableColumn>,
+    compact_padding: Option<f32>,
+    scroll: Option<ScrollHandle>,
+    node_cx: NodeContext,
+    known_track_width: Option<Pixels>,
+    has_custom_cells: bool,
+}
+
+struct TableRowsLayoutState {
+    heights: Arc<TableRowHeights>,
+    total_w: f32,
+    radii: [Option<Pixels>; 4],
+    slack_style: StyleRefinement,
+    text_style: TextStyle,
+    rem_size: Pixels,
+    scale_factor: f32,
+    mono_family: SharedString,
+}
+
+struct TableRowsPrepaintState {
+    rows: Vec<(usize, AnyElement)>,
+}
+
+impl TableRowsElement {
+    fn key(
+        &self,
+        width: Pixels,
+        text_styles: &TableTextStyles,
+        rem_size: Pixels,
+        scale_factor: f32,
+        mono_family: &SharedString,
+        window: &Window,
+    ) -> TableRowHeightsKey {
+        let style = &self.node_cx.style;
+        TableRowHeightsKey {
+            text_system: text_system_id(window),
+            width,
+            columns: self
+                .columns
+                .iter()
+                .map(|column| (column.min, column.max, column.divider))
+                .collect(),
+            compact_padding: self.compact_padding,
+            text_styles: text_styles.clone(),
+            rem_size,
+            scale_factor,
+            mono_family: mono_family.clone(),
+            inline_code: style.inline_code_highlight(),
+            table_cell_padding: style.table_cell().padding.clone(),
+            table_cell_borders: style.table_cell().border_widths.clone(),
+            table_head_padding: style.table_head().padding.clone(),
+            table_head_borders: style.table_head().border_widths.clone(),
+            prose_suffix_id: self.node_cx.markdown_extensions.prose_suffix_id(),
+            inline_layout_generation: if self.has_custom_cells {
+                self.node_cx.inline_layout_generation
+            } else {
+                0
+            },
+        }
+    }
+
+    fn estimate_heights(
+        &self,
+        key: TableRowHeightsKey,
+        window: &Window,
+    ) -> Arc<TableRowHeights> {
+        let row_count = self.table.children.len();
+        let col_count = self.columns.len();
+        let col_widths: Vec<f32> = if self
+            .columns
+            .iter()
+            .all(|column| (column.max - column.min).abs() < 0.01)
+        {
+            self.columns.iter().map(|column| column.min).collect()
+        } else {
+            let dividers = self.columns.iter().map(|c| c.divider).sum::<f32>() + TABLE_BORDER_PX;
+            let budget = (f32::from(key.width) - dividers).max(0.);
+            let mut widths: Vec<f32> = self.columns.iter().map(|c| c.min).collect();
+            let mut spare = (budget - widths.iter().sum::<f32>()).max(0.);
+            while spare > 0.5 {
+                let remaining: Vec<f32> = self
+                    .columns
+                    .iter()
+                    .zip(&widths)
+                    .map(|(c, &w)| (c.max - w).max(0.))
+                    .collect();
+                let open = remaining.iter().filter(|&&r| r > 0.).count();
+                if open == 0 {
+                    break;
+                }
+                let share = spare / open as f32;
+                let mut used = 0.;
+                let mut capped = false;
+                for (w, room) in widths.iter_mut().zip(&remaining) {
+                    if *room <= 0. {
+                        continue;
+                    }
+                    let add = share.min(*room);
+                    *w += add;
+                    used += add;
+                    capped |= share > add;
+                }
+                spare -= used;
+                if !capped {
+                    break;
+                }
+            }
+            widths
+        };
+        let pad_x = self
+            .compact_padding
+            .unwrap_or_else(|| table_cell_padding_x(&self.node_cx.style, key.rem_size));
+        let side_y = |length: Option<DefiniteLength>| match length {
+            Some(DefiniteLength::Absolute(length)) => f32::from(length.to_pixels(key.rem_size)),
+            _ => 7.0,
+        };
+        let cell_pad = &self.node_cx.style.table_cell().padding;
+        let head_pad = &self.node_cx.style.table_head().padding;
+        let body_pad_y = side_y(cell_pad.top) + side_y(cell_pad.bottom);
+        let head_pad_y =
+            side_y(head_pad.top.or(cell_pad.top)) + side_y(head_pad.bottom.or(cell_pad.bottom));
+        let body_fs = f32::from(key.text_styles.body.font_size.to_pixels(key.rem_size));
+        let body_lh = f32::from(
+            key.text_styles
+                .body
+                .line_height_in_pixels(key.rem_size)
+                .max(px(body_fs)),
+        );
+        let head_fs = f32::from(key.text_styles.head.font_size.to_pixels(key.rem_size));
+        let head_lh = f32::from(
+            key.text_styles
+                .head
+                .line_height_in_pixels(key.rem_size)
+                .max(px(head_fs)),
+        );
+        let _ = window;
+
+        let mut row_heights = Vec::with_capacity(row_count);
+        let mut row_measured = Vec::with_capacity(row_count);
+        let mut row_offsets = Vec::with_capacity(row_count + 1);
+        let mut row_cell_starts = Vec::with_capacity(row_count);
+        let mut total_height = Pixels::ZERO;
+        let mut cell_ordinal = 0usize;
+        row_offsets.push(Pixels::ZERO);
+        for row_ix in 0..row_count {
+            row_cell_starts.push(cell_ordinal);
+            let row = &self.table.children[row_ix];
+            let header_row = self.table.is_header_row(row_ix);
+            let mut max_cell_h = if header_row {
+                head_lh + head_pad_y
+            } else {
+                body_lh + body_pad_y
+            };
+            for (ix, cell) in row.children.iter().take(col_count).enumerate() {
+                let header = header_row || self.table.is_header_cell(row_ix, ix);
+                let (fs, lh, pad_y) = if header {
+                    (head_fs, head_lh, head_pad_y)
+                } else {
+                    (body_fs, body_lh, body_pad_y)
+                };
+                let inner_w = (col_widths[ix] - pad_x).max(fs * 2.0);
+                let code_spans: usize = cell
+                    .children
+                    .children
+                    .iter()
+                    .map(|node| {
+                        node.marks
+                            .iter()
+                            .filter(|(_, mark)| mark.code || mark.keyboard)
+                            .count()
+                    })
+                    .sum();
+                let text = cell.children.text();
+                let line_count = text.split('\n').count().max(1);
+                let code_extra_per_line = (code_spans as f32 * 0.65 * fs) / line_count as f32;
+                let mut lines = 0.0_f32;
+                for line in text.split('\n') {
+                    let mut ascii = 0usize;
+                    let mut non_ascii = 0usize;
+                    for ch in line.chars() {
+                        if ch.is_ascii() {
+                            ascii += 1;
+                        } else {
+                            non_ascii += 1;
+                        }
+                    }
+                    let est_w =
+                        ascii as f32 * 0.58 * fs + non_ascii as f32 * 1.02 * fs + code_extra_per_line;
+                    lines += (est_w / inner_w).ceil().max(1.0);
+                }
+                let cell_h = lines.max(1.0) * lh + pad_y;
+                max_cell_h = max_cell_h.max(cell_h);
+            }
+            let border_b = if row_ix + 1 < row_count { 1.0 } else { 0.0 };
+            let height = px(max_cell_h + border_b);
+            row_heights.push(height);
+            row_measured.push(false);
+            total_height += height;
+            row_offsets.push(total_height);
+            cell_ordinal += row.children.len().min(col_count);
+        }
+        let estimated = Arc::new(TableRowHeights {
+            key,
+            children: Arc::downgrade(&self.table.children),
+            requested_width: self.known_track_width,
+            row_heights,
+            row_measured,
+            row_offsets,
+            row_cell_starts,
+            total_height,
+        });
+        if let Ok(mut cache) = self.table.row_heights_cache.0.lock() {
+            *cache = Some(estimated.clone());
+        }
+        estimated
+    }
+
+    fn measure_row_height(
+        &self,
+        row_ix: usize,
+        row_count: usize,
+        cell_ordinal_start: usize,
+        total_w: f32,
+        radii: [Option<Pixels>; 4],
+        slack_style: &StyleRefinement,
+        available: gpui::Size<AvailableSpace>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Pixels {
+        let mut row_el = BlockNode::render_table_row(
+            &self.table,
+            row_ix,
+            row_count,
+            cell_ordinal_start,
+            &self.columns,
+            total_w,
+            radii,
+            slack_style,
+            self.compact_padding,
+            self.scroll.as_ref(),
+            &self.node_cx,
+            window,
+            cx,
+        );
+        row_el.layout_as_root(available, window, cx).height
+    }
+
+    fn commit_row_height_updates(
+        &self,
+        heights: &Arc<TableRowHeights>,
+        updates: Vec<(usize, Pixels)>,
+    ) -> (Arc<TableRowHeights>, bool) {
+        let old_total = heights.total_height;
+        let row_count = heights.row_heights.len();
+        let mut row_heights = heights.row_heights.clone();
+        let mut row_measured = heights.row_measured.clone();
+        for (row_ix, new_height) in updates {
+            row_heights[row_ix] = new_height;
+            row_measured[row_ix] = true;
+        }
+        let mut row_offsets = Vec::with_capacity(row_count + 1);
+        let mut total_height = Pixels::ZERO;
+        row_offsets.push(Pixels::ZERO);
+        for &h in &row_heights {
+            total_height += h;
+            row_offsets.push(total_height);
+        }
+        let updated = Arc::new(TableRowHeights {
+            key: heights.key.clone(),
+            children: heights.children.clone(),
+            requested_width: heights.requested_width,
+            row_heights,
+            row_measured,
+            row_offsets,
+            row_cell_starts: heights.row_cell_starts.clone(),
+            total_height,
+        });
+        if let Ok(mut cache) = self.table.row_heights_cache.0.lock() {
+            *cache = Some(updated.clone());
+        }
+        let total_changed = (total_height - old_total).abs() >= px(0.5);
+        (updated, total_changed)
+    }
+
+    fn slack_style(&self) -> StyleRefinement {
+        let style = &self.node_cx.style;
+        let mut slack_style = StyleRefinement::default();
+        slack_style.background = style.table_cell().background.clone();
+        slack_style.border_color = style.table_cell().border_color;
+        slack_style
+    }
+
+    fn row_for_y(row_offsets: &[Pixels], row_count: usize, rel_y: Pixels) -> Option<usize> {
+        if row_count == 0 || rel_y < Pixels::ZERO {
+            return None;
+        }
+        let idx = row_offsets[1..].partition_point(|&bottom| bottom <= rel_y);
+        (idx < row_count).then_some(idx)
+    }
+
+    fn has_reveal_in_row(&self, row_ix: usize, cell_ordinal_start: usize) -> bool {
+        let Some(row) = self.table.children.get(row_ix) else {
+            return false;
+        };
+        let mut ordinal = cell_ordinal_start;
+        for cell in row.children.iter().take(self.columns.len()) {
+            let fade_key = self
+                .table
+                .span
+                .map(|span| TextLeafKey::table_cell(span.start, ordinal))
+                .or(cell.children.html_text_key);
+            ordinal += 1;
+            if cell
+                .children
+                .text_reveal(&self.node_cx, fade_key, 0, cell.children.text_len())
+                .is_some()
+                || cell.children.anchor_reveal(&self.node_cx).is_some()
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+impl IntoElement for TableRowsElement {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for TableRowsElement {
+    type RequestLayoutState = TableRowsLayoutState;
+    type PrepaintState = TableRowsPrepaintState;
+
+    fn id(&self) -> Option<ElementId> {
+        Some(ElementId::Name("table-rows".into()))
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let text_style = window.text_style();
+        let rem_size = window.rem_size();
+        let scale_factor = window.scale_factor();
+        let mono_family = cx.theme().tokens.typography.mono.clone();
+        let text_styles = TableTextStyles::new(&self.node_cx.style, window);
+        let total_w = self
+            .columns
+            .iter()
+            .map(|column| column.max)
+            .sum::<f32>()
+            .max(1.);
+        let radii = BlockNode::table_row_corner_radii(&self.node_cx.style, window);
+        let slack_style = self.slack_style();
+        let cached_entry = self
+            .table
+            .row_heights_cache
+            .0
+            .lock()
+            .ok()
+            .and_then(|cache| {
+                cache
+                    .as_ref()
+                    .filter(|entry| {
+                        entry
+                            .children
+                            .upgrade()
+                            .is_some_and(|c| Arc::ptr_eq(&c, &self.table.children))
+                    })
+                    .cloned()
+            });
+        let cached = cached_entry.as_ref().filter(|entry| {
+            entry.requested_width == self.known_track_width && {
+                let candidate = self.key(
+                    entry.key.width,
+                    &text_styles,
+                    rem_size,
+                    scale_factor,
+                    &mono_family,
+                    window,
+                );
+                entry.key == candidate
+            }
+        });
+        let heights = if let Some(entry) = cached {
+            entry.clone()
+        } else {
+            let track_width = self
+                .known_track_width
+                .or_else(|| cached_entry.as_ref().map(|entry| entry.key.width))
+                .expect("virtualized table requires a known or cached track width");
+            let key = self.key(
+                track_width,
+                &text_styles,
+                rem_size,
+                scale_factor,
+                &mono_family,
+                window,
+            );
+            if let Some(entry) = cached_entry.filter(|entry| entry.key == key) {
+                entry
+            } else {
+                self.estimate_heights(key, window)
+            }
+        };
+        let mut style = Style::default();
+        style.size.width = relative(1.).into();
+        style.size.height = heights.total_height.into();
+        let layout_id = window.request_layout(style, None, cx);
+        (
+            layout_id,
+            TableRowsLayoutState {
+                heights,
+                total_w,
+                radii,
+                slack_style,
+                text_style,
+                rem_size,
+                scale_factor,
+                mono_family,
+            },
+        )
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let row_count = self.table.children.len();
+        if row_count == 0 {
+            return TableRowsPrepaintState { rows: Vec::new() };
+        }
+        if bounds.size.width > Pixels::ZERO
+            && (bounds.size.width - layout.heights.key.width).abs() >= px(0.5)
+        {
+            let text_styles = TableTextStyles::new(&self.node_cx.style, window);
+            let key = self.key(
+                bounds.size.width,
+                &text_styles,
+                layout.rem_size,
+                layout.scale_factor,
+                &layout.mono_family,
+                window,
+            );
+            layout.heights = self.estimate_heights(key, window);
+            window.defer(cx, |window, _| window.refresh());
+        }
+
+        let available = size(
+            AvailableSpace::Definite(bounds.size.width),
+            AvailableSpace::MinContent,
+        );
+        let mut reveal_rows = Vec::new();
+        if self.node_cx.reveal.is_some() {
+            for row_ix in 0..row_count {
+                if self.has_reveal_in_row(row_ix, layout.heights.row_cell_starts[row_ix]) {
+                    reveal_rows.push(row_ix);
+                }
+            }
+            if let Some(&max_reveal_row) = reveal_rows.iter().max() {
+                let mut prefix_updates = Vec::new();
+                let need_prefix = (0..=max_reveal_row).any(|r| !layout.heights.row_measured[r]);
+                if need_prefix {
+                    window.with_rem_size(Some(layout.rem_size), |window| {
+                        window.with_text_style(
+                            Some(layout.text_style.subtract(&Default::default())),
+                            |window| {
+                                for r in 0..=max_reveal_row {
+                                    if !layout.heights.row_measured[r] {
+                                        let h = self.measure_row_height(
+                                            r,
+                                            row_count,
+                                            layout.heights.row_cell_starts[r],
+                                            layout.total_w,
+                                            layout.radii,
+                                            &layout.slack_style,
+                                            available,
+                                            window,
+                                            cx,
+                                        );
+                                        prefix_updates.push((r, h));
+                                    }
+                                }
+                            },
+                        );
+                    });
+                    let (updated, total_changed) =
+                        self.commit_row_height_updates(&layout.heights, prefix_updates);
+                    layout.heights = updated;
+                    if total_changed {
+                        window.defer(cx, |window, _| window.refresh());
+                    }
+                }
+            }
+        }
+
+        let heights = &layout.heights;
+        let clip = window.content_mask().bounds;
+        let (first, last) = if clip.bottom() <= bounds.top() || clip.top() >= bounds.bottom() {
+            (0, 0)
+        } else {
+            let rel_top = (clip.top() - bounds.top()).max(Pixels::ZERO);
+            let rel_bottom = (clip.bottom() - bounds.top()).max(Pixels::ZERO);
+            let first = heights.row_offsets[1..]
+                .partition_point(|&bottom| bottom <= rel_top)
+                .min(row_count);
+            let last = heights.row_offsets[..row_count]
+                .partition_point(|&top| top < rel_bottom)
+                .min(row_count);
+            (first, last)
+        };
+
+        let mut extra_rows = reveal_rows;
+        if let Some(view) = GlobalState::global(cx).text_view_state() {
+            let state = view.read(cx);
+            if state.selection_adapter.table_cell_selection(cx).is_none()
+                && let Some((start, end)) = state.painted_selection_points(cx)
+            {
+                for y in [start.y, end.y] {
+                    if let Some(row_ix) =
+                        Self::row_for_y(&heights.row_offsets, row_count, y - bounds.top())
+                    {
+                        extra_rows.push(row_ix);
+                    }
+                }
+            }
+        }
+        extra_rows.sort_unstable();
+        extra_rows.dedup();
+
+        let mut height_updates: Vec<(usize, Pixels)> = Vec::new();
+        let mut rows = Vec::with_capacity(last.saturating_sub(first) + extra_rows.len());
+        window.with_rem_size(Some(layout.rem_size), |window| {
+            window.with_text_style(
+                Some(layout.text_style.subtract(&Default::default())),
+                |window| {
+                    for &row_ix in &extra_rows {
+                        if row_ix >= first {
+                            break;
+                        }
+                        let mut row_el = BlockNode::render_table_row(
+                            &self.table,
+                            row_ix,
+                            row_count,
+                            heights.row_cell_starts[row_ix],
+                            &self.columns,
+                            layout.total_w,
+                            layout.radii,
+                            &layout.slack_style,
+                            self.compact_padding,
+                            self.scroll.as_ref(),
+                            &self.node_cx,
+                            window,
+                            cx,
+                        );
+                        let measured = row_el.layout_as_root(available, window, cx);
+                        row_el.prepaint_at(
+                            point(bounds.left(), bounds.top() + heights.row_offsets[row_ix]),
+                            window,
+                            cx,
+                        );
+                        if !heights.row_measured[row_ix]
+                            || (measured.height - heights.row_heights[row_ix]).abs() >= px(0.5)
+                        {
+                            height_updates.push((row_ix, measured.height));
+                        }
+                        rows.push((row_ix, row_el));
+                    }
+
+                    let mut contiguous_end = first;
+                    if first < row_count
+                        && (first < last || bounds.top() + heights.row_offsets[first] < clip.bottom())
+                    {
+                        let mut row_ix = first;
+                        let mut y = bounds.top() + heights.row_offsets[first];
+                        while row_ix < row_count && (row_ix < last || y < clip.bottom()) {
+                            let mut row_el = BlockNode::render_table_row(
+                                &self.table,
+                                row_ix,
+                                row_count,
+                                heights.row_cell_starts[row_ix],
+                                &self.columns,
+                                layout.total_w,
+                                layout.radii,
+                                &layout.slack_style,
+                                self.compact_padding,
+                                self.scroll.as_ref(),
+                                &self.node_cx,
+                                window,
+                                cx,
+                            );
+                            let measured = row_el.layout_as_root(available, window, cx);
+                            row_el.prepaint_at(point(bounds.left(), y), window, cx);
+                            if !heights.row_measured[row_ix]
+                                || (measured.height - heights.row_heights[row_ix]).abs() >= px(0.5)
+                            {
+                                height_updates.push((row_ix, measured.height));
+                            }
+                            y += measured.height;
+                            rows.push((row_ix, row_el));
+                            row_ix += 1;
+                        }
+                        contiguous_end = row_ix;
+                    }
+
+                    for &row_ix in &extra_rows {
+                        if row_ix < contiguous_end {
+                            continue;
+                        }
+                        let mut row_el = BlockNode::render_table_row(
+                            &self.table,
+                            row_ix,
+                            row_count,
+                            heights.row_cell_starts[row_ix],
+                            &self.columns,
+                            layout.total_w,
+                            layout.radii,
+                            &layout.slack_style,
+                            self.compact_padding,
+                            self.scroll.as_ref(),
+                            &self.node_cx,
+                            window,
+                            cx,
+                        );
+                        let measured = row_el.layout_as_root(available, window, cx);
+                        row_el.prepaint_at(
+                            point(bounds.left(), bounds.top() + heights.row_offsets[row_ix]),
+                            window,
+                            cx,
+                        );
+                        if !heights.row_measured[row_ix]
+                            || (measured.height - heights.row_heights[row_ix]).abs() >= px(0.5)
+                        {
+                            height_updates.push((row_ix, measured.height));
+                        }
+                        rows.push((row_ix, row_el));
+                    }
+                },
+            );
+        });
+        rows.sort_by_key(|(ix, _)| *ix);
+        if !height_updates.is_empty() {
+            let (updated, total_changed) =
+                self.commit_row_height_updates(&layout.heights, height_updates);
+            layout.heights = updated;
+            if total_changed {
+                window.defer(cx, |window, _| window.refresh());
+            }
+        }
+        TableRowsPrepaintState { rows }
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(view) = GlobalState::global(cx).text_view_state() {
+            let state = view.read(cx);
+            if state.selection_adapter.table_cell_selection(cx).is_none()
+                && let Some((start, end)) = state.painted_selection_points(cx)
+            {
+                let sel_min_y = start.y.min(end.y);
+                let sel_max_y = start.y.max(end.y);
+                let row_offsets = &layout.heights.row_offsets;
+                for (row_ix, row) in self.table.children.iter().enumerate() {
+                    if prepaint
+                        .rows
+                        .binary_search_by_key(&row_ix, |(ix, _)| *ix)
+                        .is_ok()
+                    {
+                        continue;
+                    }
+                    let row_top = bounds.top() + row_offsets[row_ix];
+                    let row_bottom = bounds.top() + row_offsets[row_ix + 1];
+                    if row_top >= sel_min_y && row_bottom <= sel_max_y {
+                        for cell in &row.children {
+                            cell.children.set_full_selection();
+                        }
+                    } else {
+                        for cell in &row.children {
+                            cell.children.clear_selection();
+                        }
+                    }
+                }
+            }
+        }
+        window.with_rem_size(Some(layout.rem_size), |window| {
+            window.with_text_style(
+                Some(layout.text_style.subtract(&Default::default())),
+                |window| {
+                    for (_, row_el) in &mut prepaint.rows {
+                        row_el.paint(window, cx);
+                    }
+                },
+            );
+        });
+    }
+}
+
 /// Observe the plugin's own bounds without changing its layout or listeners.
 struct CustomBlockElement {
     content: AnyElement,
@@ -529,7 +1260,10 @@ impl BlockNode {
                 assign(paragraph, ordinal);
             }
             Self::Table(table) => {
-                for cell in table.children.iter_mut().flat_map(|row| &mut row.children) {
+                for cell in Arc::make_mut(&mut table.children)
+                    .iter_mut()
+                    .flat_map(|row| &mut row.children)
+                {
                     assign(&mut cell.children, ordinal);
                 }
             }
@@ -554,8 +1288,7 @@ impl BlockNode {
                 ..
             } => paragraph,
             Self::Table(table) => {
-                let Some(cell) = table
-                    .children
+                let Some(cell) = Arc::make_mut(&mut table.children)
                     .iter_mut()
                     .find_map(|row| row.children.first_mut())
                 else {
@@ -660,7 +1393,7 @@ impl BlockNode {
             BlockNode::Paragraph(paragraph) => styles = paragraph.selection_styles(),
             BlockNode::Heading { children, .. } => styles = children.selection_styles(),
             BlockNode::Table(table) => {
-                for row in &table.children {
+                for row in table.children.iter() {
                     for cell in &row.children {
                         styles.merge(cell.children.selection_styles());
                     }
@@ -701,7 +1434,7 @@ impl BlockNode {
             BlockNode::Paragraph(paragraph) => selected = paragraph.selected_source_range(),
             BlockNode::Heading { children, .. } => selected = children.selected_source_range(),
             BlockNode::Table(table) => {
-                for row in &table.children {
+                for row in table.children.iter() {
                     for cell in &row.children {
                         selected.merge(cell.children.selected_source_range());
                     }
@@ -2291,19 +3024,55 @@ impl Paragraph {
             state.selection = None;
         }
     }
+
+    pub(super) fn set_full_selection(&self) {
+        self.clear_selection();
+        let mut text = String::new();
+        for c in &self.children {
+            if c.custom.is_some() {
+                if !text.is_empty() {
+                    let len = text.len();
+                    if let Ok(mut state) = c.state.lock() {
+                        state.set_text(std::mem::take(&mut text).into());
+                        state.selection = Some(crate::input::Selection::new(0, len));
+                    }
+                }
+                if let Ok(mut selected) = c.custom_selection.lock() {
+                    *selected = true;
+                }
+                continue;
+            }
+            text.push_str(&c.text);
+            if c.image.is_some() && !text.is_empty() {
+                let len = text.len();
+                if let Ok(mut state) = c.state.lock() {
+                    state.set_text(std::mem::take(&mut text).into());
+                    state.selection = Some(crate::input::Selection::new(0, len));
+                }
+            }
+        }
+        if !text.is_empty() {
+            let len = text.len();
+            if let Ok(mut state) = self.state.lock() {
+                state.set_text(text.into());
+                state.selection = Some(crate::input::Selection::new(0, len));
+            }
+        }
+    }
 }
 
 /// A table: rows of cell paragraphs and per-column alignment.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Table {
-    pub(crate) children: Vec<TableRow>,
+    pub(crate) children: Arc<Vec<TableRow>>,
     pub(crate) column_aligns: Vec<ColumnumnAlign>,
     pub(crate) span: Option<Span>,
-    pub(crate) html_rows: Option<Vec<HtmlTableRow>>,
+    pub(crate) html_rows: Option<Arc<Vec<HtmlTableRow>>>,
     /// The [`TableData`] handed to the `table_actions` hook, kept between
     /// frames; see [`Table::cached_table_data`].
     pub(crate) table_data_cache: TableDataCache,
     pub(crate) column_widths_cache: TableColumnWidthsCache,
+    pub(crate) row_heights_cache: TableRowHeightsCache,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2380,6 +3149,63 @@ impl std::fmt::Debug for TableColumnWidthsCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("TableColumnWidthsCache")
     }
+}
+
+/// Cached per-row heights for virtualized tables. Survives clones of an
+/// unchanged parsed table; entries are guarded by a `Weak` pointer to
+/// `Table::children` so mutated tables never read stale heights.
+#[derive(Default)]
+pub(crate) struct TableRowHeightsCache(Arc<Mutex<Option<Arc<TableRowHeights>>>>);
+
+impl Clone for TableRowHeightsCache {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl PartialEq for TableRowHeightsCache {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for TableRowHeightsCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TableRowHeightsCache")
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct TableRowHeightsKey {
+    text_system: usize,
+    width: Pixels,
+    columns: Vec<(f32, f32, f32)>,
+    compact_padding: Option<f32>,
+    text_styles: TableTextStyles,
+    rem_size: Pixels,
+    scale_factor: f32,
+    mono_family: SharedString,
+    inline_code: HighlightStyle,
+    table_cell_padding: EdgesRefinement<DefiniteLength>,
+    table_cell_borders: EdgesRefinement<AbsoluteLength>,
+    table_head_padding: EdgesRefinement<DefiniteLength>,
+    table_head_borders: EdgesRefinement<AbsoluteLength>,
+    prose_suffix_id: Option<usize>,
+    inline_layout_generation: u64,
+}
+
+struct TableRowHeights {
+    key: TableRowHeightsKey,
+    children: std::sync::Weak<Vec<TableRow>>,
+    requested_width: Option<Pixels>,
+    row_heights: Vec<Pixels>,
+    /// Whether each entry in `row_heights` has been laid out exactly rather than estimated.
+    row_measured: Vec<bool>,
+    /// Prefix sums of `row_heights` (len = `row_count + 1`).
+    row_offsets: Vec<Pixels>,
+    /// Starting `TextLeafKey` cell ordinal for each row (len = `row_count`).
+    row_cell_starts: Vec<usize>,
+    total_height: Pixels,
 }
 
 fn text_system_id(window: &Window) -> usize {
@@ -2470,21 +3296,30 @@ impl Table {
     /// A table of `rows` (one paragraph per cell) with the column alignments.
     pub fn new(rows: Vec<Vec<Paragraph>>, column_aligns: Vec<ColumnumnAlign>) -> Self {
         Self {
-            children: rows
-                .into_iter()
-                .map(|row| TableRow {
-                    children: row
-                        .into_iter()
-                        .map(|children| TableCell {
-                            children,
-                            width: None,
-                        })
-                        .collect(),
-                })
-                .collect(),
+            children: Arc::new(
+                rows.into_iter()
+                    .map(|row| TableRow {
+                        children: row
+                            .into_iter()
+                            .map(|children| TableCell {
+                                children,
+                                width: None,
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+            ),
             column_aligns,
             ..Default::default()
         }
+    }
+
+    fn cached_row_heights_width(&self) -> Option<Pixels> {
+        self.row_heights_cache
+            .0
+            .lock()
+            .ok()
+            .and_then(|cache| cache.as_ref().map(|entry| entry.key.width))
     }
 
     /// The rows, each an iterator over its cells' paragraphs.
@@ -3183,6 +4018,9 @@ pub(crate) struct NodeContext {
     /// The font size the text view inherits this frame, or zero when not
     /// resolved; read it through `body_font_size`.
     pub(crate) body_font_size: Pixels,
+    /// Monotonic counter bumped when inline resources (images/diagrams) finish
+    /// loading, invalidating caches that depend on resource-backed cells.
+    pub(crate) inline_layout_generation: u64,
 }
 
 impl NodeContext {
@@ -3865,6 +4703,7 @@ fn slice_backgrounds(
 }
 
 /// A table column's cell widths for layout, excluding the divider after it.
+#[derive(Clone, Copy)]
 struct TableColumn {
     /// The width that fits the content on its widest line.
     max: f32,
@@ -3877,6 +4716,7 @@ struct MeasuredTableColumns {
     widths: Vec<f32>,
     fixed: Vec<f32>,
     demands: Vec<f32>,
+    has_custom_cells: bool,
 }
 
 enum FittedTable {
@@ -4085,11 +4925,99 @@ fn measure_table_columns(
         widths: col_w,
         fixed,
         demands,
+        has_custom_cells: !measured.custom_cells.is_empty(),
     }
 }
 
-// The first measurement still visits all ordinary cells. This cache avoids
-// repeating that work; it is not a budget for the initial table layout.
+fn measure_table_cell_width(
+    cell: &TableCell,
+    text_style: &gpui::TextStyle,
+    font_size: Pixels,
+    node_cx: &NodeContext,
+    window: &mut Window,
+    cx: &mut App,
+) -> (f32, f32) {
+    let text = cell.children.text();
+    let highlights = cell.children.inline_highlights(node_cx, cx);
+    let mut w = 0.0_f32;
+    let mut total = 0.;
+    let mut line_start = 0;
+    let list_number_width = cell.children.table_list.then(|| {
+        text.lines()
+            .filter_map(|line| {
+                let line = line.trim_start();
+                let (end, _) = super::utils::table_list_prefix(line)?;
+                let runs = text_runs(end, text_style, &[]);
+                Some(
+                    window
+                        .text_system()
+                        .layout_line(&line[..end], font_size, &runs, None)
+                        .width,
+                )
+            })
+            .max()
+            .unwrap_or_default()
+    });
+    for line in text.split('\n') {
+        let start = line_start + (line.len() - line.trim_start().len());
+        let line_end = line_start + line.len();
+        line_start = line_end + 1;
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let end = start + line.len();
+        let line_highlights = highlights
+            .iter()
+            .filter_map(|(range, highlight)| {
+                let clipped = range.start.max(start)..range.end.min(end);
+                (clipped.start < clipped.end).then(|| {
+                    (
+                        clipped.start - start..clipped.end - start,
+                        highlight.clone(),
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut line_w = gpui::Pixels::ZERO;
+        for (range, scale) in
+            text_size_ranges(line.len(), &line_highlights, font_size, window.rem_size())
+        {
+            let highlights = slice_ranges(
+                &line_highlights,
+                range.start,
+                range.end,
+                |range, highlight| (range, highlight.clone()),
+            );
+            let insets = code_insets(&highlights, font_size * scale, window.rem_size());
+            line_w += insets.left + insets.right;
+            let runs = text_runs(range.len(), text_style, &highlights);
+            line_w += window
+                .text_system()
+                .layout_line(&line[range], font_size * scale, &runs, None)
+                .width;
+        }
+        if let Some(gutter) = list_number_width
+            && let Some((_, body_start)) = super::utils::table_list_prefix(line)
+        {
+            let runs = text_runs(body_start, text_style, &[]);
+            let prefix_width = window
+                .text_system()
+                .layout_line(&line[..body_start], font_size, &runs, None)
+                .width;
+            line_w += gutter + font_size * 0.3 - prefix_width;
+        }
+        w = w.max(f32::from(line_w));
+        total += f32::from(line_w);
+    }
+    (w, total)
+}
+
+// For small tables we measure every cell directly. For large tables (>
+// TABLE_VIRTUALIZE_MIN_ROWS), we rank cells per column by estimated width and
+// prune any cell whose conservative upper bound cannot exceed the running
+// maximum line width or total demand, avoiding unnecessary shaping on initial
+// appearance while preserving exact column widths.
 fn measure_table_text_columns(
     table: &Table,
     col_count: usize,
@@ -4101,12 +5029,74 @@ fn measure_table_text_columns(
     let mut col_w = vec![CELL_MIN_PX; col_count];
     let mut demands = vec![0_f32; col_count];
     let mut custom_cells = Vec::new();
+    let rem_size = window.rem_size();
+
+    if table.children.len() <= TABLE_VIRTUALIZE_MIN_ROWS {
+        for (row_ix, row) in table.children.iter().enumerate() {
+            let header_row = table.is_header_row(row_ix);
+            for (ix, cell) in row.children.iter().enumerate() {
+                let text_style = text_styles.cell(header_row || table.is_header_cell(row_ix, ix));
+                let font_size = text_style.font_size.to_pixels(rem_size);
+                let Some(slot) = col_w.get_mut(ix) else {
+                    continue;
+                };
+                if cell
+                    .children
+                    .children
+                    .iter()
+                    .any(|node| node.custom.is_some() || node.image.is_some())
+                {
+                    custom_cells.push((row_ix, ix));
+                    continue;
+                }
+                let (w, total) =
+                    measure_table_cell_width(cell, text_style, font_size, node_cx, window, cx);
+                // Border-box widths, so the padding and border the cell draws
+                // must leave the measured text its full width.
+                let border = if ix + 1 < col_count {
+                    CELL_BORDER_PX
+                } else {
+                    0.
+                };
+                *slot = slot.max(w + CELL_PAD_PX + border);
+                demands[ix] = demands[ix].max(total);
+            }
+        }
+        return (col_w, demands, custom_cells);
+    }
+
     for (row_ix, row) in table.children.iter().enumerate() {
-        let header_row = table.is_header_row(row_ix);
-        for (ix, cell) in row.children.iter().enumerate() {
-            let text_style = text_styles.cell(header_row || table.is_header_cell(row_ix, ix));
-            let font_size = text_style.font_size.to_pixels(window.rem_size());
-            let Some(slot) = col_w.get_mut(ix) else {
+        for (ix, cell) in row.children.iter().take(col_count).enumerate() {
+            if cell
+                .children
+                .children
+                .iter()
+                .any(|node| node.custom.is_some() || node.image.is_some())
+            {
+                custom_cells.push((row_ix, ix));
+            }
+        }
+    }
+
+    let body_fs_px = text_styles.body.font_size.to_pixels(rem_size);
+    let head_fs_px = text_styles.head.font_size.to_pixels(rem_size);
+    let max_body_or_head_fs = body_fs_px.max(head_fs_px);
+    let code_highlight = InlineHighlight {
+        font_size_scale: Some(0.875),
+        code_style: Some(node_cx.style.inline_code_style().clone()),
+        ..Default::default()
+    };
+    let code_font_size = code_highlight.font_size(max_body_or_head_fs, rem_size);
+    let code_insets = code_highlight.code_insets(code_font_size, rem_size);
+    let code_inset_x = f32::from(code_insets.left + code_insets.right)
+        .max(f32::from(max_body_or_head_fs) * 1.5);
+    let code_fs_f32 = f32::from(code_font_size);
+
+    let mut candidates = Vec::with_capacity(table.children.len());
+    for ix in 0..col_count {
+        candidates.clear();
+        for (row_ix, row) in table.children.iter().enumerate() {
+            let Some(cell) = row.children.get(ix) else {
                 continue;
             };
             if cell
@@ -4115,93 +5105,87 @@ fn measure_table_text_columns(
                 .iter()
                 .any(|node| node.custom.is_some() || node.image.is_some())
             {
-                custom_cells.push((row_ix, ix));
                 continue;
             }
+            let header = table.is_header_row(row_ix) || table.is_header_cell(row_ix, ix);
+            let font_size = f32::from(text_styles.cell(header).font_size.to_pixels(rem_size));
+            let max_glyph_fs = font_size.max(code_fs_f32);
+            let code_spans: usize = cell
+                .children
+                .children
+                .iter()
+                .map(|node| {
+                    node.marks
+                        .iter()
+                        .filter(|(_, mark)| mark.code || mark.keyboard)
+                        .map(|(range, _)| {
+                            let hi = range.end.min(node.text.len());
+                            let lo = range.start.min(hi);
+                            1 + node.text[lo..hi].matches('\n').count()
+                        })
+                        .sum::<usize>()
+                })
+                .sum();
             let text = cell.children.text();
-            let highlights = cell.children.inline_highlights(node_cx, cx);
-            let mut w = 0.0_f32;
-            let mut total = 0.;
-            let mut line_start = 0;
-            let list_number_width = cell.children.table_list.then(|| {
-                text.lines()
-                    .filter_map(|line| {
-                        let line = line.trim_start();
-                        let (end, _) = super::utils::table_list_prefix(line)?;
-                        let runs = text_runs(end, text_style, &[]);
-                        Some(
-                            window
-                                .text_system()
-                                .layout_line(&line[..end], font_size, &runs, None)
-                                .width,
-                        )
-                    })
-                    .max()
-                    .unwrap_or_default()
-            });
+            let mut est_total = 0.0_f32;
+            let mut ub_max_line = 0.0_f32;
+            let mut ub_total = 0.0_f32;
             for line in text.split('\n') {
-                let start = line_start + (line.len() - line.trim_start().len());
-                let line_end = line_start + line.len();
-                line_start = line_end + 1;
                 let line = line.trim();
                 if line.is_empty() {
                     continue;
                 }
-                let end = start + line.len();
-                let line_highlights = highlights
-                    .iter()
-                    .filter_map(|(range, highlight)| {
-                        let clipped = range.start.max(start)..range.end.min(end);
-                        (clipped.start < clipped.end).then(|| {
-                            (
-                                clipped.start - start..clipped.end - start,
-                                highlight.clone(),
-                            )
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                let mut line_w = gpui::Pixels::ZERO;
-                for (range, scale) in
-                    text_size_ranges(line.len(), &line_highlights, font_size, window.rem_size())
-                {
-                    let highlights = slice_ranges(
-                        &line_highlights,
-                        range.start,
-                        range.end,
-                        |range, highlight| (range, highlight.clone()),
-                    );
-                    let insets = code_insets(&highlights, font_size * scale, window.rem_size());
-                    line_w += insets.left + insets.right;
-                    let runs = text_runs(range.len(), text_style, &highlights);
-                    line_w += window
-                        .text_system()
-                        .layout_line(&line[range], font_size * scale, &runs, None)
-                        .width;
+                let mut ascii = 0usize;
+                let mut non_ascii = 0usize;
+                for ch in line.chars() {
+                    if ch.is_ascii() {
+                        ascii += 1;
+                    } else {
+                        non_ascii += 1;
+                    }
                 }
-                if let Some(gutter) = list_number_width
-                    && let Some((_, body_start)) = super::utils::table_list_prefix(line)
-                {
-                    let runs = text_runs(body_start, text_style, &[]);
-                    let prefix_width = window
-                        .text_system()
-                        .layout_line(&line[..body_start], font_size, &runs, None)
-                        .width;
-                    line_w += gutter + font_size * 0.3 - prefix_width;
+                let est_line = ascii as f32 * 0.62 * font_size + non_ascii as f32 * 1.02 * font_size;
+                let mut ub_line =
+                    ascii as f32 * 1.25 * max_glyph_fs + non_ascii as f32 * 2.1 * max_glyph_fs;
+                if cell.children.table_list {
+                    ub_line += font_size * 4.0;
                 }
-                w = w.max(f32::from(line_w));
-                total += f32::from(line_w);
+                est_total += est_line;
+                ub_max_line = ub_max_line.max(ub_line);
+                ub_total += ub_line;
             }
-            // Border-box widths, so the padding and border the cell draws
-            // must leave the measured text its full width.
-            let border = if ix + 1 < col_count {
-                CELL_BORDER_PX
-            } else {
-                0.
-            };
-            *slot = slot.max(w + CELL_PAD_PX + border);
-            demands[ix] = demands[ix].max(total);
+            let inset_bonus = code_spans as f32 * code_inset_x;
+            est_total += inset_bonus;
+            ub_max_line += inset_bonus;
+            ub_total += inset_bonus;
+            candidates.push((row_ix, est_total, ub_max_line, ub_total));
         }
+        candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+        let mut max_w = 0.0_f32;
+        let mut max_demand = 0.0_f32;
+        for &(row_ix, _, ub_max_line, ub_total) in &candidates {
+            if ub_max_line <= max_w && ub_total <= max_demand {
+                continue;
+            }
+            let cell = &table.children[row_ix].children[ix];
+            let header = table.is_header_row(row_ix) || table.is_header_cell(row_ix, ix);
+            let text_style = text_styles.cell(header);
+            let font_size = text_style.font_size.to_pixels(rem_size);
+            let (w, total) =
+                measure_table_cell_width(cell, text_style, font_size, node_cx, window, cx);
+            max_w = max_w.max(w);
+            max_demand = max_demand.max(total);
+        }
+        let border = if ix + 1 < col_count {
+            CELL_BORDER_PX
+        } else {
+            0.
+        };
+        col_w[ix] = col_w[ix].max(max_w + CELL_PAD_PX + border);
+        demands[ix] = demands[ix].max(max_demand);
     }
+
     (col_w, demands, custom_cells)
 }
 
@@ -4844,15 +5828,11 @@ impl BlockNode {
             Some(FittedTable::Grid { padding, .. }) if padding < cell_padding => Some(padding),
             _ => None,
         };
-        let rows = Self::render_table_rows(
-            table,
-            &columns,
-            padding,
-            scroll_handle.as_ref(),
-            node_cx,
-            window,
-            cx,
-        );
+        let rows_are_virtualized = table.children.len() > TABLE_VIRTUALIZE_MIN_ROWS
+            && super::editor_seam::current().is_none()
+            && GlobalState::global(cx)
+                .text_view_state()
+                .is_none_or(|view| view.read(cx).max_lines.is_none());
         let mut frame = StyleRefinement::default()
             .text_size(text_size)
             .bg(style
@@ -4864,43 +5844,102 @@ impl BlockNode {
         if !scroll {
             frame.overflow.x = Some(Overflow::Hidden);
         }
-        let body = if let Some(scroll_handle) = scroll_handle {
-            let min_total_w = columns
-                .iter()
-                .map(|column| column.min + column.divider)
-                .sum::<f32>()
-                + TABLE_BORDER_PX;
-            // Scroll viewport owns the visible frame, including any
-            // caller-provided radius. Keeping the border here makes the
-            // rounded frame stable while the wider row track moves below it.
-            //
-            // `horizontal_scroll_area` clips with `overflow_hidden` and
-            // delegates the wheel to a sibling `ScrollableMask`, so the
-            // gesture is locked to its starting axis and a horizontal swipe
-            // is consumed before an ancestor scroller (`gpui::list` under
-            // `TextView::scrollable`) can take its vertical component.
-            horizontal_scroll_area(
-                block_element_id("table", table.span, options.ix),
-                &scroll_handle,
-                &frame,
-                // Row track sized to `max(viewport, column floors)`:
-                // `min_w_full` fills the frame while the columns can still
-                // shrink-to-fit (their text wrapping), the definite
-                // `w(min_total_w)` keeps the floors once they are reached,
-                // letting the track exceed the viewport and scroll.
-                div().min_w_full().w(px(min_total_w)).children(rows),
-            )
-            .into_any_element()
+        let side_padding = |length: Option<DefiniteLength>| match length {
+            Some(DefiniteLength::Absolute(length)) => length.to_pixels(rem_size),
+            _ => px(0.),
+        };
+        let side_border = |length: Option<AbsoluteLength>| match length {
+            Some(length) => length.to_pixels(rem_size),
+            _ => px(0.),
+        };
+        let frame_inset_x = side_padding(frame.padding.left)
+            + side_padding(frame.padding.right)
+            + side_border(frame.border_widths.left)
+            + side_border(frame.border_widths.right);
+        let min_total_w = columns
+            .iter()
+            .map(|column| column.min + column.divider)
+            .sum::<f32>()
+            + TABLE_BORDER_PX;
+        let known_track_width = if scroll {
+            options
+                .table_width
+                .map(|w| px(min_total_w).max((w - frame_inset_x).max(px(0.))))
         } else {
-            div()
-                // Scopes the row ids to this table, as the scroll area's id
-                // does, so rows of two tables never share hover state.
-                .id(block_element_id("table", table.span, options.ix))
-                .w_full()
-                .overflow_hidden()
-                .refine_style(&frame)
-                .children(rows)
+            options.table_width.map(|w| (w - frame_inset_x).max(px(0.)))
+        };
+        let use_virtualized = rows_are_virtualized
+            && (known_track_width.is_some() || table.cached_row_heights_width().is_some());
+        let body = if use_virtualized {
+            let rows_el = TableRowsElement {
+                table: table.clone(),
+                columns,
+                compact_padding: padding,
+                scroll: scroll_handle.clone(),
+                node_cx: node_cx.clone(),
+                known_track_width,
+                has_custom_cells: measured.has_custom_cells,
+            };
+            if let Some(scroll_handle) = scroll_handle {
+                horizontal_scroll_area(
+                    block_element_id("table", table.span, options.ix),
+                    &scroll_handle,
+                    &frame,
+                    div().min_w_full().w(px(min_total_w)).child(rows_el),
+                )
                 .into_any_element()
+            } else {
+                div()
+                    .id(block_element_id("table", table.span, options.ix))
+                    .w_full()
+                    .overflow_hidden()
+                    .refine_style(&frame)
+                    .child(rows_el)
+                    .into_any_element()
+            }
+        } else {
+            let rows = Self::render_table_rows(
+                table,
+                &columns,
+                padding,
+                scroll_handle.as_ref(),
+                node_cx,
+                window,
+                cx,
+            );
+            if let Some(scroll_handle) = scroll_handle {
+                // Scroll viewport owns the visible frame, including any
+                // caller-provided radius. Keeping the border here makes the
+                // rounded frame stable while the wider row track moves below it.
+                //
+                // `horizontal_scroll_area` clips with `overflow_hidden` and
+                // delegates the wheel to a sibling `ScrollableMask`, so the
+                // gesture is locked to its starting axis and a horizontal swipe
+                // is consumed before an ancestor scroller (`gpui::list` under
+                // `TextView::scrollable`) can take its vertical component.
+                horizontal_scroll_area(
+                    block_element_id("table", table.span, options.ix),
+                    &scroll_handle,
+                    &frame,
+                    // Row track sized to `max(viewport, column floors)`:
+                    // `min_w_full` fills the frame while the columns can still
+                    // shrink-to-fit (their text wrapping), the definite
+                    // `w(min_total_w)` keeps the floors once they are reached,
+                    // letting the track exceed the viewport and scroll.
+                    div().min_w_full().w(px(min_total_w)).children(rows),
+                )
+                .into_any_element()
+            } else {
+                div()
+                    // Scopes the row ids to this table, as the scroll area's id
+                    // does, so rows of two tables never share hover state.
+                    .id(block_element_id("table", table.span, options.ix))
+                    .w_full()
+                    .overflow_hidden()
+                    .refine_style(&frame)
+                    .children(rows)
+                    .into_any_element()
+            }
         };
 
         div()
@@ -4991,15 +6030,24 @@ impl BlockNode {
     ///
     /// A row with fewer cells than the table keeps empty cells in their
     /// place, so its columns line up with the other rows.
-    fn render_table_rows(
+    fn render_table_row(
         table: &Table,
+        row_ix: usize,
+        row_count: usize,
+        cell_ordinal_start: usize,
         columns: &[TableColumn],
+        total_w: f32,
+        radii: [Option<Pixels>; 4],
+        slack_style: &StyleRefinement,
         compact_padding: Option<f32>,
         scroll: Option<&ScrollHandle>,
         node_cx: &NodeContext,
         window: &mut Window,
         cx: &mut App,
-    ) -> Vec<AnyElement> {
+    ) -> AnyElement {
+        #[cfg(test)]
+        TABLE_ROW_RENDERS.with(|count| count.set(count.get() + 1));
+
         // The slack's share of the frame while any cell is still growing is
         // `SLACK_GROW / (cells * CELL_GROW)`, a negligible fraction of a
         // pixel. The slack factors still add up to `SLACK_GROW`: flex layout
@@ -5010,110 +6058,143 @@ impl BlockNode {
 
         let style = &node_cx.style;
         let col_count = columns.len();
-        let total_w = columns.iter().map(|column| column.max).sum::<f32>().max(1.);
-        // The slack is part of the column, so it carries the cell's fill and
-        // the column divider in the cell's border color.
-        let mut slack_style = StyleRefinement::default();
-        slack_style.background = style.table_cell().background.clone();
-        slack_style.border_color = style.table_cell().border_color;
         let slack = |grow: f32| {
             div()
                 .flex_basis(px(0.))
                 .flex_grow(grow)
                 .flex_shrink(0.)
                 .border_color(style.border())
-                .refine_style(&slack_style)
+                .refine_style(slack_style)
         };
+
+        let row = &table.children[row_ix];
+        let header_row = table.is_header_row(row_ix);
+        let mut cell_ordinal = cell_ordinal_start;
+        let mut cells = Vec::with_capacity(col_count * 2);
+        for (ix, column) in columns.iter().enumerate() {
+            let is_last_col = ix + 1 == col_count;
+            let align = table.column_align(ix);
+            let header_cell = !header_row && table.is_header_cell(row_ix, ix);
+            let cell = row.children.get(ix);
+            let content = cell.map(|cell| {
+                let fade_key = table
+                    .span
+                    .map(|span| TextLeafKey::table_cell(span.start, cell_ordinal))
+                    .or(cell.children.html_text_key);
+                cell_ordinal += 1;
+                cell.children.render(fade_key, node_cx, window, cx)
+            });
+
+            let suffix = cell.and_then(|cell| {
+                node_cx
+                    .markdown_extensions
+                    .render_prose_suffix(cell.children.span, window, cx)
+            });
+            let grow = SLACK_GROW * column.max / total_w;
+            let (lead, trail) = match align {
+                ColumnumnAlign::None | ColumnumnAlign::Left => (0., grow),
+                ColumnumnAlign::Center => (grow / 2., grow / 2.),
+                ColumnumnAlign::Right => (grow, 0.),
+            };
+            if lead > 0. {
+                cells.push(slack(lead).into_any_element());
+            }
+            let reveal_scroll = scroll
+                .filter(|_| cell.is_some_and(|cell| cell.children.anchor_reveal(node_cx).is_some()))
+                .cloned();
+            let is_fixed_width = (column.max - column.min).abs() < 0.01;
+            let cell_div = if is_fixed_width {
+                div().w(px(column.min)).flex_shrink_0()
+            } else {
+                div()
+                    .flex_basis(px(0.))
+                    .flex_grow(CELL_GROW)
+                    .min_w(px(column.min))
+                    .max_w(px(column.max))
+            };
+            cells.push(
+                TableCellElement(
+                    cell_div
+                        .overflow_hidden()
+                        // Align the content box within the cell's slack.
+                        .when(align == ColumnumnAlign::Center, |this| {
+                            this.flex().flex_col().items_center()
+                        })
+                        .when(align == ColumnumnAlign::Right, |this| {
+                            this.flex().flex_col().items_end()
+                        })
+                        .px_3()
+                        .py(px(7.))
+                        .when(header_cell, |this| {
+                            this.text_color(style.foreground())
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .refine_style(&StyleRefinement {
+                                    text: style.table_head().text.clone(),
+                                    ..Default::default()
+                                })
+                        })
+                        .refine_style(&style.table_cell())
+                        .when_some(compact_padding, |this, padding| this.px(px(padding / 2.)))
+                        .children(content)
+                        .children(suffix)
+                        .into_any_element(),
+                    reveal_scroll,
+                )
+                .into_any_element(),
+            );
+            if trail > 0. || !is_last_col {
+                cells.push(
+                    slack(trail)
+                        .when(!is_last_col, |this| this.border_r_1())
+                        .into_any_element(),
+                );
+            }
+        }
+        Self::table_row(row_ix, row_count, header_row, radii, style)
+            .flex()
+            .flex_row()
+            .children(cells)
+            .into_any_element()
+    }
+
+    fn render_table_rows(
+        table: &Table,
+        columns: &[TableColumn],
+        compact_padding: Option<f32>,
+        scroll: Option<&ScrollHandle>,
+        node_cx: &NodeContext,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Vec<AnyElement> {
+        let style = &node_cx.style;
+        let total_w = columns.iter().map(|column| column.max).sum::<f32>().max(1.);
+        // The slack is part of the column, so it carries the cell's fill and
+        // the column divider in the cell's border color.
+        let mut slack_style = StyleRefinement::default();
+        slack_style.background = style.table_cell().background.clone();
+        slack_style.border_color = style.table_cell().border_color;
 
         let row_count = table.children.len();
         let radii = Self::table_row_corner_radii(style, window);
         let mut rows = Vec::with_capacity(row_count);
         let mut cell_ordinal = 0;
-        for (row_ix, row) in table.children.iter().enumerate() {
-            let header_row = table.is_header_row(row_ix);
-            let mut cells = Vec::with_capacity(col_count * 2);
-            for (ix, column) in columns.iter().enumerate() {
-                let is_last_col = ix + 1 == col_count;
-                let align = table.column_align(ix);
-                let header_cell = !header_row && table.is_header_cell(row_ix, ix);
-                let cell = row.children.get(ix);
-                let content = cell.map(|cell| {
-                    let fade_key = table
-                        .span
-                        .map(|span| TextLeafKey::table_cell(span.start, cell_ordinal))
-                        .or(cell.children.html_text_key);
-                    cell_ordinal += 1;
-                    cell.children.render(fade_key, node_cx, window, cx)
-                });
-
-                let suffix = cell.and_then(|cell| {
-                    node_cx
-                        .markdown_extensions
-                        .render_prose_suffix(cell.children.span, window, cx)
-                });
-                let grow = SLACK_GROW * column.max / total_w;
-                let (lead, trail) = match align {
-                    ColumnumnAlign::None | ColumnumnAlign::Left => (0., grow),
-                    ColumnumnAlign::Center => (grow / 2., grow / 2.),
-                    ColumnumnAlign::Right => (grow, 0.),
-                };
-                if lead > 0. {
-                    cells.push(slack(lead).into_any_element());
-                }
-                let reveal_scroll = scroll
-                    .filter(|_| {
-                        cell.is_some_and(|cell| cell.children.anchor_reveal(node_cx).is_some())
-                    })
-                    .cloned();
-                cells.push(
-                    TableCellElement(
-                        div()
-                            .flex_basis(px(0.))
-                            .flex_grow(CELL_GROW)
-                            .min_w(px(column.min))
-                            .max_w(px(column.max))
-                            .overflow_hidden()
-                            // Align the content box within the cell's slack.
-                            .when(align == ColumnumnAlign::Center, |this| {
-                                this.flex().flex_col().items_center()
-                            })
-                            .when(align == ColumnumnAlign::Right, |this| {
-                                this.flex().flex_col().items_end()
-                            })
-                            .px_3()
-                            .py(px(7.))
-                            .when(header_cell, |this| {
-                                this.text_color(style.foreground())
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .refine_style(&StyleRefinement {
-                                        text: style.table_head().text.clone(),
-                                        ..Default::default()
-                                    })
-                            })
-                            .refine_style(&style.table_cell())
-                            .when_some(compact_padding, |this, padding| this.px(px(padding / 2.)))
-                            .children(content)
-                            .children(suffix)
-                            .into_any_element(),
-                        reveal_scroll,
-                    )
-                    .into_any_element(),
-                );
-                if trail > 0. || !is_last_col {
-                    cells.push(
-                        slack(trail)
-                            .when(!is_last_col, |this| this.border_r_1())
-                            .into_any_element(),
-                    );
-                }
-            }
-            rows.push(
-                Self::table_row(row_ix, row_count, header_row, radii, style)
-                    .flex()
-                    .flex_row()
-                    .children(cells)
-                    .into_any_element(),
-            );
+        for row_ix in 0..row_count {
+            rows.push(Self::render_table_row(
+                table,
+                row_ix,
+                row_count,
+                cell_ordinal,
+                columns,
+                total_w,
+                radii,
+                &slack_style,
+                compact_padding,
+                scroll,
+                node_cx,
+                window,
+                cx,
+            ));
+            cell_ordinal += table.children[row_ix].children.len().min(columns.len());
         }
         rows
     }
@@ -6533,17 +7614,18 @@ mod tests {
         paragraph
             .push(InlineNode::new(code).marks(vec![(0..code.len(), TextMark::default().code())]));
         let table = Table {
-            children: vec![TableRow {
+            children: Arc::new(vec![TableRow {
                 children: vec![TableCell {
                     children: paragraph,
                     width: None,
                 }],
-            }],
+            }]),
             column_aligns: vec![],
             span: None,
             html_rows: None,
             table_data_cache: TableDataCache::default(),
             column_widths_cache: TableColumnWidthsCache::default(),
+            row_heights_cache: TableRowHeightsCache::default(),
         };
         let node_cx = NodeContext::default();
 
@@ -6591,17 +7673,18 @@ mod tests {
             ..Default::default()
         }));
         let table = Table {
-            children: vec![TableRow {
+            children: Arc::new(vec![TableRow {
                 children: vec![TableCell {
                     children: paragraph,
                     width: None,
                 }],
-            }],
+            }]),
             column_aligns: vec![],
             span: None,
             html_rows: None,
             table_data_cache: TableDataCache::default(),
             column_widths_cache: TableColumnWidthsCache::default(),
+            row_heights_cache: TableRowHeightsCache::default(),
         };
         let node_cx = NodeContext::default();
 
@@ -7182,19 +8265,20 @@ mod tests {
             width: None,
         };
         let table = Table {
-            children: vec![
+            children: Arc::new(vec![
                 TableRow {
                     children: vec![cell("Name"), cell("Age")],
                 },
                 TableRow {
                     children: vec![cell("Alice"), cell("30")],
                 },
-            ],
+            ]),
             column_aligns: vec![ColumnumnAlign::Left, ColumnumnAlign::Right],
             span: None,
             html_rows: None,
             table_data_cache: TableDataCache::default(),
             column_widths_cache: TableColumnWidthsCache::default(),
+            row_heights_cache: TableRowHeightsCache::default(),
         };
         let block = BlockNode::Table(table);
         assert_eq!(
@@ -7236,15 +8320,17 @@ mod tests {
 
     fn table_of(rows: Vec<Vec<TableCell>>, column_aligns: Vec<ColumnumnAlign>) -> Table {
         Table {
-            children: rows
-                .into_iter()
-                .map(|children| TableRow { children })
-                .collect(),
+            children: Arc::new(
+                rows.into_iter()
+                    .map(|children| TableRow { children })
+                    .collect(),
+            ),
             column_aligns,
             span: None,
             html_rows: None,
             table_data_cache: TableDataCache::default(),
             column_widths_cache: TableColumnWidthsCache::default(),
+            row_heights_cache: TableRowHeightsCache::default(),
         }
     }
 

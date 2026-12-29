@@ -393,6 +393,10 @@ impl TextViewSelectionAdapter {
         self.selection.record_table_cell(bounds, cx);
     }
 
+    pub(super) fn table_cell_selection(&self, cx: &App) -> Option<Bounds<Pixels>> {
+        self.selection.table_cell_selection(cx)
+    }
+
     pub(super) fn painted_selection_points(
         &self,
         cx: &App,

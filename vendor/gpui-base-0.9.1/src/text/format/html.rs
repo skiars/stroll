@@ -362,12 +362,8 @@ fn parse_table_row(
                 .chain(element_id(node))
                 .map(|id| (id, 0)),
         );
-        table.children.push(row);
-        table
-            .html_rows
-            .as_mut()
-            .unwrap()
-            .push(HtmlTableRow { section, headers });
+        Arc::make_mut(&mut table.children).push(row);
+        Arc::make_mut(table.html_rows.as_mut().unwrap()).push(HtmlTableRow { section, headers });
     }
 }
 
@@ -1004,7 +1000,7 @@ fn parse_node_content(
                 consume_paragraph(&mut children, paragraph);
 
                 let mut table = Table {
-                    html_rows: Some(Vec::new()),
+                    html_rows: Some(Arc::new(Vec::new())),
                     ..Default::default()
                 };
                 for child in node.children.borrow().iter() {

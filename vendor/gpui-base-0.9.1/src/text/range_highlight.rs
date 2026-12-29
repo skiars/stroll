@@ -605,7 +605,7 @@ fn table_row_source_ends(blocks: &[BlockNode], rows: &mut Vec<(TextLeafKey, Opti
                     continue;
                 };
                 let mut cell_count = 0;
-                for row in &table.children {
+                for row in table.children.iter() {
                     if row.children.is_empty() {
                         continue;
                     }
@@ -1396,7 +1396,7 @@ mod tests {
                 BlockNode::Paragraph(paragraph) => leaves.push(LeafNode::Paragraph(paragraph)),
                 BlockNode::Heading { children, .. } => leaves.push(LeafNode::Paragraph(children)),
                 BlockNode::Table(table) => {
-                    for row in &table.children {
+                    for row in table.children.iter() {
                         for cell in &row.children {
                             leaves.push(LeafNode::Paragraph(&cell.children));
                         }

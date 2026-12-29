@@ -324,7 +324,7 @@ fn parse_table_row(source: &str, table: &mut Table, node: &mdast::TableRow, cx: 
     // GFM fixes the column count with the header/delimiter. Leave missing
     // cells implicit; the renderer places them on the shared column grid.
     row.children.truncate(table.column_aligns.len());
-    table.children.push(row);
+    Arc::make_mut(&mut table.children).push(row);
 }
 
 fn parse_table_cell(

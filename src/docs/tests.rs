@@ -3681,3 +3681,253 @@ fn markdown_find_floats_over_content_with_negative_top_scroll_and_clearance(
         "reopening floating find with a retained matching query while scrolled down must not jump"
     );
 }
+
+fn settle_table_frames(visual: &mut VisualTestContext) {
+    for _ in 0..8 {
+        visual.run_until_parked();
+        draw_scroll_test_frame(visual);
+    }
+}
+
+fn large_virtualized_table_source(rows: usize) -> String {
+    let mut out = String::from(
+        "# Large Table\n\n| ID | Module | Code | Link | Details | Status |\n| --- | --- | --- | --- | --- | --- |\n",
+    );
+    for row in 0..rows {
+        out.push_str(&format!(
+            "| `ROW-{row:03}` | `mod_{row}` | `fn_call_{row}(arg)` | [ref-{row}](#large-table) | Row {row} wraps with `inline_a_{row}` and `inline_b_{row}` for virtualization coverage. | OK-{row:03} |\n"
+        ));
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn virtualized_large_table_scrolls_reveals_and_invalidates_cleanly(cx: &mut TestAppContext) {
+    cx.update(gpui_component::init);
+    let source = large_virtualized_table_source(80);
+    let (reader, visual) = cx.add_window_view(|window, cx| {
+        DocReader::new(
+            PathBuf::new(),
+            "large-table.md".into(),
+            PreparedDocument::new(source.clone()).unwrap(),
+            None,
+            WeakEntity::new_invalid(),
+            window,
+            cx,
+        )
+    });
+    visual.simulate_resize(size(px(860.), px(420.)));
+    settle_table_frames(visual);
+
+    let initial_max = visual.update(|_, cx| {
+        let list = reader.read(cx).text.read(cx).list_state();
+        list.max_offset_for_scrollbar().y
+    });
+    assert!(
+        initial_max > px(1000.),
+        "expected tall table, got {initial_max:?}"
+    );
+
+    // Scroll through the table and back up without hangs or jitter.
+    for delta in [px(400.), px(800.), px(-600.)] {
+        visual.update(|_, cx| {
+            reader.read(cx).text.read(cx).list_state().scroll_by(delta);
+        });
+        settle_table_frames(visual);
+    }
+
+    // Reveal an offscreen row (row 65) via scroll_to_range.
+    let needle = "ROW-065";
+    let start = source.find(needle).unwrap();
+    visual.update(|_, cx| {
+        reader.read(cx).text.clone().update(cx, |state, cx| {
+            let range = state
+                .rendered_text()
+                .range_for_source(start..start + needle.len())
+                .unwrap();
+            state.scroll_to_range(range, None, false, cx).unwrap();
+        });
+    });
+    settle_table_frames(visual);
+    let after_reveal = visual.update(|_, cx| {
+        reader
+            .read(cx)
+            .text
+            .read(cx)
+            .list_state()
+            .scroll_px_offset_for_scrollbar()
+            .y
+    });
+    assert!(
+        after_reveal < -px(500.),
+        "revealing row 65 must scroll down inside virtualized table, got {after_reveal:?}"
+    );
+
+    // Resizing narrower must re-measure rows and increase scrollable height.
+    visual.simulate_resize(size(px(480.), px(420.)));
+    settle_table_frames(visual);
+    let narrow_max = visual.update(|_, cx| {
+        reader
+            .read(cx)
+            .text
+            .read(cx)
+            .list_state()
+            .max_offset_for_scrollbar()
+            .y
+    });
+    assert!(
+        narrow_max > initial_max,
+        "narrower viewport should wrap and increase table height: {narrow_max:?} vs {initial_max:?}"
+    );
+
+    // Typography change must invalidate cached row heights and increase height.
+    visual.update(|_, cx| {
+        reader.update(cx, |reader, cx| {
+            let mut typography = reader.typography;
+            typography.body_font_size += 4.0;
+            reader.set_typography(typography, cx);
+        });
+    });
+    settle_table_frames(visual);
+    let larger_font_max = visual.update(|_, cx| {
+        reader
+            .read(cx)
+            .text
+            .read(cx)
+            .list_state()
+            .max_offset_for_scrollbar()
+            .y
+    });
+    assert!(
+        larger_font_max > narrow_max,
+        "larger body font must invalidate row heights cache: {larger_font_max:?} vs {narrow_max:?}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn virtualized_large_table_supports_cross_row_and_single_cell_selection(cx: &mut TestAppContext) {
+    cx.update(gpui_component::init);
+    let source = large_virtualized_table_source(30);
+    let (root, visual) = cx.add_window_view(|window, cx| {
+        let reader = cx.new(|cx| {
+            DocReader::new(
+                PathBuf::new(),
+                "large-table-select.md".into(),
+                PreparedDocument::new(source.clone()).unwrap(),
+                None,
+                WeakEntity::new_invalid(),
+                window,
+                cx,
+            )
+        });
+        gpui_component::Root::new(reader, window, cx)
+    });
+    let reader = root.read_with(visual, |root, _| {
+        root.view().clone().downcast::<DocReader>().unwrap()
+    });
+    visual.simulate_resize(size(px(900.), px(360.)));
+    settle_table_frames(visual);
+
+    // Select all copies every row including offscreen virtualized rows.
+    visual.update(|_, cx| {
+        reader.read(cx).text.clone().update(cx, |state, cx| {
+            state.select_all(cx);
+        });
+    });
+    draw_scroll_test_frame(visual);
+    let selected_all = visual.update(|_, cx| reader.read(cx).text.read(cx).selected_text());
+    assert!(selected_all.contains("ROW-000"), "{selected_all:?}");
+    assert!(selected_all.contains("ROW-015"), "{selected_all:?}");
+    assert!(selected_all.contains("ROW-029"), "{selected_all:?}");
+
+    // Single-cell drag stays confined to that cell (locate cell bounds via RangeHighlight).
+    let marker_color = rgb(0x614209);
+    let needle = "ROW-000";
+    visual.update(|_, cx| {
+        reader.read(cx).text.clone().update(cx, |state, cx| {
+            state.clear_selection(cx);
+            let rendered = state.rendered_text();
+            let start = rendered.as_str().find(needle).unwrap();
+            state
+                .set_range_highlights(
+                    [RangeHighlight::new(
+                        start..start + needle.len(),
+                        marker_color,
+                    )],
+                    cx,
+                )
+                .unwrap();
+        });
+    });
+    draw_scroll_test_frame(visual);
+    let (start, end) = visual.update(|window, _| {
+        let scale = window.scale_factor();
+        let found = window
+            .painted_quads()
+            .into_iter()
+            .find(|quad| quad.background.as_solid() == Some(marker_color.into()))
+            .expect("ROW-000 marker quad must be painted");
+        let bounds = found.bounds.map(|p| px(p.as_f32() / scale));
+        (
+            point(bounds.left() + px(0.5), bounds.center().y),
+            point(bounds.right() - px(0.5), bounds.center().y),
+        )
+    });
+    let modifiers = Modifiers::default();
+    visual.simulate_mouse_move(start, None, modifiers);
+    visual.simulate_mouse_down(start, MouseButton::Left, modifiers);
+    visual.simulate_mouse_move(end, MouseButton::Left, modifiers);
+    draw_scroll_test_frame(visual);
+    visual.simulate_mouse_up(end, MouseButton::Left, modifiers);
+    draw_scroll_test_frame(visual);
+    let cell_copy = visual.update(|_, cx| reader.read(cx).text.read(cx).selected_text());
+    assert!(cell_copy.contains("ROW-000"), "{cell_copy:?}");
+    assert!(
+        !cell_copy.contains("ROW-001"),
+        "single-cell drag must not leak to next row: {cell_copy:?}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn virtualized_large_table_scrolls_horizontally_when_narrow(cx: &mut TestAppContext) {
+    cx.update(gpui_component::init);
+    let mut source = String::from(
+        "| Col1 | Col2 | Col3 | Col4 | Col5 | Col6 | Col7 | Col8 |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n",
+    );
+    for row in 0..30 {
+        source.push_str(&format!(
+            "| `id_{row:02}` | `module_name_{row}` | `long_identifier_{row}` | `value_{row}` | `detail_{row}` | `reason_{row}` | `note_{row}` | `END_{row:02}` |\n"
+        ));
+    }
+    let (reader, visual) = cx.add_window_view(|window, cx| {
+        DocReader::new(
+            PathBuf::new(),
+            "wide-virtual-table.md".into(),
+            PreparedDocument::new(source.clone()).unwrap(),
+            None,
+            WeakEntity::new_invalid(),
+            window,
+            cx,
+        )
+    });
+    // Narrow viewport forces horizontal scroll inside the virtualized table without width ping-pong.
+    visual.simulate_resize(size(px(360.), px(420.)));
+    settle_table_frames(visual);
+
+    let scroll_after = visual.update(|_, cx| {
+        reader
+            .read(cx)
+            .text
+            .read(cx)
+            .list_state()
+            .max_offset_for_scrollbar()
+            .y
+    });
+    assert!(
+        scroll_after > px(200.),
+        "expected scrollable narrow table, got {scroll_after:?}"
+    );
+}

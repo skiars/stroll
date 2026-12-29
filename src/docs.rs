@@ -3057,6 +3057,20 @@ impl DocReader {
             .bounds_for_item(index)
             .unwrap()
     }
+
+    pub(crate) fn scroll_list_item(&self, cx: &App) -> (usize, usize, Pixels, Pixels) {
+        let list = self.text.read(cx).list_state();
+        (
+            list.logical_scroll_top().item_ix,
+            list.item_count(),
+            -list.scroll_px_offset_for_scrollbar().y,
+            list.max_offset_for_scrollbar().y,
+        )
+    }
+
+    pub(crate) fn scroll_viewport_center(&self, cx: &App) -> Point<Pixels> {
+        self.text.read(cx).list_state().viewport_bounds().center()
+    }
 }
 
 #[cfg(test)]

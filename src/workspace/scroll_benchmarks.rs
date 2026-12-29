@@ -1110,3 +1110,212 @@ fn cross_pane_scroll_with_dense_agent_streaming() -> Result<()> {
 
     Ok(())
 }
+
+fn synthetic_large_tables_markdown() -> String {
+    let mut out = String::from(
+        "# 延后缺陷清单（Deferred Defects）\n\n本清单记录编译器、标准库、响应式运行时与 UI 宿主层已知的非 P0 阻塞性缺陷。\n\n## 待处理清单\n\n",
+    );
+    out.push_str(
+        "| ID | 模块 / 类别 | 严重度 | 位置 | 现象与复现 | 根因 | 暂不阻塞原因 | 建议修复 |\n",
+    );
+    out.push_str("|---|---|---|---|---|---|---|---|\n");
+    for i in 0..59 {
+        out.push_str(&format!(
+            "| `DEF-{i:03}` | 编译器 / 降级 | P2 | [file_{i}.rs](src/file_{i}.rs#L{i}) · `crates/core/mod_{i}.rs` | `cargo test -p core --lib` 在 `foo_{i}` 与 `bar_{i}` 处存在既有漂移，通过 `option_{i}` 与 `--depth 2048` 复现，涉及 `Reachable::new` 与 `Op::Call`。 | 局部 `step_{i}` 捕获 `borrow_roots` 与 `frames`，导致 `Action::Return` 发射冗余 `AuxChunk::Coerce` 且未校验 `from_nt.ir != to_nt.ir`。 | 核心回归与 [tests.rs](src/tests.rs#L10) 全绿，暂不阻塞主线。 | 调整 `step_{i}` 或统一 `from_word` 位宽与 `align 8` 约束。 |\n"
+        ));
+    }
+    out.push_str("\n## 已收敛 / 已关闭\n\n");
+    out.push_str("| ID | 模块 / 类别 | 问题描述 | 关闭依据与验证 |\n");
+    out.push_str("|---|---|---|---|\n");
+    for i in 0..69 {
+        out.push_str(&format!(
+            "| `DEF-{:03}` | 运行时 / 调度 | `SchedulerCore::requests_{i}` 与 `Path::diff_chunk_{i}` 在 `wave_depth > 0` 时出现延迟回收与 `phi ptr` 豁免。 | 已在 [owner.rs](src/owner.rs#L{i}) 补齐 `on_dispose` 与 `StackRelease` 校验，`cargo test --release --locked` 全绿。 |\n",
+            i + 200
+        ));
+    }
+    out
+}
+
+#[::core::prelude::v1::test]
+#[ignore = "manual release-mode scroll benchmark"]
+fn large_markdown_table_scroll_budget() -> Result<()> {
+    let md_content = if let Ok(path) = std::env::var("STROLL_BENCH_MD_PATH") {
+        std::fs::read_to_string(&path).map_err(|error| {
+            anyhow::anyhow!("failed to read STROLL_BENCH_MD_PATH={path}: {error}")
+        })?
+    } else {
+        synthetic_large_tables_markdown()
+    };
+    let mut bench = BenchApp::new(
+        |root| {
+            std::fs::create_dir_all(root.join("docs"))?;
+            std::fs::write(root.join("docs/deferred-defects.md"), md_content)?;
+            Ok(())
+        },
+        None,
+    )?;
+
+    // 1. Docs view scroll through Table 1, boundary, Table 2, and back up
+    bench.app.update_window(bench.handle, |_, window, cx| {
+        window.activate_window();
+        bench.workspace.update(cx, |this, cx| {
+            this.switch_view(WorkspaceView::Docs, window, cx);
+            this.open_doc(PathBuf::from("docs/deferred-defects.md"), None, window, cx);
+        });
+    })?;
+    bench.settle(12)?;
+    let docs_pt = bench.app.update(|cx| {
+        bench
+            .workspace
+            .read(cx)
+            .doc
+            .as_ref()
+            .expect("docs reader open")
+            .read(cx)
+            .scroll_viewport_center(cx)
+    });
+    let (docs_start_ix, docs_items, docs_before, docs_max_offset) = bench.app.update(|cx| {
+        bench
+            .workspace
+            .read(cx)
+            .doc
+            .as_ref()
+            .expect("docs reader open")
+            .read(cx)
+            .scroll_list_item(cx)
+    });
+    let mut docs_max_ix = docs_start_ix;
+    let mut docs_max_scroll = docs_before;
+    let docs_step = ((f32::from(docs_max_offset) + 600.) / 120.).max(96.);
+    let docs_ws = bench.workspace.clone();
+    bench.measure_frames("large_table_docs_scroll", 180, |f, window, cx| {
+        let (ix, _, y, _) = docs_ws
+            .read(cx)
+            .doc
+            .as_ref()
+            .expect("docs reader open")
+            .read(cx)
+            .scroll_list_item(cx);
+        docs_max_ix = docs_max_ix.max(ix);
+        docs_max_scroll = docs_max_scroll.max(y);
+        let delta = if f < 120 { -docs_step } else { docs_step };
+        window.dispatch_event(
+            PlatformInput::Scroll(ScrollEvent {
+                position: docs_pt,
+                delta: ScrollDelta::Pixels(point(px(0.), px(delta))),
+                source: ScrollSource::Pointer,
+                touch_phase: TouchPhase::Moved,
+                modifiers: Modifiers::default(),
+            }),
+            cx,
+        );
+    })?;
+    let (docs_end_ix, _, docs_after, _) = bench.app.update(|cx| {
+        bench
+            .workspace
+            .read(cx)
+            .doc
+            .as_ref()
+            .expect("docs reader open")
+            .read(cx)
+            .scroll_list_item(cx)
+    });
+    docs_max_ix = docs_max_ix.max(docs_end_ix);
+    docs_max_scroll = docs_max_scroll.max(docs_after);
+    eprintln!(
+        "BENCH large_table_docs_scroll coverage: items={docs_items} start_ix={docs_start_ix} max_ix={docs_max_ix} max_scroll_px={:.1} max_offset_px={:.1} step_px={docs_step:.1}",
+        f32::from(docs_max_scroll),
+        f32::from(docs_max_offset),
+    );
+    assert!(
+        docs_max_scroll > docs_before,
+        "large table docs scroll benchmark must move viewport"
+    );
+    assert!(
+        docs_max_ix > 3,
+        "large table docs scroll benchmark must cross Table 1 -> Table 2 boundary (max_ix={docs_max_ix})"
+    );
+
+    // 2. Editor Split preview scroll on the same document
+    bench.app.update_window(bench.handle, |_, window, cx| {
+        bench.workspace.update(cx, |this, cx| {
+            this.switch_view(WorkspaceView::Editor, window, cx);
+            this.open_file(PathBuf::from("docs/deferred-defects.md"), false, window, cx);
+            this.set_editor_preview_mode(
+                Path::new("docs/deferred-defects.md"),
+                EditorPreviewMode::Split,
+            );
+            cx.notify();
+        });
+    })?;
+    bench.settle(12)?;
+    let split_preview_pt = bench.app.update(|cx| {
+        bench
+            .workspace
+            .read(cx)
+            .active_markdown_preview()
+            .expect("split preview reader open")
+            .read(cx)
+            .scroll_viewport_center(cx)
+    });
+    let (split_start_ix, split_items, split_before, split_max_offset) = bench.app.update(|cx| {
+        bench
+            .workspace
+            .read(cx)
+            .active_markdown_preview()
+            .expect("split preview reader open")
+            .read(cx)
+            .scroll_list_item(cx)
+    });
+    let mut split_max_ix = split_start_ix;
+    let mut split_max_scroll = split_before;
+    let split_step = ((f32::from(split_max_offset) + 600.) / 120.).max(96.);
+    let split_ws = bench.workspace.clone();
+    bench.measure_frames("large_table_split_preview_scroll", 180, |f, window, cx| {
+        let (ix, _, y, _) = split_ws
+            .read(cx)
+            .active_markdown_preview()
+            .expect("split preview reader open")
+            .read(cx)
+            .scroll_list_item(cx);
+        split_max_ix = split_max_ix.max(ix);
+        split_max_scroll = split_max_scroll.max(y);
+        let delta = if f < 120 { -split_step } else { split_step };
+        window.dispatch_event(
+            PlatformInput::Scroll(ScrollEvent {
+                position: split_preview_pt,
+                delta: ScrollDelta::Pixels(point(px(0.), px(delta))),
+                source: ScrollSource::Pointer,
+                touch_phase: TouchPhase::Moved,
+                modifiers: Modifiers::default(),
+            }),
+            cx,
+        );
+    })?;
+    let (split_end_ix, _, split_after, _) = bench.app.update(|cx| {
+        bench
+            .workspace
+            .read(cx)
+            .active_markdown_preview()
+            .expect("split preview reader open")
+            .read(cx)
+            .scroll_list_item(cx)
+    });
+    split_max_ix = split_max_ix.max(split_end_ix);
+    split_max_scroll = split_max_scroll.max(split_after);
+    eprintln!(
+        "BENCH large_table_split_preview_scroll coverage: items={split_items} start_ix={split_start_ix} max_ix={split_max_ix} max_scroll_px={:.1} max_offset_px={:.1} step_px={split_step:.1}",
+        f32::from(split_max_scroll),
+        f32::from(split_max_offset),
+    );
+    assert!(
+        split_max_scroll > split_before,
+        "large table split preview scroll benchmark must move viewport"
+    );
+    assert!(
+        split_max_ix > 3,
+        "large table split preview scroll benchmark must cross Table 1 -> Table 2 boundary (max_ix={split_max_ix})"
+    );
+
+    Ok(())
+}

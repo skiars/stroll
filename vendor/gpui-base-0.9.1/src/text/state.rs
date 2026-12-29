@@ -334,6 +334,7 @@ pub struct TextViewState {
     pub(super) pending_reveal: Option<PendingReveal>,
     pub(super) selection_revision: usize,
     synced_layout_revision: Option<usize>,
+    inline_layout_generation: u64,
     compatible_layout_update: bool,
     layout_text_style: Option<(gpui::TextStyle, Pixels, f32)>,
     parsed_error: Option<SharedString>,
@@ -494,6 +495,7 @@ impl TextViewState {
             pending_reveal: None,
             selection_revision: initial_revision,
             synced_layout_revision: None,
+            inline_layout_generation: 0,
             compatible_layout_update: false,
             layout_text_style: None,
             parse_pipeline: None,
@@ -828,6 +830,7 @@ impl TextViewState {
     /// when the task can outlive this view. This does not reparse the document.
     /// Existing logical selection is retained until the next selection gesture.
     pub fn invalidate_inline_layout(&mut self, cx: &mut Context<Self>) {
+        self.inline_layout_generation = self.inline_layout_generation.wrapping_add(1);
         self.preserve_selection_for_reflow();
         cx.notify();
     }
@@ -838,6 +841,7 @@ impl TextViewState {
         blocks: impl IntoIterator<Item = usize>,
         cx: &mut Context<Self>,
     ) {
+        self.inline_layout_generation = self.inline_layout_generation.wrapping_add(1);
         self.preserve_inline_selection = true;
         self.compatible_layout_update = true;
         if let Some(list_state) = &self.list_state {
@@ -1813,6 +1817,7 @@ impl Render for TextViewState {
             foregrounds: Default::default(),
             reveal,
             body_font_size,
+            inline_layout_generation: self.inline_layout_generation,
         };
 
         let list_state = self.scrollable.then(|| self.ensure_list_state().clone());

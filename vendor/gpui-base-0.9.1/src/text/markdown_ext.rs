@@ -432,6 +432,12 @@ impl MarkdownExtensions {
         self.heading_context_menu.as_ref()
     }
 
+    pub(crate) fn prose_suffix_id(&self) -> Option<usize> {
+        self.prose_suffix
+            .as_ref()
+            .map(|f| Arc::as_ptr(f) as *const () as usize)
+    }
+
     /// Draw a top-level blockquote that opens with the marker `[!name]` inside
     /// a container.
     ///

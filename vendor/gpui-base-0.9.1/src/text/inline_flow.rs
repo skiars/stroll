@@ -597,8 +597,41 @@ impl Element for InlineFlow {
             overlays
         };
 
+        let view_state = crate::GlobalState::global(cx).text_view_state();
+        let cull_vertical = editor.is_none()
+            && view_state.as_ref().is_none_or(|view| {
+                let state = view.read(cx);
+                state.max_lines.is_none()
+                    && !state.is_selecting
+                    && state.painted_selection_points(cx).is_none()
+            });
+        let clip = window.content_mask().bounds;
+
         let mut text_fragment_count = 0;
         for (fragment_ix, fragment) in layout.fragments.iter().enumerate() {
+            if cull_vertical && reveal_fragment != Some(fragment_ix) {
+                let (frag_top, frag_bottom) = match fragment {
+                    PositionedFragment::Text {
+                        selection_bounds, ..
+                    }
+                    | PositionedFragment::Object {
+                        selection_bounds, ..
+                    } => (
+                        bounds.top() + selection_bounds.top(),
+                        bounds.top() + selection_bounds.bottom(),
+                    ),
+                    PositionedFragment::Image { origin, size, .. } => (
+                        bounds.top() + origin.y,
+                        bounds.top() + origin.y + size.height,
+                    ),
+                };
+                if frag_bottom <= clip.top() || frag_top >= clip.bottom() {
+                    if matches!(fragment, PositionedFragment::Text { .. }) {
+                        text_fragment_count += 1;
+                    }
+                    continue;
+                }
+            }
             match fragment {
                 PositionedFragment::Object {
                     item_ix,
@@ -1195,24 +1228,23 @@ fn layout_measured_flow(
     let mut y = Pixels::ZERO;
 
     let mut next_marker = markers.iter().peekable();
+    // `LineLayout` is the metric source used by the text paint path. Its
+    // descent is normalized positive by native backends, whereas
+    // `FontMetrics::descent` remains signed. Start with the same shaped
+    // body metrics used below for every text fragment rather than mixing
+    // those two conventions through `TextSystem::baseline_offset`.
+    let body_runs = text_runs(1, text_style, &[]);
+    let body_line = shape_line(" ".into(), font_size, &body_runs, window);
+    let body_baseline = centered_baseline(&body_line, line_height);
+    // Like a plain text line, the body line box is the line height even
+    // when the font's glyphs are taller; runs may overflow it as far as
+    // body glyphs do.
+    let body_overflow_above = (body_line.ascent - body_baseline).max(Pixels::ZERO);
+    let body_overflow_below = (body_line.descent - (line_height - body_baseline)).max(Pixels::ZERO);
     for line_range in line_ranges {
         let marker = next_marker.next_if(|marker| marker.body_start == line_range.start);
         let mut line_fragments = Vec::new();
         let mut line_width = gutter;
-        // `LineLayout` is the metric source used by the text paint path. Its
-        // descent is normalized positive by native backends, whereas
-        // `FontMetrics::descent` remains signed. Start with the same shaped
-        // body metrics used below for every text fragment rather than mixing
-        // those two conventions through `TextSystem::baseline_offset`.
-        let body_runs = text_runs(1, text_style, &[]);
-        let body_line = shape_line(" ".into(), font_size, &body_runs, window);
-        let body_baseline = centered_baseline(&body_line, line_height);
-        // Like a plain text line, the body line box is the line height even
-        // when the font's glyphs are taller; runs may overflow it as far as
-        // body glyphs do.
-        let body_overflow_above = (body_line.ascent - body_baseline).max(Pixels::ZERO);
-        let body_overflow_below =
-            (body_line.descent - (line_height - body_baseline)).max(Pixels::ZERO);
         let mut line_ascent = body_baseline;
         let mut line_descent = line_height - body_baseline;
         if let Some(marker) = marker {

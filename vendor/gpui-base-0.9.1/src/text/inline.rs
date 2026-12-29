@@ -460,6 +460,8 @@ thread_local! {
     static RETAINED_LAYOUTS: RefCell<HashMap<usize, RetainedLayout>> = RefCell::new(HashMap::new());
     /// [`DROPPED_STATES`] when this thread's table was last swept.
     static SWEPT_AT_DROPS: Cell<usize> = const { Cell::new(0) };
+    /// Next live-table size threshold that triggers a sweep.
+    static NEXT_SWEEP_AT: Cell<usize> = const { Cell::new(RETAINED_SWEEP_AT) };
 }
 
 /// Dead entries (states that were dropped without a final paint, e.g. a
@@ -546,9 +548,10 @@ fn sweep_retained_layouts() {
         // Read before sweeping: a state dropped during the sweep wakes another
         // cleanup and must not be acknowledged by this pass.
         let dropped = DROPPED_STATES.load(Ordering::Acquire);
-        if dropped != SWEPT_AT_DROPS.get() || layouts.len() >= RETAINED_SWEEP_AT {
+        if dropped != SWEPT_AT_DROPS.get() || layouts.len() >= NEXT_SWEEP_AT.get() {
             layouts.retain(|_, retained| retained.state.strong_count() > 0);
             SWEPT_AT_DROPS.set(dropped);
+            NEXT_SWEEP_AT.set(layouts.len().saturating_mul(2).max(RETAINED_SWEEP_AT));
         }
     });
 }
@@ -1678,7 +1681,7 @@ impl Element for Inline {
             });
         }
 
-        if !is_selection {
+        if !is_selection && !self.links.is_empty() {
             // click to open link
             window.on_mouse_event({
                 let links = self.links.clone();

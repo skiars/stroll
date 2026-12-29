@@ -810,7 +810,10 @@ impl Workspace {
                     .get(path)
                     .and_then(|item| item.reader.as_ref())
                 {
-                    Some(Ok(reader)) => reader.clone().into_any_element(),
+                    Some(Ok(reader)) => reader
+                        .clone()
+                        .cached(div().w_full().flex_1().min_w_0().min_h_0().style().clone())
+                        .into_any_element(),
                     Some(Err(error)) => Self::preview_status(error.clone(), colors.warning),
                     None => Self::preview_status(
                         t!("editor_preview.rendering").into_owned().into(),
