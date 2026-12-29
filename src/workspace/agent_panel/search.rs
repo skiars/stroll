@@ -424,6 +424,7 @@ impl AgentTranscriptView {
             match row {
                 // Explicitly skip collapsible rows and transient indicators.
                 TranscriptRow::TurnStepsSummary { .. }
+                | TranscriptRow::TurnFooter { .. }
                 | TranscriptRow::AssistantThinking { .. }
                 | TranscriptRow::AssistantToolCall { .. }
                 | TranscriptRow::SessionMessage {

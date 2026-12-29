@@ -1551,6 +1551,7 @@ fn flush_codex_assistant(
         error_message: None,
         streaming: false,
         timestamp_ms,
+        duration_ms: None,
     });
 }
 

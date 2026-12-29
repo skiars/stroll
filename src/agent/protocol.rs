@@ -393,6 +393,7 @@ pub(crate) enum TranscriptItem {
         error_message: Option<String>,
         streaming: bool,
         timestamp_ms: Option<u64>,
+        duration_ms: Option<u64>,
     },
     CompactionSummary {
         id: String,

@@ -9,7 +9,7 @@ use std::{
         mpsc::{self, RecvTimeoutError, Sender},
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result};
@@ -275,11 +275,13 @@ enum PendingRpc {
         is_compaction: bool,
         optimistic_user_id: Option<String>,
         optimistic_turn_entry_id: Option<String>,
+        started_at: Instant,
     },
     SubagentPrompt {
         session_id: String,
         prompt_text: String,
         optimistic_user_id: Option<String>,
+        started_at: Instant,
     },
     SetModel {
         model_id: String,
@@ -721,8 +723,11 @@ struct ReplayState {
     messages: Vec<TranscriptItem>,
     pending_user_text: String,
     pending_user_message_id: Option<String>,
+    pending_user_timestamp_ms: Option<u64>,
     pending_assistant: Option<Vec<AssistantBlock>>,
     pending_assistant_message_id: Option<String>,
+    pending_assistant_timestamp_ms: Option<u64>,
+    pending_assistant_duration_ms: Option<u64>,
     latest_cursor_id: Option<String>,
     last_assistant_message_id: Option<String>,
     user_turns: Vec<AcpUserTurn>,
@@ -2405,7 +2410,7 @@ impl AcpSessionSlot {
         let user_item = TranscriptItem::User {
             id: user_id.clone(),
             text: display_text,
-            timestamp_ms: None,
+            timestamp_ms: Some(current_unix_ms()),
         };
         self.transcript.push(user_item.clone());
         self.emit(AgentEvent::MessageStarted { item: user_item });
@@ -2422,6 +2427,7 @@ impl AcpSessionSlot {
                 is_compaction,
                 optimistic_user_id: Some(user_id),
                 optimistic_turn_entry_id: Some(entry_id),
+                started_at: Instant::now(),
             },
             "session/prompt",
             json!({
@@ -2839,6 +2845,7 @@ impl AcpSessionSlot {
                             error_message: None,
                             streaming: true,
                             timestamp_ms: None,
+                            duration_ms: None,
                         });
                     }
                     self.emit(AgentEvent::Ready {
@@ -3139,6 +3146,7 @@ impl AcpSessionSlot {
                     error_message: None,
                     streaming: true,
                     timestamp_ms: None,
+                    duration_ms: None,
                 });
             }
             self.emit(AgentEvent::SubagentHistoryLoaded {
@@ -3230,7 +3238,7 @@ impl AcpSessionSlot {
         let user_item = TranscriptItem::User {
             id: user_id.clone(),
             text: display_text,
-            timestamp_ms: None,
+            timestamp_ms: Some(current_unix_ms()),
         };
         let sub = self
             .subagents
@@ -3257,6 +3265,7 @@ impl AcpSessionSlot {
                 session_id: trimmed_sid.clone(),
                 prompt_text: text,
                 optimistic_user_id: Some(user_id),
+                started_at: Instant::now(),
             },
             "session/prompt",
             json!({
@@ -3572,11 +3581,13 @@ impl AcpSessionSlot {
                 is_compaction,
                 optimistic_user_id,
                 optimistic_turn_entry_id,
+                started_at,
             } => {
                 if self.session_id.as_deref() != Some(session_id.as_str()) {
                     return;
                 }
                 self.is_streaming = false;
+                let elapsed_ms = started_at.elapsed().as_millis() as u64;
                 if let Some(err) = error {
                     self.active_prompt_turn_idx = None;
                     let msg = format_rpc_error("ACP prompt failed", &err);
@@ -3595,7 +3606,8 @@ impl AcpSessionSlot {
                             stop_reason: Some("error".into()),
                             error_message: Some(msg.clone()),
                             streaming: false,
-                            timestamp_ms: None,
+                            timestamp_ms: Some(current_unix_ms()),
+                            duration_ms: Some(elapsed_ms),
                         };
                         self.transcript.push(item.clone());
                         self.emit(AgentEvent::MessageEnded { item });
@@ -3683,7 +3695,8 @@ impl AcpSessionSlot {
                         stop_reason: stop_reason.clone(),
                         error_message: None,
                         streaming: false,
-                        timestamp_ms: None,
+                        timestamp_ms: Some(current_unix_ms()),
+                        duration_ms: extract_acp_duration_ms(result).or(Some(elapsed_ms)),
                     };
                     self.transcript.push(item.clone());
                     self.emit(AgentEvent::MessageEnded { item });
@@ -3714,8 +3727,10 @@ impl AcpSessionSlot {
                 session_id,
                 prompt_text,
                 optimistic_user_id,
+                started_at,
             } => {
                 let mut pending_events = Vec::new();
+                let elapsed_ms = started_at.elapsed().as_millis() as u64;
                 {
                     let Some(sub) = self.subagents.get_mut(&session_id) else {
                         return;
@@ -3739,7 +3754,8 @@ impl AcpSessionSlot {
                                 stop_reason: Some("error".into()),
                                 error_message: Some(msg.clone()),
                                 streaming: false,
-                                timestamp_ms: None,
+                                timestamp_ms: Some(current_unix_ms()),
+                                duration_ms: Some(elapsed_ms),
                             };
                             sub.transcript.push(item.clone());
                             pending_events.push(AgentEvent::SubagentEvent {
@@ -3814,7 +3830,8 @@ impl AcpSessionSlot {
                                 stop_reason: stop_reason.clone(),
                                 error_message: None,
                                 streaming: false,
-                                timestamp_ms: None,
+                                timestamp_ms: Some(current_unix_ms()),
+                                duration_ms: extract_acp_duration_ms(result).or(Some(elapsed_ms)),
                             };
                             sub.transcript.push(item.clone());
                             pending_events.push(AgentEvent::SubagentEvent {
@@ -4509,6 +4526,7 @@ impl AcpSessionSlot {
                     error_message: None,
                     streaming: true,
                     timestamp_ms: None,
+                    duration_ms: None,
                 });
             }
             let plan_to_emit = replay.plan_dirty.then(|| replay.plan_entries.clone());
@@ -4557,6 +4575,7 @@ impl AcpSessionSlot {
                                 error_message: None,
                                 streaming: true,
                                 timestamp_ms: None,
+                                duration_ms: None,
                             });
                         }
                         Some((
@@ -4777,6 +4796,9 @@ impl AcpSessionSlot {
                     if replay.pending_user_message_id.is_none() {
                         replay.pending_user_message_id = msg_id;
                     }
+                    if replay.pending_user_timestamp_ms.is_none() {
+                        replay.pending_user_timestamp_ms = extract_acp_timestamp_ms(update);
+                    }
                 } else if let Some(mid) = msg_id
                     && let Some(turn_idx) = self.active_prompt_turn_idx
                     && let Some(turn) = self.user_turns.get_mut(turn_idx)
@@ -4794,6 +4816,12 @@ impl AcpSessionSlot {
                     flush_replay_user(replay, &mut self.next_message_seq);
                     if let Some(mid) = msg_id {
                         replay.pending_assistant_message_id = Some(mid);
+                    }
+                    if replay.pending_assistant_timestamp_ms.is_none() {
+                        replay.pending_assistant_timestamp_ms = extract_acp_timestamp_ms(update);
+                    }
+                    if replay.pending_assistant_duration_ms.is_none() {
+                        replay.pending_assistant_duration_ms = extract_acp_duration_ms(update);
                     }
                     let blocks = replay.pending_assistant.get_or_insert_with(Vec::new);
                     append_text_block(blocks, &text);
@@ -4822,6 +4850,12 @@ impl AcpSessionSlot {
                     flush_replay_user(replay, &mut self.next_message_seq);
                     if let Some(mid) = msg_id {
                         replay.pending_assistant_message_id = Some(mid);
+                    }
+                    if replay.pending_assistant_timestamp_ms.is_none() {
+                        replay.pending_assistant_timestamp_ms = extract_acp_timestamp_ms(update);
+                    }
+                    if replay.pending_assistant_duration_ms.is_none() {
+                        replay.pending_assistant_duration_ms = extract_acp_duration_ms(update);
                     }
                     let blocks = replay.pending_assistant.get_or_insert_with(Vec::new);
                     append_thinking_block(blocks, &text);
@@ -5421,6 +5455,7 @@ impl AcpSessionSlot {
                 error_message: None,
                 streaming: true,
                 timestamp_ms: None,
+                duration_ms: None,
             },
         });
     }
@@ -5664,6 +5699,7 @@ impl AcpSessionSlot {
                             error_message: error_message.clone(),
                             streaming: false,
                             timestamp_ms: None,
+                            duration_ms: None,
                         };
                         sub.transcript.push(item.clone());
                         self.events
@@ -6328,6 +6364,7 @@ impl AcpSessionSlot {
                                         error_message: error_message.clone(),
                                         streaming: false,
                                         timestamp_ms: None,
+                                        duration_ms: None,
                                     };
                                     sub.transcript.push(item.clone());
                                     emitted.push(AgentEvent::MessageEnded { item });
@@ -6803,6 +6840,7 @@ fn ensure_subagent_streaming_assistant(
             error_message: None,
             streaming: true,
             timestamp_ms: None,
+            duration_ms: None,
         },
     });
 }
@@ -6987,6 +7025,7 @@ fn flush_subagent_streaming_assistant(sub: &mut AcpSubagentSlot, emitted: &mut V
         error_message: None,
         streaming: false,
         timestamp_ms: None,
+        duration_ms: None,
     };
     sub.transcript.push(item.clone());
     emitted.push(AgentEvent::MessageEnded { item });
@@ -7348,6 +7387,7 @@ fn flush_subagent_replay_assistant(
         error_message: None,
         streaming: false,
         timestamp_ms: None,
+        duration_ms: None,
     });
 }
 
@@ -7357,6 +7397,7 @@ fn flush_replay_user(replay: &mut ReplayState, seq: &mut u64) {
     }
     let text = std::mem::take(&mut replay.pending_user_text);
     let user_message_id = replay.pending_user_message_id.take();
+    let timestamp_ms = replay.pending_user_timestamp_ms.take();
     let before_cursor_id = if replay.pending_before_cursor_msg_id.is_none()
         || replay.pending_before_cursor_msg_id == user_message_id
     {
@@ -7387,7 +7428,7 @@ fn flush_replay_user(replay: &mut ReplayState, seq: &mut u64) {
     replay.messages.push(TranscriptItem::User {
         id: alloc_msg_id(seq),
         text,
-        timestamp_ms: None,
+        timestamp_ms,
     });
 }
 
@@ -7399,6 +7440,8 @@ fn flush_replay_assistant(
     if let Some(mid) = replay.pending_assistant_message_id.take() {
         replay.last_assistant_message_id = Some(mid);
     }
+    let timestamp_ms = replay.pending_assistant_timestamp_ms.take();
+    let duration_ms = replay.pending_assistant_duration_ms.take();
     let Some(mut blocks) = replay.pending_assistant.take() else {
         return;
     };
@@ -7418,8 +7461,41 @@ fn flush_replay_assistant(
         stop_reason: None,
         error_message: None,
         streaming: false,
-        timestamp_ms: None,
+        timestamp_ms,
+        duration_ms,
     });
+}
+
+fn current_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn parse_acp_timestamp_value(val: &Value) -> Option<u64> {
+    if let Some(ms) = val.as_u64() {
+        return Some(ms);
+    }
+    val.as_str()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.timestamp_millis().max(0) as u64)
+}
+
+fn extract_acp_timestamp_ms(val: &Value) -> Option<u64> {
+    let meta = val.get("_meta");
+    val.get("timestamp")
+        .or_else(|| val.get("timestampMs"))
+        .or_else(|| meta.and_then(|m| m.get("timestamp")))
+        .or_else(|| meta.and_then(|m| m.get("timestampMs")))
+        .and_then(parse_acp_timestamp_value)
+}
+
+fn extract_acp_duration_ms(val: &Value) -> Option<u64> {
+    let meta = val.get("_meta");
+    val.get("durationMs")
+        .or_else(|| meta.and_then(|m| m.get("durationMs")))
+        .and_then(Value::as_u64)
 }
 
 fn settle_unfinished_tool_calls(blocks: &mut [AssistantBlock], aborted: bool) {

@@ -43,8 +43,9 @@ use crate::{
             ToolCallStatus, TranscriptItem, merge_agent_usage, reconcile_usage_on_model_change,
         },
         session_index::{
-            IndexedSessionRecord, SessionIndexStats, endpoint_key_for_endpoint,
-            endpoint_key_for_repository, fallback_title_from_transcript,
+            AgentSessionIndex, IndexedSessionRecord, SessionIndexStats, apply_turn_timings,
+            endpoint_key_for_endpoint, endpoint_key_for_repository, extract_turn_timings,
+            fallback_title_from_transcript,
         },
     },
     session::{
@@ -3304,22 +3305,12 @@ impl Workspace {
         )
         .or_else(|| session_key.map(Path::to_path_buf))?;
 
-        let sid = snapshot
-            .session_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .or_else(|| {
-                locator
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .map(ToOwned::to_owned)
-            })
-            .unwrap_or_else(|| locator.to_string_lossy().into_owned());
-        if sid.trim().is_empty() {
-            return None;
-        }
+        let sid = resolve_session_id_for_index(
+            protocol,
+            snapshot.session_file.as_ref(),
+            snapshot.session_id.as_deref(),
+            session_key,
+        )?;
 
         let existing = self
             .agent_panel
@@ -8106,6 +8097,20 @@ impl Workspace {
                 self.agent_panel.models = models;
                 self.agent_panel.thinking_levels = thinking_levels;
                 self.agent_panel.transcript = messages;
+                let endpoint_key = self.active_endpoint_key();
+                let hydration_sid = resolve_session_id_for_index(
+                    profile.protocol,
+                    self.agent_panel.snapshot.session_file.as_ref(),
+                    self.agent_panel.snapshot.session_id.as_deref(),
+                    self.agent_panel.active_session_key.as_deref(),
+                );
+                hydrate_transcript_timings_with_index(
+                    &self.store.agent_session_index(),
+                    &endpoint_key,
+                    &profile.id,
+                    hydration_sid.as_deref(),
+                    &mut self.agent_panel.transcript,
+                );
                 self.agent_panel.subagents.clear();
                 self.agent_panel.subagent_order.clear();
                 self.agent_panel.focused_subagent_id = None;
@@ -8186,8 +8191,27 @@ impl Workspace {
                     self.sync_composer_placeholder(window, cx);
                 }
             }
-            AgentEvent::TranscriptReplaced(items) => {
+            AgentEvent::TranscriptReplaced(mut items) => {
                 self.agent_panel.idle_switch_backup = None;
+                let old_timings = extract_turn_timings(&self.agent_panel.transcript);
+                if !old_timings.is_empty() {
+                    apply_turn_timings(&mut items, &old_timings);
+                }
+                let profile = self.active_agent_profile();
+                let endpoint_key = self.active_endpoint_key();
+                let hydration_sid = resolve_session_id_for_index(
+                    profile.protocol,
+                    self.agent_panel.snapshot.session_file.as_ref(),
+                    self.agent_panel.snapshot.session_id.as_deref(),
+                    self.agent_panel.active_session_key.as_deref(),
+                );
+                hydrate_transcript_timings_with_index(
+                    &self.store.agent_session_index(),
+                    &endpoint_key,
+                    &profile.id,
+                    hydration_sid.as_deref(),
+                    &mut items,
+                );
                 self.agent_panel.transcript = items;
                 if self.agent_panel.focused_subagent_id.is_none() {
                     let err = self.agent_panel.last_error.as_deref();
@@ -8206,6 +8230,13 @@ impl Workspace {
             }
             AgentEvent::MessageStarted { item } => {
                 let was_empty = self.agent_panel.transcript.is_empty();
+                let is_timed_user = matches!(
+                    item,
+                    TranscriptItem::User {
+                        timestamp_ms: Some(_),
+                        ..
+                    }
+                );
                 self.materialize_fresh_empty_acp_session();
                 if matches!(item, TranscriptItem::Assistant { .. }) {
                     self.agent_panel.last_submitted_draft = None;
@@ -8215,6 +8246,9 @@ impl Workspace {
                     self.agent_panel.transcript_view.update(cx, |view, cx| {
                         view.sync_item_at(&self.agent_panel.transcript, item_idx, cx);
                     });
+                }
+                if is_timed_user {
+                    self.index_active_agent_transcript(true, cx);
                 }
                 notify_workspace = was_empty;
             }
@@ -8999,6 +9033,15 @@ impl Workspace {
                         self.agent_panel.snapshot.session_name = Some(t);
                     }
                     self.agent_panel.transcript = messages;
+                    let profile = self.active_agent_profile();
+                    let endpoint_key = self.active_endpoint_key();
+                    hydrate_transcript_timings_with_index(
+                        &self.store.agent_session_index(),
+                        &endpoint_key,
+                        &profile.id,
+                        Some(session_id.as_str()),
+                        &mut self.agent_panel.transcript,
+                    );
                     if usage.is_some() {
                         self.agent_panel.usage = usage;
                     }
@@ -9317,6 +9360,7 @@ impl Workspace {
         let mut pref_restores: Vec<PrefRestoreOp> = Vec::new();
         let mut next_img_id = self.agent_panel.next_image_attachment_id;
         let mut bg_edit_cleanup: Option<(Option<PathBuf>, Option<String>)> = None;
+        let session_index = self.store.agent_session_index();
 
         let Some(bg) = self.agent_panel.background_sessions.get_mut(&handle_id) else {
             return;
@@ -9370,6 +9414,20 @@ impl Workspace {
                 bg.models = models;
                 bg.thinking_levels = thinking_levels;
                 bg.transcript = messages;
+                let bg_endpoint_key = endpoint_key_for_endpoint(&bg.handle.endpoint);
+                let hydration_sid = resolve_session_id_for_index(
+                    bg.handle.profile.protocol,
+                    bg.snapshot.session_file.as_ref(),
+                    bg.snapshot.session_id.as_deref(),
+                    bg.session_key.as_deref(),
+                );
+                hydrate_transcript_timings_with_index(
+                    &session_index,
+                    &bg_endpoint_key,
+                    &bg.handle.profile.id,
+                    hydration_sid.as_deref(),
+                    &mut bg.transcript,
+                );
                 bg.subagents.clear();
                 bg.subagent_order.clear();
                 bg.focused_subagent_id = None;
@@ -9453,14 +9511,39 @@ impl Workspace {
                 bg.last_active_at = Instant::now();
                 notify_workspace = true;
             }
-            AgentEvent::TranscriptReplaced(items) => {
+            AgentEvent::TranscriptReplaced(mut items) => {
                 bg.idle_switch_backup = None;
+                let old_timings = extract_turn_timings(&bg.transcript);
+                if !old_timings.is_empty() {
+                    apply_turn_timings(&mut items, &old_timings);
+                }
+                let bg_endpoint_key = endpoint_key_for_endpoint(&bg.handle.endpoint);
+                let hydration_sid = resolve_session_id_for_index(
+                    bg.handle.profile.protocol,
+                    bg.snapshot.session_file.as_ref(),
+                    bg.snapshot.session_id.as_deref(),
+                    bg.session_key.as_deref(),
+                );
+                hydrate_transcript_timings_with_index(
+                    &session_index,
+                    &bg_endpoint_key,
+                    &bg.handle.profile.id,
+                    hydration_sid.as_deref(),
+                    &mut items,
+                );
                 bg.transcript = items;
                 notify_workspace = true;
                 index_bg_bump = Some(false);
             }
             AgentEvent::MessageStarted { item } => {
                 let is_assistant = matches!(item, TranscriptItem::Assistant { .. });
+                let is_timed_user = matches!(
+                    item,
+                    TranscriptItem::User {
+                        timestamp_ms: Some(_),
+                        ..
+                    }
+                );
                 let was_unread = bg.has_unread_output;
                 if bg.session_is_fresh_empty_acp {
                     bg.session_is_fresh_empty_acp = false;
@@ -9479,6 +9562,9 @@ impl Workspace {
                     bg.last_active_at = Instant::now();
                 }
                 upsert_transcript_item(&mut bg.transcript, item);
+                if is_timed_user {
+                    index_bg_bump = Some(true);
+                }
                 notify_workspace = is_assistant && !was_unread;
             }
             AgentEvent::MessageUpdated { id, blocks, usage } => {
@@ -10076,6 +10162,14 @@ impl Workspace {
                         bg.snapshot.session_name = Some(t);
                     }
                     bg.transcript = messages;
+                    let bg_endpoint_key = endpoint_key_for_endpoint(&bg.handle.endpoint);
+                    hydrate_transcript_timings_with_index(
+                        &session_index,
+                        &bg_endpoint_key,
+                        &bg.handle.profile.id,
+                        Some(session_id.as_str()),
+                        &mut bg.transcript,
+                    );
                     if usage.is_some() {
                         bg.usage = usage;
                     }
@@ -11708,12 +11802,98 @@ fn resolve_session_locator(
     }
 }
 
-fn upsert_transcript_item(transcript: &mut Vec<TranscriptItem>, item: TranscriptItem) -> usize {
+fn resolve_session_id_for_index(
+    protocol: AgentProtocol,
+    session_file: Option<&PathBuf>,
+    session_id: Option<&str>,
+    session_key: Option<&Path>,
+) -> Option<String> {
+    let locator = resolve_session_locator(protocol, session_file, session_id)
+        .or_else(|| session_key.map(Path::to_path_buf))?;
+    let sid = session_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            locator
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(ToOwned::to_owned)
+        })
+        .unwrap_or_else(|| locator.to_string_lossy().into_owned());
+    (!sid.trim().is_empty()).then_some(sid)
+}
+
+fn hydrate_transcript_timings_with_index(
+    index: &AgentSessionIndex,
+    endpoint_key: &str,
+    profile_id: &str,
+    session_id: Option<&str>,
+    transcript: &mut [TranscriptItem],
+) -> bool {
+    let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if transcript.is_empty() {
+        return false;
+    }
+    let needs_hydration = transcript.iter().any(|item| match item {
+        TranscriptItem::User { timestamp_ms, .. } => timestamp_ms.is_none(),
+        TranscriptItem::Assistant {
+            streaming: false,
+            duration_ms,
+            ..
+        } => duration_ms.is_none(),
+        _ => false,
+    });
+    if !needs_hydration {
+        return false;
+    }
+    let Ok(timings) = index.load_turn_timings(endpoint_key, profile_id, sid) else {
+        return false;
+    };
+    apply_turn_timings(transcript, &timings)
+}
+
+fn upsert_transcript_item(transcript: &mut Vec<TranscriptItem>, mut item: TranscriptItem) -> usize {
     let id = transcript_item_id(&item).to_owned();
     if let Some(idx) = transcript
         .iter()
         .rposition(|entry| transcript_item_id(entry) == id)
     {
+        match (&transcript[idx], &mut item) {
+            (
+                TranscriptItem::User {
+                    timestamp_ms: prev_ts,
+                    ..
+                },
+                TranscriptItem::User { timestamp_ms, .. },
+            ) => {
+                if timestamp_ms.is_none() {
+                    *timestamp_ms = *prev_ts;
+                }
+            }
+            (
+                TranscriptItem::Assistant {
+                    timestamp_ms: prev_ts,
+                    duration_ms: prev_dur,
+                    ..
+                },
+                TranscriptItem::Assistant {
+                    timestamp_ms,
+                    duration_ms,
+                    ..
+                },
+            ) => {
+                if timestamp_ms.is_none() {
+                    *timestamp_ms = *prev_ts;
+                }
+                if duration_ms.is_none() {
+                    *duration_ms = *prev_dur;
+                }
+            }
+            _ => {}
+        }
         transcript[idx] = item;
         idx
     } else {
@@ -11757,6 +11937,7 @@ fn apply_message_updated_to_transcript(
             error_message: None,
             streaming: true,
             timestamp_ms: None,
+            duration_ms: None,
         });
         transcript.len() - 1
     }

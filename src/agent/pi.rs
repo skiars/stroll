@@ -3,6 +3,7 @@ use std::{
     path::{Component, Path, PathBuf},
     sync::mpsc::{self, Sender},
     thread,
+    time::Instant,
 };
 
 use anyhow::{Context, Result};
@@ -236,6 +237,7 @@ struct PiSession {
     startup_refresh_in_flight: bool,
     is_streaming: bool,
     is_compacting: bool,
+    turn_started_at: Option<Instant>,
     streaming_assistant: Option<StreamingAssistant>,
     pending_non_assistant_ids: VecDeque<(String, String)>,
     pending_ui_requests: HashSet<String>,
@@ -265,6 +267,7 @@ impl PiSession {
             startup_refresh_in_flight: true,
             is_streaming: false,
             is_compacting: false,
+            turn_started_at: None,
             streaming_assistant: None,
             pending_non_assistant_ids: VecDeque::new(),
             pending_ui_requests: HashSet::new(),
@@ -295,6 +298,7 @@ impl PiSession {
         self.startup_refresh_in_flight = true;
         self.is_streaming = false;
         self.is_compacting = false;
+        self.turn_started_at = None;
         self.streaming_assistant = None;
         self.pending_non_assistant_ids.clear();
         self.pending_ui_requests.clear();
@@ -675,6 +679,7 @@ impl PiSession {
             "response" => self.handle_response(&record),
             "agent_start" => {
                 self.is_streaming = true;
+                self.turn_started_at = Some(Instant::now());
                 self.emit(AgentEvent::RunStateChanged(AgentRunState::Streaming));
             }
             "agent_end" => {
@@ -693,6 +698,7 @@ impl PiSession {
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 self.flush_unfinished_streaming_assistant(aborted);
+                self.turn_started_at = None;
                 self.emit(AgentEvent::AgentSettled { aborted });
                 self.emit(AgentEvent::RunStateChanged(AgentRunState::Idle));
                 self.send_rpc(
@@ -992,6 +998,7 @@ impl PiSession {
                                     error_message: None,
                                     streaming: true,
                                     timestamp_ms: None,
+                                    duration_ms: None,
                                 });
                             }
                         }
@@ -1456,6 +1463,9 @@ impl PiSession {
                 error_message: None,
                 streaming: false,
                 timestamp_ms: None,
+                duration_ms: self
+                    .turn_started_at
+                    .map(|started| started.elapsed().as_millis() as u64),
             },
         });
     }
@@ -1490,9 +1500,15 @@ impl PiSession {
                 ref mut blocks,
                 ref stop_reason,
                 ref usage,
+                ref mut duration_ms,
                 ..
             } = item
             {
+                if duration_ms.is_none() {
+                    *duration_ms = self
+                        .turn_started_at
+                        .map(|started| started.elapsed().as_millis() as u64);
+                }
                 let aborted = matches!(
                     stop_reason.as_deref(),
                     Some("aborted" | "cancelled" | "error")
@@ -2218,6 +2234,7 @@ pub(crate) fn parse_agent_message(
                     .map(ToOwned::to_owned),
                 streaming,
                 timestamp_ms,
+                duration_ms: None,
             })
         }
         "compactionSummary" => Some(TranscriptItem::CompactionSummary {

@@ -36,7 +36,7 @@ use crate::{
     lsp::fenced_markdown,
     repository::Repository,
     workspace::{
-        Palette, Workspace, compact_icon_button, file_name, icon, pane_scrollbar,
+        Palette, Workspace, compact_icon_button, file_name, git_time, icon, pane_scrollbar,
         scroll_viewport_background, toast, ui_code_font,
     },
 };
@@ -90,6 +90,7 @@ pub(super) enum TranscriptRow {
         body: SharedString,
         raw_text: SharedString,
         fork_entry_id: Option<SharedString>,
+        timestamp_ms: Option<u64>,
     },
     TurnStepsSummary {
         turn_key: SharedString,
@@ -194,6 +195,14 @@ pub(super) enum TranscriptRow {
         from_parent: bool,
         peer_title: Option<SharedString>,
         text: SharedString,
+    },
+    TurnFooter {
+        turn_key: SharedString,
+        selector_id: SharedString,
+        item_idx: usize,
+        duration_ms: Option<u64>,
+        copy_item_idx: Option<usize>,
+        copy_fallback_text: Option<SharedString>,
     },
     WaitingIndicator,
 }
@@ -399,6 +408,7 @@ struct CachedRowSnapshot {
     active_streaming: bool,
     can_fork: bool,
     is_edit_target: bool,
+    user_time_label: Option<SharedString>,
     assistant_text_view: Option<(Entity<TextViewState>, MarkdownExtensions)>,
     user_body_view: Option<Entity<TextViewState>>,
     thinking_view: Option<Entity<TextViewState>>,
@@ -454,6 +464,7 @@ impl CachedRowSnapshot {
             && self.active_streaming == other.active_streaming
             && self.can_fork == other.can_fork
             && self.is_edit_target == other.is_edit_target
+            && self.user_time_label == other.user_time_label
             && self
                 .assistant_text_view
                 .as_ref()
@@ -532,6 +543,9 @@ pub(in crate::workspace) struct AgentTranscriptView {
     expanded_tool_cache: HashMap<SharedString, ToolExpandedContent>,
     running_activity_states: HashMap<SharedString, ThrottledActivityState>,
     running_activity_timer: Task<()>,
+    relative_time_now_secs: i64,
+    relative_time_timer: Task<()>,
+    relative_time_timer_armed: bool,
     pub(super) text_view_cache: HashMap<SharedString, CachedTextView>,
     text_view_focus_ids: HashSet<ElementId>,
     row_pool: HashMap<SharedString, PooledRowView>,
@@ -601,6 +615,9 @@ impl AgentTranscriptView {
             expanded_tool_cache: HashMap::new(),
             running_activity_states: HashMap::new(),
             running_activity_timer: Task::ready(()),
+            relative_time_now_secs: git_time::unix_now(),
+            relative_time_timer: Task::ready(()),
+            relative_time_timer_armed: false,
             text_view_cache: HashMap::new(),
             text_view_focus_ids: HashSet::new(),
             row_pool: HashMap::new(),
@@ -824,6 +841,7 @@ impl AgentTranscriptView {
         self.link_preview_host.update(cx, |host, cx| host.clear(cx));
         self.has_waiting_indicator = false;
         self.editing_from_item = None;
+        self.relative_time_now_secs = git_time::unix_now();
         self.tail_has_visible_assistant = last_item_has_visible_assistant(items);
 
         for (item_idx, item) in items.iter().enumerate() {
@@ -879,6 +897,7 @@ impl AgentTranscriptView {
         self.list_state.splice_with_height_hints(0..0, hints);
         self.list_state.set_follow_mode(FollowMode::Tail);
         self.list_state.scroll_to_end();
+        self.refresh_relative_time_timer(cx);
         self.refresh_find_immediately(cx);
         cx.notify();
     }
@@ -1322,10 +1341,84 @@ impl AgentTranscriptView {
         }
     }
 
+    fn format_relative_user_time(&self, timestamp_ms: u64) -> SharedString {
+        let ts_secs = (timestamp_ms / 1000) as i64;
+        let age = self.relative_time_now_secs.saturating_sub(ts_secs).max(0);
+        SharedString::from(git_time::relative_age(age).into_owned())
+    }
+
+    fn refresh_relative_time_timer(&mut self, cx: &mut Context<Self>) {
+        let has_user_timestamps = self.rows.iter().any(|row| {
+            matches!(
+                row,
+                TranscriptRow::User {
+                    timestamp_ms: Some(_),
+                    ..
+                }
+            )
+        });
+        if !has_user_timestamps {
+            self.relative_time_timer = Task::ready(());
+            self.relative_time_timer_armed = false;
+            return;
+        }
+        if self.relative_time_timer_armed {
+            return;
+        }
+        self.relative_time_timer_armed = true;
+        let weak_view = cx.weak_entity();
+        self.relative_time_timer = cx.spawn(async move |_, cx| {
+            cx.background_executor()
+                .timer(Duration::from_secs(30))
+                .await;
+            _ = weak_view.update(cx, |this, cx| {
+                this.tick_relative_times(cx);
+            });
+        });
+    }
+
+    fn tick_relative_times(&mut self, cx: &mut Context<Self>) {
+        self.relative_time_timer_armed = false;
+        let now_secs = git_time::unix_now();
+        let mut changed = false;
+        if now_secs != self.relative_time_now_secs {
+            self.relative_time_now_secs = now_secs;
+            let mut changed_keys = Vec::new();
+            for (key, entry) in &self.row_pool {
+                if let TranscriptRow::User {
+                    timestamp_ms: Some(ts_ms),
+                    ..
+                } = &entry.snapshot.row
+                {
+                    let next_label = Some(self.format_relative_user_time(*ts_ms));
+                    if entry.snapshot.user_time_label != next_label {
+                        changed_keys.push((key.clone(), next_label));
+                    }
+                }
+            }
+            for (key, next_label) in changed_keys {
+                if let Some(entry) = self.row_pool.get_mut(&key) {
+                    entry.snapshot.user_time_label = next_label.clone();
+                    entry.notified_generation = self.notify_generation;
+                    entry.entity.update(cx, |view, cx| {
+                        view.snapshot.user_time_label = next_label;
+                        cx.notify();
+                    });
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+        self.refresh_relative_time_timer(cx);
+    }
+
     fn rebuild_turn(&mut self, turn_idx: usize, items: &[TranscriptItem], cx: &mut Context<Self>) {
         let Some(turn) = self.turns.get(turn_idx).cloned() else {
             return;
         };
+        self.relative_time_now_secs = git_time::unix_now();
         let is_last_turn = turn_idx + 1 == self.turns.len();
         let old_range = turn.row_range.clone();
         let mut new_rows = build_turn_rows(
@@ -1360,6 +1453,7 @@ impl AgentTranscriptView {
                 }
             }
             if changed_any {
+                self.refresh_relative_time_timer(cx);
                 cx.notify();
             }
             return;
@@ -1426,6 +1520,7 @@ impl AgentTranscriptView {
             self.list_state
                 .remeasure_items(splice_start - 1..splice_start);
         }
+        self.refresh_relative_time_timer(cx);
         cx.notify();
     }
 
@@ -1500,6 +1595,7 @@ impl AgentTranscriptView {
     pub(in crate::workspace) fn scroll_to_bottom(&mut self, cx: &mut Context<Self>) {
         self.list_state.set_follow_mode(FollowMode::Tail);
         self.list_state.scroll_to_end();
+        self.refresh_relative_time_timer(cx);
         self.refresh_find_immediately(cx);
         cx.notify();
     }
@@ -2317,7 +2413,8 @@ impl AgentTranscriptView {
             | TranscriptRow::Custom { item_idx, .. }
             | TranscriptRow::SystemNotice { item_idx, .. }
             | TranscriptRow::SubagentCard { item_idx, .. }
-            | TranscriptRow::SessionMessage { item_idx, .. } => Some(*item_idx),
+            | TranscriptRow::SessionMessage { item_idx, .. }
+            | TranscriptRow::TurnFooter { item_idx, .. } => Some(*item_idx),
             TranscriptRow::TurnStepsSummary { first_item_idx, .. } => Some(*first_item_idx),
             TranscriptRow::WaitingIndicator => None,
         }
@@ -2335,7 +2432,7 @@ impl AgentTranscriptView {
         let colors = Palette::for_mode(cx.theme().mode);
         let body_size = self.font_size;
         let meta_size = derived_meta_size(body_size);
-        let bottom_pad = compute_row_bottom_pad(index, row_count, &row);
+        let bottom_pad = compute_row_bottom_pad(index, row_count, &row, self.rows.get(index + 1));
 
         let Some(key) = row_pool_key(&row) else {
             // Skip pooling for the animated WaitingIndicator.
@@ -2456,7 +2553,7 @@ impl AgentTranscriptView {
         colors: Palette,
         cx: &mut Context<Self>,
     ) -> CachedRowSnapshot {
-        let bottom_pad = compute_row_bottom_pad(index, row_count, &row);
+        let bottom_pad = compute_row_bottom_pad(index, row_count, &row, self.rows.get(index + 1));
         let dim_for_edit = self.compute_dim_for_edit(index, &row);
         let success_color = cx.theme().success;
         let (body_size, md_style) = self.markdown_style(colors, cx);
@@ -2466,6 +2563,7 @@ impl AgentTranscriptView {
         let handlers = self.text_view_handlers(cx);
 
         let mut is_edit_target = false;
+        let mut user_time_label = None;
         let mut expanded_thinking = false;
         let mut expanded_tool = false;
         let mut expanded_session_message = false;
@@ -2480,9 +2578,14 @@ impl AgentTranscriptView {
 
         match &row {
             TranscriptRow::User {
-                item_idx, id, body, ..
+                item_idx,
+                id,
+                body,
+                timestamp_ms,
+                ..
             } => {
                 is_edit_target = self.editing_from_item == Some(*item_idx);
+                user_time_label = timestamp_ms.map(|ts| self.format_relative_user_time(ts));
                 if !body.trim().is_empty() {
                     let cache_key = SharedString::from(format!("agent-user-body:{id}:{item_idx}"));
                     let state = self.get_or_create_static_text_view(
@@ -2628,6 +2731,7 @@ impl AgentTranscriptView {
             active_streaming: self.active_streaming,
             can_fork: self.can_fork,
             is_edit_target,
+            user_time_label,
             assistant_text_view,
             user_body_view,
             thinking_view,
@@ -2638,7 +2742,15 @@ impl AgentTranscriptView {
     }
 }
 
-fn compute_row_bottom_pad(index: usize, row_count: usize, row: &TranscriptRow) -> Pixels {
+fn compute_row_bottom_pad(
+    index: usize,
+    row_count: usize,
+    row: &TranscriptRow,
+    next_row: Option<&TranscriptRow>,
+) -> Pixels {
+    if matches!(next_row, Some(TranscriptRow::TurnFooter { .. })) {
+        return px(4.);
+    }
     if index + 1 == row_count {
         px(12.)
     } else {
@@ -2669,6 +2781,7 @@ fn compute_row_bottom_pad(index: usize, row_count: usize, row: &TranscriptRow) -
                 }
             }
             TranscriptRow::TurnStepsSummary { .. } => px(8.),
+            TranscriptRow::TurnFooter { .. } => px(12.),
             _ => px(12.),
         }
     }
@@ -2713,6 +2826,9 @@ pub(super) fn row_pool_key(row: &TranscriptRow) -> Option<SharedString> {
             ..
         } => SharedString::from(format!("subagent:{session_id}:{item_idx}")),
         TranscriptRow::SessionMessage { key, .. } => SharedString::from(format!("smsg:{key}")),
+        TranscriptRow::TurnFooter { turn_key, .. } => {
+            SharedString::from(format!("footer:{turn_key}"))
+        }
         TranscriptRow::WaitingIndicator => return None,
     })
 }
@@ -2731,6 +2847,7 @@ impl CachedRowSnapshot {
                 body,
                 raw_text,
                 fork_entry_id,
+                ..
             } => self.render_user_row(*item_idx, id, chips, body, raw_text, fork_entry_id.as_ref()),
             TranscriptRow::TurnStepsSummary {
                 turn_key,
@@ -2762,20 +2879,9 @@ impl CachedRowSnapshot {
                 running_activity.as_ref(),
                 *expanded,
             ),
-            TranscriptRow::AssistantTextChunk {
-                item_idx,
-                cache_key,
-                text,
-                streaming,
-                is_last_chunk_of_block,
-                is_last_in_turn,
-                ..
-            } => self.render_assistant_text_chunk(
-                *item_idx,
-                cache_key,
-                text,
-                !*streaming && *is_last_chunk_of_block && *is_last_in_turn,
-            ),
+            TranscriptRow::AssistantTextChunk { cache_key, .. } => {
+                self.render_assistant_text_chunk(cache_key)
+            }
             TranscriptRow::AssistantThinking {
                 item_idx,
                 block_idx,
@@ -2958,6 +3064,20 @@ impl CachedRowSnapshot {
                 *from_parent,
                 peer_title.as_ref(),
                 text,
+            ),
+            TranscriptRow::TurnFooter {
+                turn_key,
+                selector_id,
+                duration_ms,
+                copy_item_idx,
+                copy_fallback_text,
+                ..
+            } => self.render_turn_footer(
+                turn_key,
+                selector_id,
+                *duration_ms,
+                *copy_item_idx,
+                copy_fallback_text.as_ref(),
             ),
             TranscriptRow::WaitingIndicator => div().into_any_element(),
         };
@@ -3533,82 +3653,123 @@ impl CachedRowSnapshot {
                         )
                     }),
             )
-            .when(has_actions, |container| {
+            .when(has_actions || self.user_time_label.is_some(), |container| {
                 let edit_ws = workspace.clone();
                 let fork_ws = workspace.clone();
+                let time_label = self.user_time_label.clone();
                 container.child(
                     h_flex()
                         .w_full()
-                        .justify_end()
+                        .min_h(px(20.))
+                        .justify_between()
                         .items_center()
-                        .gap(px(2.))
-                        .opacity(0.45)
-                        .group_hover(group_id, |bar| bar.opacity(1.))
-                        .when(can_show_fork, |row| {
-                            let entry_id_edit = fork_id_owned.clone().unwrap_or_default();
-                            let entry_id_fork = fork_id_owned.clone().unwrap_or_default();
-                            row.child(
-                                compact_icon_button(
-                                    SharedString::from(format!("agent-user-edit:{item_idx}")),
-                                    IconName::Pencil,
-                                    t!("agent.edit_message_tooltip"),
-                                )
-                                .debug_selector(move || format!("agent-user-edit:{item_idx}"))
-                                .size(px(20.))
-                                .disabled(self.active_streaming)
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(move |_, window, cx| {
-                                    cx.stop_propagation();
-                                    _ = edit_ws.update(cx, |this, cx| {
-                                        this.edit_agent_from_entry(
-                                            entry_id_edit.to_string(),
-                                            item_idx,
-                                            window,
-                                            cx,
-                                        );
-                                    });
-                                }),
-                            )
-                            .child(
-                                compact_icon_button(
-                                    SharedString::from(format!("agent-user-fork:{item_idx}")),
-                                    IconName::GitFork,
-                                    t!("agent.fork_message_tooltip"),
-                                )
-                                .debug_selector(move || format!("agent-user-fork:{item_idx}"))
-                                .size(px(20.))
-                                .disabled(self.active_streaming)
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(move |_, window, cx| {
-                                    cx.stop_propagation();
-                                    _ = fork_ws.update(cx, |this, cx| {
-                                        this.fork_agent_from_entry(
-                                            entry_id_fork.to_string(),
-                                            window,
-                                            cx,
-                                        );
-                                    });
-                                }),
-                            )
-                        })
-                        .when(!copy_text.trim().is_empty(), |row| {
-                            let text = copy_text.clone();
-                            row.child(
-                                compact_icon_button(
-                                    SharedString::from(format!("agent-user-copy:{item_idx}")),
-                                    IconName::Copy,
-                                    t!("messages.copy"),
-                                )
-                                .debug_selector(move || format!("agent-user-copy:{item_idx}"))
-                                .size(px(20.))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(move |_, window, cx| {
-                                    cx.stop_propagation();
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        text.to_string(),
-                                    ));
-                                    toast::copied(text.as_ref(), window, cx);
-                                }),
+                        .gap_2()
+                        .child(div().min_w_0().when_some(time_label, |slot, label| {
+                            slot.debug_selector(move || format!("agent-user-time:{item_idx}"))
+                                .text_size(self.micro_size)
+                                .text_color(colors.muted)
+                                .child(label)
+                        }))
+                        .when(has_actions, |bar| {
+                            bar.child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(2.))
+                                    .opacity(0.45)
+                                    .group_hover(group_id, |bar| bar.opacity(1.))
+                                    .when(can_show_fork, |row| {
+                                        let entry_id_edit =
+                                            fork_id_owned.clone().unwrap_or_default();
+                                        let entry_id_fork =
+                                            fork_id_owned.clone().unwrap_or_default();
+                                        row.child(
+                                            compact_icon_button(
+                                                SharedString::from(format!(
+                                                    "agent-user-edit:{item_idx}"
+                                                )),
+                                                IconName::Pencil,
+                                                t!("agent.edit_message_tooltip"),
+                                            )
+                                            .debug_selector(move || {
+                                                format!("agent-user-edit:{item_idx}")
+                                            })
+                                            .size(px(20.))
+                                            .disabled(self.active_streaming)
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
+                                            .on_click(
+                                                move |_, window, cx| {
+                                                    cx.stop_propagation();
+                                                    _ = edit_ws.update(cx, |this, cx| {
+                                                        this.edit_agent_from_entry(
+                                                            entry_id_edit.to_string(),
+                                                            item_idx,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                },
+                                            ),
+                                        )
+                                        .child(
+                                            compact_icon_button(
+                                                SharedString::from(format!(
+                                                    "agent-user-fork:{item_idx}"
+                                                )),
+                                                IconName::GitFork,
+                                                t!("agent.fork_message_tooltip"),
+                                            )
+                                            .debug_selector(move || {
+                                                format!("agent-user-fork:{item_idx}")
+                                            })
+                                            .size(px(20.))
+                                            .disabled(self.active_streaming)
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
+                                            .on_click(
+                                                move |_, window, cx| {
+                                                    cx.stop_propagation();
+                                                    _ = fork_ws.update(cx, |this, cx| {
+                                                        this.fork_agent_from_entry(
+                                                            entry_id_fork.to_string(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                },
+                                            ),
+                                        )
+                                    })
+                                    .when(!copy_text.trim().is_empty(), |row| {
+                                        let text = copy_text.clone();
+                                        row.child(
+                                            compact_icon_button(
+                                                SharedString::from(format!(
+                                                    "agent-user-copy:{item_idx}"
+                                                )),
+                                                IconName::Copy,
+                                                t!("messages.copy"),
+                                            )
+                                            .debug_selector(move || {
+                                                format!("agent-user-copy:{item_idx}")
+                                            })
+                                            .size(px(20.))
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
+                                            .on_click(
+                                                move |_, window, cx| {
+                                                    cx.stop_propagation();
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(text.to_string()),
+                                                    );
+                                                    toast::copied(text.as_ref(), window, cx);
+                                                },
+                                            ),
+                                        )
+                                    }),
                             )
                         }),
                 )
@@ -3783,18 +3944,10 @@ impl CachedRowSnapshot {
             .into_any_element()
     }
 
-    fn render_assistant_text_chunk(
-        &self,
-        item_idx: usize,
-        cache_key: &SharedString,
-        text: &SharedString,
-        show_copy: bool,
-    ) -> AnyElement {
+    fn render_assistant_text_chunk(&self, cache_key: &SharedString) -> AnyElement {
         let Some((state, extensions)) = self.assistant_text_view.clone() else {
             return div().into_any_element();
         };
-        let copy_ws = self.workspace.clone();
-        let fallback_text = text.clone();
         let group_id = SharedString::from(format!("agent-asst-group:{cache_key}"));
 
         let mut text_view = TextView::new(&state)
@@ -3829,33 +3982,68 @@ impl CachedRowSnapshot {
         v_flex()
             .min_w_0()
             .w_full()
-            .group(group_id.clone())
+            .group(group_id)
             .child(text_view)
-            .when(show_copy && !text.trim().is_empty(), |col| {
-                col.child(
-                    h_flex()
-                        .w_full()
-                        .justify_end()
-                        .pt(px(4.))
-                        .opacity(0.45)
-                        .group_hover(group_id, |bar| bar.opacity(1.))
+            .into_any_element()
+    }
+
+    fn render_turn_footer(
+        &self,
+        turn_key: &SharedString,
+        selector_id: &SharedString,
+        duration_ms: Option<u64>,
+        copy_item_idx: Option<usize>,
+        copy_fallback_text: Option<&SharedString>,
+    ) -> AnyElement {
+        let colors = self.colors;
+        let footer_sel = selector_id.clone();
+        let dur_sel = selector_id.clone();
+        let copy_ws = self.workspace.clone();
+        let fallback_text = copy_fallback_text.cloned().unwrap_or_default();
+
+        h_flex()
+            .id(SharedString::from(format!("agent-turn-footer:{turn_key}")))
+            .debug_selector(move || format!("agent-turn-footer:{footer_sel}"))
+            .w_full()
+            .min_h(px(20.))
+            .justify_between()
+            .items_center()
+            .gap_2()
+            .child(div().min_w_0().when_some(duration_ms, |slot, ms| {
+                slot.debug_selector(move || format!("agent-turn-duration:{dur_sel}"))
+                    .text_size(self.micro_size)
+                    .text_color(colors.muted)
+                    .child(format_turn_duration(ms))
+            }))
+            .when_some(copy_item_idx, |row, cidx| {
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .opacity(0.55)
+                        .hover(|s| s.opacity(1.))
                         .child(
                             compact_icon_button(
-                                SharedString::from(format!("agent-asst-copy:{item_idx}")),
+                                SharedString::from(format!("agent-asst-copy:{cidx}")),
                                 IconName::Copy,
                                 t!("agent.copy_response"),
                             )
-                            .debug_selector(move || format!("agent-asst-copy:{item_idx}"))
+                            .debug_selector(move || format!("agent-asst-copy:{cidx}"))
                             .size(px(20.))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(move |_, window, cx| {
                                 cx.stop_propagation();
                                 let full = copy_ws
                                     .read_with(cx, |this, _| {
-                                        this.agent_panel
-                                            .transcript
-                                            .get(item_idx)
-                                            .map(extract_assistant_conclusion_text)
+                                        let items = this
+                                            .agent_panel
+                                            .focused_subagent_id
+                                            .as_deref()
+                                            .and_then(|sid| this.agent_panel.subagents.get(sid))
+                                            .map_or(
+                                                this.agent_panel.transcript.as_slice(),
+                                                |sub| sub.transcript.as_slice(),
+                                            );
+                                        items.get(cidx).map(extract_assistant_conclusion_text)
                                     })
                                     .ok()
                                     .flatten()
@@ -5575,7 +5763,7 @@ fn build_turn_rows(
             )
         });
 
-    let segments = segment_turn_items(items, item_range, is_last_turn, active_streaming);
+    let segments = segment_turn_items(items, item_range.clone(), is_last_turn, active_streaming);
     let mut rows = Vec::new();
     let mut group_counter = 0usize;
 
@@ -5825,7 +6013,70 @@ fn build_turn_rows(
         }
     }
 
+    if !turn_is_streaming {
+        let last_assistant_idx = item_range
+            .clone()
+            .rev()
+            .find(|&idx| matches!(items[idx], TranscriptItem::Assistant { .. }));
+        if let Some(last_asst_idx) = last_assistant_idx {
+            let duration_ms = slice.iter().rev().find_map(|item| match item {
+                TranscriptItem::Assistant {
+                    duration_ms: Some(ms),
+                    ..
+                } => Some(*ms),
+                _ => None,
+            });
+            let copy_target = item_range.clone().rev().find_map(|idx| {
+                let item = &items[idx];
+                matches!(item, TranscriptItem::Assistant { .. }).then(|| {
+                    let conclusion = extract_assistant_conclusion_text(item);
+                    (!conclusion.is_empty()).then(|| (idx, SharedString::from(conclusion)))
+                })?
+            });
+            if duration_ms.is_some() || copy_target.is_some() {
+                let (copy_item_idx, copy_fallback_text) = match copy_target {
+                    Some((idx, text)) => (Some(idx), Some(text)),
+                    None => (None, None),
+                };
+                rows.push(TranscriptRow::TurnFooter {
+                    turn_key: turn_key.clone(),
+                    selector_id: turn_selector_id.clone(),
+                    item_idx: copy_item_idx.unwrap_or(last_asst_idx),
+                    duration_ms,
+                    copy_item_idx,
+                    copy_fallback_text,
+                });
+            }
+        }
+    }
+
     rows
+}
+
+pub(super) fn format_turn_duration(ms: u64) -> String {
+    if ms < 1_000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{:.1}s", ms as f64 / 1000.0)
+    } else if ms < 3_600_000 {
+        let total_secs = ms / 1_000;
+        let mins = total_secs / 60;
+        let secs = total_secs % 60;
+        if secs == 0 {
+            format!("{mins}m")
+        } else {
+            format!("{mins}m {secs}s")
+        }
+    } else {
+        let total_mins = ms / 60_000;
+        let hours = total_mins / 60;
+        let mins = total_mins % 60;
+        if mins == 0 {
+            format!("{hours}h")
+        } else {
+            format!("{hours}h {mins}m")
+        }
+    }
 }
 
 fn find_tool_call_in_transcript(
@@ -6049,7 +6300,11 @@ pub(super) fn build_rows_for_item(
     out: &mut Vec<TranscriptRow>,
 ) {
     match item {
-        TranscriptItem::User { id, text, .. } => {
+        TranscriptItem::User {
+            id,
+            text,
+            timestamp_ms,
+        } => {
             let parsed = parse_user_message(text);
             out.push(TranscriptRow::User {
                 item_idx,
@@ -6058,6 +6313,7 @@ pub(super) fn build_rows_for_item(
                 body: SharedString::from(parsed.body),
                 raw_text: SharedString::from(text.as_str()),
                 fork_entry_id,
+                timestamp_ms: *timestamp_ms,
             });
         }
         TranscriptItem::Assistant {
@@ -6233,32 +6489,25 @@ pub(super) fn estimate_row_height(
             chips,
             fork_entry_id,
             raw_text,
+            timestamp_ms,
             ..
         } => {
             let chip_height = if chips.is_empty() { 0. } else { 22. };
-            let action_pad = if fork_entry_id.is_some() || !raw_text.trim().is_empty() {
-                24.
-            } else {
-                0.
-            };
+            let action_pad =
+                if fork_entry_id.is_some() || !raw_text.trim().is_empty() || timestamp_ms.is_some()
+                {
+                    24.
+                } else {
+                    0.
+                };
             let lines = estimate_wrapped_lines(body, 38).min(12) as f32;
             px(24. + chip_height + action_pad + lines * 20. * scale)
         }
         TranscriptRow::TurnStepsSummary { .. } => scaled(34.),
-        TranscriptRow::AssistantTextChunk {
-            text,
-            streaming,
-            is_last_chunk_of_block,
-            is_last_in_turn,
-            ..
-        } => {
+        TranscriptRow::TurnFooter { .. } => scaled(24.),
+        TranscriptRow::AssistantTextChunk { text, .. } => {
             let lines = estimate_wrapped_lines(text, 42).clamp(1, 32) as f32;
-            let action_pad = if !*streaming && *is_last_chunk_of_block && *is_last_in_turn {
-                24.
-            } else {
-                0.
-            };
-            px(16. + action_pad + lines * 21. * scale)
+            px(16. + lines * 21. * scale)
         }
         TranscriptRow::BashExecution { output, .. } => {
             if output.trim().is_empty() {
@@ -6796,6 +7045,7 @@ mod unit_tests {
             error_message: None,
             streaming: true,
             timestamp_ms: None,
+            duration_ms: None,
         };
 
         assert!(!super::should_show_waiting_indicator(false, &[]));
@@ -6957,6 +7207,7 @@ mod unit_tests {
                 error_message: None,
                 streaming: false,
                 timestamp_ms: None,
+                duration_ms: None,
             },
         ];
         let single_rows = super::build_turn_rows(
@@ -6969,7 +7220,7 @@ mod unit_tests {
             &HashSet::new(),
             &HashMap::new(),
         );
-        assert_eq!(single_rows.len(), 3);
+        assert_eq!(single_rows.len(), 4);
         assert!(matches!(
             single_rows[1],
             super::TranscriptRow::AssistantThinking { .. }
@@ -6977,6 +7228,14 @@ mod unit_tests {
         assert!(matches!(
             single_rows[2],
             super::TranscriptRow::AssistantTextChunk { .. }
+        ));
+        assert!(matches!(
+            single_rows[3],
+            super::TranscriptRow::TurnFooter {
+                duration_ms: None,
+                copy_item_idx: Some(1),
+                ..
+            }
         ));
 
         // 2. Multi-phase turn across multiple Assistant items segments into Group 1 -> Text 1 -> Group 2 -> Text 2,
@@ -7007,6 +7266,7 @@ mod unit_tests {
                 error_message: None,
                 streaming: false,
                 timestamp_ms: None,
+                duration_ms: None,
             },
             TranscriptItem::Assistant {
                 id: "a3".into(),
@@ -7024,6 +7284,7 @@ mod unit_tests {
                 error_message: None,
                 streaming: true,
                 timestamp_ms: None,
+                duration_ms: None,
             },
         ];
 
@@ -7164,6 +7425,7 @@ mod unit_tests {
                 error_message: None,
                 streaming: true,
                 timestamp_ms: None,
+                duration_ms: None,
             },
         ];
         let rows = super::build_turn_rows(
@@ -7298,6 +7560,7 @@ mod unit_tests {
                 error_message: None,
                 streaming: false,
                 timestamp_ms: None,
+                duration_ms: None,
             },
             // Late non-from_parent SessionMessage must NOT split the turn!
             TranscriptItem::SessionMessage {
@@ -7344,7 +7607,7 @@ mod unit_tests {
             &HashSet::new(),
             &HashMap::new(),
         );
-        assert_eq!(rows.len(), 4);
+        assert_eq!(rows.len(), 5);
         match &rows[1] {
             super::TranscriptRow::TurnStepsSummary {
                 step_count,
@@ -7375,6 +7638,13 @@ mod unit_tests {
             &rows[3],
             super::TranscriptRow::SessionMessage {
                 from_parent: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &rows[4],
+            super::TranscriptRow::TurnFooter {
+                copy_item_idx: Some(1),
                 ..
             }
         ));
@@ -7412,6 +7682,7 @@ mod unit_tests {
                 error_message: None,
                 streaming: false,
                 timestamp_ms: None,
+                duration_ms: None,
             },
         ];
         let err_rows = super::build_turn_rows(
@@ -7466,5 +7737,191 @@ mod unit_tests {
                 ..
             } if message_id.as_ref() == "sm-1" && peer_title.as_deref() == Some("Graph Explorer")
         ));
+    }
+
+    #[test]
+    fn format_turn_duration_covers_ms_seconds_minutes_and_hours() {
+        assert_eq!(super::format_turn_duration(0), "0ms");
+        assert_eq!(super::format_turn_duration(842), "842ms");
+        assert_eq!(super::format_turn_duration(1_000), "1.0s");
+        assert_eq!(super::format_turn_duration(4_250), "4.2s");
+        assert_eq!(super::format_turn_duration(60_000), "1m");
+        assert_eq!(super::format_turn_duration(72_000), "1m 12s");
+        assert_eq!(super::format_turn_duration(3_600_000), "1h");
+        assert_eq!(super::format_turn_duration(3_720_000), "1h 2m");
+    }
+
+    #[test]
+    fn build_turn_rows_emits_unified_turn_footer_for_settled_turns() {
+        use crate::agent::protocol::{AssistantBlock, ToolCallStatus, TranscriptItem};
+        use gpui::SharedString;
+        use serde_json::json;
+        use std::collections::{HashMap, HashSet};
+
+        let make_user = |id: &str, ts: Option<u64>| TranscriptItem::User {
+            id: id.into(),
+            text: "go".into(),
+            timestamp_ms: ts,
+        };
+
+        // Text + duration -> footer has both duration and copy target.
+        let text_items = vec![
+            make_user("u1", Some(1_000)),
+            TranscriptItem::Assistant {
+                id: "a1".into(),
+                blocks: vec![AssistantBlock::Text {
+                    text: "All done.".into(),
+                }],
+                model: None,
+                provider: None,
+                usage: None,
+                stop_reason: Some("end_turn".into()),
+                error_message: None,
+                streaming: false,
+                timestamp_ms: Some(5_200),
+                duration_ms: Some(4_200),
+            },
+        ];
+        let text_rows = super::build_turn_rows(
+            &text_items,
+            0..2,
+            &SharedString::from("u1:0"),
+            &SharedString::from("u1"),
+            true,
+            false,
+            &HashSet::new(),
+            &HashMap::new(),
+        );
+        assert!(matches!(
+            &text_rows[0],
+            super::TranscriptRow::User {
+                timestamp_ms: Some(1_000),
+                ..
+            }
+        ));
+        assert!(matches!(
+            text_rows.last(),
+            Some(super::TranscriptRow::TurnFooter {
+                duration_ms: Some(4_200),
+                copy_item_idx: Some(1),
+                ..
+            })
+        ));
+
+        // Tool-only + duration -> footer shows duration, omits copy.
+        let tool_items = vec![
+            make_user("u2", None),
+            TranscriptItem::Assistant {
+                id: "a2".into(),
+                blocks: vec![AssistantBlock::ToolCall {
+                    id: "tc1".into(),
+                    name: "read".into(),
+                    arguments: json!({}),
+                    arguments_raw: String::new(),
+                    status: ToolCallStatus::Completed,
+                    partial_output: None,
+                    output: Some("ok".into()),
+                    is_error: false,
+                    duration_ms: Some(15),
+                    repo_paths: Vec::new(),
+                }],
+                model: None,
+                provider: None,
+                usage: None,
+                stop_reason: Some("end_turn".into()),
+                error_message: None,
+                streaming: false,
+                timestamp_ms: None,
+                duration_ms: Some(900),
+            },
+        ];
+        let tool_rows = super::build_turn_rows(
+            &tool_items,
+            0..2,
+            &SharedString::from("u2:0"),
+            &SharedString::from("u2"),
+            true,
+            false,
+            &HashSet::new(),
+            &HashMap::new(),
+        );
+        assert!(matches!(
+            tool_rows.last(),
+            Some(super::TranscriptRow::TurnFooter {
+                duration_ms: Some(900),
+                copy_item_idx: None,
+                copy_fallback_text: None,
+                ..
+            })
+        ));
+
+        // Error + duration -> footer shows duration, omits copy.
+        let err_items = vec![
+            make_user("u3", None),
+            TranscriptItem::Assistant {
+                id: "a3".into(),
+                blocks: vec![],
+                model: None,
+                provider: None,
+                usage: None,
+                stop_reason: Some("error".into()),
+                error_message: Some("boom".into()),
+                streaming: false,
+                timestamp_ms: None,
+                duration_ms: Some(300),
+            },
+        ];
+        let err_rows = super::build_turn_rows(
+            &err_items,
+            0..2,
+            &SharedString::from("u3:0"),
+            &SharedString::from("u3"),
+            true,
+            false,
+            &HashSet::new(),
+            &HashMap::new(),
+        );
+        assert!(matches!(
+            err_rows.last(),
+            Some(super::TranscriptRow::TurnFooter {
+                duration_ms: Some(300),
+                copy_item_idx: None,
+                ..
+            })
+        ));
+
+        // Streaming turn -> no footer yet.
+        let streaming_items = vec![
+            make_user("u4", Some(1_000)),
+            TranscriptItem::Assistant {
+                id: "a4".into(),
+                blocks: vec![AssistantBlock::Text {
+                    text: "Working...".into(),
+                }],
+                model: None,
+                provider: None,
+                usage: None,
+                stop_reason: None,
+                error_message: None,
+                streaming: true,
+                timestamp_ms: None,
+                duration_ms: None,
+            },
+        ];
+        let streaming_rows = super::build_turn_rows(
+            &streaming_items,
+            0..2,
+            &SharedString::from("u4:0"),
+            &SharedString::from("u4"),
+            true,
+            true,
+            &HashSet::new(),
+            &HashMap::new(),
+        );
+        assert!(
+            !streaming_rows
+                .iter()
+                .any(|row| matches!(row, super::TranscriptRow::TurnFooter { .. }))
+        );
     }
 }

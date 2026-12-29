@@ -2122,6 +2122,7 @@ fn agent_panel_super_long_session_virtualized_scroll_and_isolation() -> Result<(
             error_message: None,
             streaming: false,
             timestamp_ms: Some(turn as u64 + 1),
+            duration_ms: None,
         });
     }
 
@@ -2868,6 +2869,7 @@ fn agent_panel_streaming_smooth_wheel_scroll_and_scroll_to_bottom_button() -> Re
             error_message: None,
             streaming: i == 19,
             timestamp_ms: Some(i as u64 + 1),
+            duration_ms: None,
         });
     }
     visual.update(|window, cx| {
@@ -5824,6 +5826,7 @@ fn agent_panel_file_url_and_document_links_open_repo_and_outside_files() -> Resu
                         error_message: None,
                         streaming: false,
                         timestamp_ms: None,
+                        duration_ms: None,
                     }],
                 },
                 window,
@@ -6184,6 +6187,7 @@ fn agent_panel_batch2_background_pool_stashing_pruning_and_events() -> Result<()
             error_message: None,
             streaming: true,
             timestamp_ms: None,
+            duration_ms: None,
         },
     });
     // MessageUpdated for unseen id should fallback-insert.
@@ -8473,6 +8477,7 @@ fn agent_panel_acp_compaction_and_interrupted_compaction_settles_spinner_and_all
                 error_message: None,
                 streaming: false,
                 timestamp_ms: None,
+                duration_ms: None,
             },
         ],
     });
@@ -8601,6 +8606,7 @@ fn agent_panel_acp_compaction_and_interrupted_compaction_settles_spinner_and_all
             error_message: None,
             streaming: true,
             timestamp_ms: None,
+            duration_ms: None,
         },
     });
     wait(
@@ -8638,6 +8644,7 @@ fn agent_panel_acp_compaction_and_interrupted_compaction_settles_spinner_and_all
             error_message: None,
             streaming: false,
             timestamp_ms: None,
+            duration_ms: None,
         },
     });
     driver.emit(AgentEvent::CompactionEnded {
@@ -8858,6 +8865,7 @@ fn agent_panel_occupied_codex_session_enters_read_only_mode_and_empty_error_bann
                 error_message: None,
                 streaming: false,
                 timestamp_ms: None,
+                duration_ms: None,
             },
         ],
         usage: Some(AgentUsage {
@@ -8981,6 +8989,7 @@ fn agent_panel_occupied_codex_session_enters_read_only_mode_and_empty_error_bann
                 error_message: None,
                 streaming: false,
                 timestamp_ms: None,
+                duration_ms: None,
             },
         ],
         usage: None,
@@ -9397,6 +9406,7 @@ fn agent_panel_in_place_edit_deletes_old_acp_session_and_supports_two_click_pick
                 error_message: None,
                 streaming: false,
                 timestamp_ms: None,
+                duration_ms: None,
             },
         ],
     });
@@ -10447,6 +10457,7 @@ fn agent_panel_hover_previews_links_and_chips() -> Result<()> {
             error_message: None,
             streaming: false,
             timestamp_ms: None,
+            duration_ms: None,
         },
     });
 
@@ -10824,6 +10835,7 @@ fn agent_panel_cached_movable_scroll_pixels_and_shifted_interactions() -> Result
             error_message: None,
             streaming: false,
             timestamp_ms: Some(turn as u64 * 2 + 1),
+            duration_ms: None,
         });
     }
     // Turn 38 ends with ToolCall so both the link chunk and the tool card stay uncollapsed.
@@ -10858,6 +10870,7 @@ fn agent_panel_cached_movable_scroll_pixels_and_shifted_interactions() -> Result
         error_message: None,
         streaming: false,
         timestamp_ms: Some(77),
+        duration_ms: None,
     });
     items.push(TranscriptItem::User {
         id: "u-39".to_owned(),
@@ -10877,6 +10890,7 @@ fn agent_panel_cached_movable_scroll_pixels_and_shifted_interactions() -> Result
         error_message: None,
         streaming: false,
         timestamp_ms: Some(79),
+        duration_ms: None,
     });
 
     app.update_window(window, |_, window, cx| {
@@ -11261,6 +11275,7 @@ fn agent_panel_vim_focus_browse_interactions_popups_and_isolation() -> Result<()
             error_message: None,
             streaming: false,
             timestamp_ms: None,
+            duration_ms: None,
         });
     }
 
@@ -12128,6 +12143,7 @@ fn agent_panel_collapses_streaming_process_groups_and_auto_collapses_on_new_text
                         error_message: None,
                         streaming: true,
                         timestamp_ms: None,
+                        duration_ms: None,
                     },
                 },
                 window,
@@ -12312,6 +12328,7 @@ fn agent_panel_collapses_streaming_process_groups_and_auto_collapses_on_new_text
                         error_message: None,
                         streaming: false,
                         timestamp_ms: None,
+                        duration_ms: None,
                     },
                 },
                 window,
@@ -12397,6 +12414,7 @@ fn agent_panel_collapses_streaming_process_groups_and_auto_collapses_on_new_text
                         error_message: None,
                         streaming: true,
                         timestamp_ms: None,
+                        duration_ms: None,
                     },
                 },
                 window,
@@ -12572,6 +12590,7 @@ fn agent_panel_collapsed_rows_do_not_overflow_or_clip_at_min_width() -> Result<(
                         error_message: None,
                         streaming: true,
                         timestamp_ms: None,
+                        duration_ms: None,
                     },
                 },
                 window,
@@ -12620,6 +12639,7 @@ fn agent_panel_collapsed_rows_do_not_overflow_or_clip_at_min_width() -> Result<(
                         error_message: None,
                         streaming: false,
                         timestamp_ms: None,
+                        duration_ms: None,
                     },
                 },
                 window,
@@ -15215,6 +15235,7 @@ fn agent_panel_mermaid_renders_without_220px_squish_copies_source_and_opens_prev
                         error_message: None,
                         streaming: false,
                         timestamp_ms: None,
+                        duration_ms: None,
                     }],
                 },
                 window,
@@ -15306,6 +15327,7 @@ fn agent_panel_link_context_menu_opens_docs_workspace_and_copies_paths() -> Resu
                         error_message: None,
                         streaming: false,
                         timestamp_ms: None,
+                        duration_ms: None,
                     }],
                 },
                 window,
@@ -15448,6 +15470,7 @@ fn agent_panel_streaming_link_preview_survives_updates_and_rich_settling() -> Re
                         error_message: None,
                         streaming: true,
                         timestamp_ms: None,
+                        duration_ms: None,
                     },
                 },
                 window,
@@ -15523,6 +15546,7 @@ fn agent_panel_streaming_link_preview_survives_updates_and_rich_settling() -> Re
                         error_message: None,
                         streaming: false,
                         timestamp_ms: None,
+                        duration_ms: None,
                     },
                 },
                 window,
@@ -15610,6 +15634,7 @@ fn agent_panel_path_chip_interactive_preview_survives_collapse_and_shift() -> Re
                         error_message: None,
                         streaming: true,
                         timestamp_ms: None,
+                        duration_ms: None,
                     },
                 },
                 window,
@@ -16362,6 +16387,7 @@ fn agent_panel_subagent_strip_cards_drilldown_permission_cancel_and_gating() -> 
                         error_message: None,
                         streaming: true,
                         timestamp_ms: None,
+                        duration_ms: None,
                     },
                 },
                 window,
@@ -16431,6 +16457,7 @@ fn agent_panel_subagent_strip_cards_drilldown_permission_cancel_and_gating() -> 
                             error_message: None,
                             streaming: false,
                             timestamp_ms: None,
+                            duration_ms: None,
                         },
                     }),
                 },
@@ -17730,6 +17757,7 @@ fn agent_panel_session_content_search_hover_preview_and_manager_batch_delete_acp
                 error_message: None,
                 streaming: false,
                 timestamp_ms: Some(2000),
+                duration_ms: None,
             },
         ];
         index
@@ -17786,6 +17814,7 @@ fn agent_panel_session_content_search_hover_preview_and_manager_batch_delete_acp
                 error_message: None,
                 streaming: false,
                 timestamp_ms: Some(2000),
+                duration_ms: None,
             },
         ],
     });
@@ -20209,6 +20238,7 @@ fn agent_panel_session_manager_layout_and_scroll_with_tall_content() -> Result<(
                                     error_message: None,
                                     streaming: false,
                                     timestamp_ms: Some(2_000 + turn as u64),
+                                    duration_ms: None,
                                 },
                             ]
                         })
@@ -20984,6 +21014,7 @@ fn agent_panel_find_triggers_options_and_excludes_collapsible_content() -> Resul
             error_message: Some("errorNeedle".into()),
             streaming: false,
             timestamp_ms: None,
+            duration_ms: None,
         },
     });
     driver.emit(AgentEvent::AgentSettled { aborted: false });
@@ -21575,6 +21606,7 @@ fn agent_panel_find_steps_offscreen_streams_persists_across_switches_and_vim() -
             error_message: None,
             streaming: true,
             timestamp_ms: None,
+            duration_ms: None,
         },
     });
     visual.executor().advance_clock(Duration::from_millis(120));
@@ -21902,6 +21934,7 @@ fn agent_panel_renders_latex_bracket_and_paren_math_and_copies_source() -> Resul
                         error_message: None,
                         streaming: false,
                         timestamp_ms: None,
+                        duration_ms: None,
                     },
                 },
                 window,
@@ -22072,6 +22105,7 @@ fn agent_panel_subagent_folding_line_clamp_and_auto_collapse() -> Result<()> {
                         error_message: None,
                         streaming: false,
                         timestamp_ms: None,
+                        duration_ms: None,
                     },
                 },
                 window,
@@ -22458,6 +22492,7 @@ fn agent_panel_plan_strip_renders_all_step_statuses_and_readonly_agy_subagent() 
             error_message: None,
             streaming: false,
             timestamp_ms: None,
+            duration_ms: None,
         }],
     });
     wait(visual, "agy-ui-root ready", |v| {
@@ -22795,6 +22830,7 @@ fn coalesce_agent_events_merges_consecutive_updates_and_preserves_order() {
                 error_message: None,
                 streaming: false,
                 timestamp_ms: None,
+                duration_ms: None,
             },
         },
         AgentEvent::MessageUpdated {
@@ -23477,6 +23513,7 @@ fn agent_panel_live_replay_preview_clears_loading_shows_permission_and_settles_i
             error_message: None,
             streaming: true,
             timestamp_ms: None,
+            duration_ms: None,
         },
     ]));
     driver.emit(AgentEvent::InteractionRequested(
@@ -23542,6 +23579,7 @@ fn agent_panel_live_replay_preview_clears_loading_shows_permission_and_settles_i
                 error_message: None,
                 streaming: false,
                 timestamp_ms: None,
+                duration_ms: None,
             },
         ],
     });
@@ -24593,6 +24631,283 @@ fn agent_panel_collapsed_plan_and_subagents_live_ticker() -> Result<()> {
         assert_eq!(key.as_deref(), Some("sub-run"));
         assert!(!has_timer);
     });
+
+    Ok(())
+}
+
+#[test]
+fn user_timestamp_and_unified_turn_footer_layout_for_text_tool_and_error_turns() -> Result<()> {
+    use crate::agent::protocol::AgentSessionSnapshot;
+    use serde_json::json;
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(root.join("src/lib.rs"), "pub fn lib() {}\n")?;
+    init_git_repo(&root)?;
+
+    let (app, workspace, handle) = setup_workspace(
+        &root,
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"acp\"\n[agent.profiles.acp]\nlabel = \"ACP\"\nprotocol = \"acp\"\ncommand = \"acp\"\n",
+        Some("src/lib.rs"),
+    )?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+    visual.update(|window, _| window.activate_window());
+    let (driver, _, _) = attach_mock_acp_agent(visual, &workspace, &root);
+
+    let now_ms = crate::workspace::git_time::unix_now() as u64 * 1000;
+    let transcript = vec![
+        // Turn 0: text + duration -> footer has duration + copy.
+        TranscriptItem::User {
+            id: "u-text".into(),
+            text: "Explain lib.rs".into(),
+            timestamp_ms: Some(now_ms.saturating_sub(120_000)),
+        },
+        TranscriptItem::Assistant {
+            id: "a-text".into(),
+            blocks: vec![AssistantBlock::Text {
+                text: "It exports lib.".into(),
+            }],
+            model: None,
+            provider: None,
+            usage: None,
+            stop_reason: Some("end_turn".into()),
+            error_message: None,
+            streaming: false,
+            timestamp_ms: Some(now_ms.saturating_sub(115_800)),
+            duration_ms: Some(4_200),
+        },
+        // Turn 1: tool-only + duration -> footer has duration, NO copy.
+        TranscriptItem::User {
+            id: "u-tool".into(),
+            text: "Check file".into(),
+            timestamp_ms: Some(now_ms.saturating_sub(60_000)),
+        },
+        TranscriptItem::Assistant {
+            id: "a-tool".into(),
+            blocks: vec![AssistantBlock::ToolCall {
+                id: "tc-only".into(),
+                name: "read".into(),
+                arguments: json!({ "path": "src/lib.rs" }),
+                arguments_raw: "{}".into(),
+                status: ToolCallStatus::Completed,
+                partial_output: None,
+                output: Some("pub fn lib() {}".into()),
+                is_error: false,
+                duration_ms: Some(15),
+                repo_paths: vec!["src/lib.rs".into()],
+            }],
+            model: None,
+            provider: None,
+            usage: None,
+            stop_reason: Some("end_turn".into()),
+            error_message: None,
+            streaming: false,
+            timestamp_ms: Some(now_ms.saturating_sub(59_100)),
+            duration_ms: Some(900),
+        },
+        // Turn 2: error-only + duration -> footer has duration, NO copy.
+        TranscriptItem::User {
+            id: "u-err".into(),
+            text: "Fail please".into(),
+            timestamp_ms: Some(now_ms),
+        },
+        TranscriptItem::Assistant {
+            id: "a-err".into(),
+            blocks: Vec::new(),
+            model: None,
+            provider: None,
+            usage: None,
+            stop_reason: Some("error".into()),
+            error_message: Some("network error".into()),
+            streaming: false,
+            timestamp_ms: Some(now_ms),
+            duration_ms: Some(300),
+        },
+    ];
+
+    driver.emit(AgentEvent::Ready {
+        state: AgentSessionSnapshot {
+            session_id: Some("footer-layout".into()),
+            ..Default::default()
+        },
+        models: Vec::new(),
+        thinking_levels: Vec::new(),
+        messages: transcript,
+    });
+    wait(visual, "transcript loaded with 3 turns", |visual| {
+        visual.update(|_, cx| workspace.read(cx).agent_panel.transcript.len() == 6)
+            && visual.debug_bounds("agent-user-time:0").is_some()
+            && visual.debug_bounds("agent-turn-footer:u-err").is_some()
+    })?;
+    frame(visual);
+
+    let time0 = visual
+        .debug_bounds("agent-user-time:0")
+        .expect("user 0 relative timestamp");
+    let copy0 = visual
+        .debug_bounds("agent-user-copy:0")
+        .expect("user 0 copy button");
+    assert!(
+        time0.right() < copy0.left(),
+        "user timestamp ({time0:?}) should sit to the left of user copy button ({copy0:?})"
+    );
+    assert!(
+        (f32::from(time0.center().y) - f32::from(copy0.center().y)).abs() < 8.0,
+        "user timestamp ({time0:?}) and copy button ({copy0:?}) should share the same footer row"
+    );
+
+    let dur0 = visual
+        .debug_bounds("agent-turn-duration:u-text")
+        .expect("turn 0 duration");
+    let asst_copy1 = visual
+        .debug_bounds("agent-asst-copy:1")
+        .expect("turn 0 assistant copy button");
+    assert!(
+        dur0.right() < asst_copy1.left(),
+        "turn 0 duration ({dur0:?}) should sit to the left of assistant copy button ({asst_copy1:?})"
+    );
+
+    assert!(
+        visual.debug_bounds("agent-turn-footer:u-tool").is_some(),
+        "tool-only turn should render unified footer"
+    );
+    assert!(
+        visual.debug_bounds("agent-turn-duration:u-tool").is_some(),
+        "tool-only turn should show duration"
+    );
+    assert!(
+        visual.debug_bounds("agent-asst-copy:3").is_none(),
+        "tool-only turn must NOT show assistant copy button"
+    );
+
+    assert!(
+        visual.debug_bounds("agent-turn-footer:u-err").is_some(),
+        "error turn should render unified footer"
+    );
+    assert!(
+        visual.debug_bounds("agent-turn-duration:u-err").is_some(),
+        "error turn should show duration"
+    );
+    assert!(
+        visual.debug_bounds("agent-asst-copy:5").is_none(),
+        "error turn must NOT show assistant copy button"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn acp_replay_hydrates_persisted_turn_timings_from_session_index() -> Result<()> {
+    use crate::agent::{AgentSessionSummary, protocol::AgentSessionSnapshot};
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(root.join("src/lib.rs"), "pub fn lib() {}\n")?;
+    init_git_repo(&root)?;
+
+    let (app, workspace, handle) = setup_workspace(
+        &root,
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"acp\"\n[agent.profiles.acp]\nlabel = \"ACP\"\nprotocol = \"acp\"\ncommand = \"acp\"\n",
+        Some("src/lib.rs"),
+    )?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+    visual.update(|window, _| window.activate_window());
+    let (driver, _, _) = attach_mock_acp_agent(visual, &workspace, &root);
+
+    let now_ms = crate::workspace::git_time::unix_now() as u64 * 1000;
+    let saved_user_ts = now_ms.saturating_sub(180_000);
+    let saved_duration = 5_400;
+
+    // Seed persisted timings in the workspace SQLite index (simulating an earlier live turn).
+    visual.update(|_, cx| {
+        let ws = workspace.read(cx);
+        let index = ws.store.agent_session_index();
+        let summary = AgentSessionSummary {
+            id: "acp-replay-1".into(),
+            path: PathBuf::from("acp-replay-1"),
+            cwd: root.clone(),
+            title: "Hydrate timings".into(),
+            updated_at_ms: now_ms,
+            message_count: 2,
+            worktree_name: None,
+            is_main_worktree: true,
+        };
+        let live_transcript = vec![
+            TranscriptItem::User {
+                id: "live-u1".into(),
+                text: "Persisted question".into(),
+                timestamp_ms: Some(saved_user_ts),
+            },
+            TranscriptItem::Assistant {
+                id: "live-a1".into(),
+                blocks: vec![AssistantBlock::Text {
+                    text: "Persisted answer.".into(),
+                }],
+                model: None,
+                provider: None,
+                usage: None,
+                stop_reason: Some("end_turn".into()),
+                error_message: None,
+                streaming: false,
+                timestamp_ms: Some(saved_user_ts + saved_duration),
+                duration_ms: Some(saved_duration),
+            },
+        ];
+        index
+            .upsert_transcript("local", "acp", &summary, &live_transcript, None, None, None)
+            .expect("seed turn timings");
+    });
+
+    // Simulate ACP replay with stripped timestamps & durations.
+    driver.emit(AgentEvent::Ready {
+        state: AgentSessionSnapshot {
+            session_id: Some("acp-replay-1".into()),
+            ..Default::default()
+        },
+        models: Vec::new(),
+        thinking_levels: Vec::new(),
+        messages: vec![
+            TranscriptItem::User {
+                id: "replay-u1".into(),
+                text: "Persisted question".into(),
+                timestamp_ms: None,
+            },
+            TranscriptItem::Assistant {
+                id: "replay-a1".into(),
+                blocks: vec![AssistantBlock::Text {
+                    text: "Persisted answer.".into(),
+                }],
+                model: None,
+                provider: None,
+                usage: None,
+                stop_reason: None,
+                error_message: None,
+                streaming: false,
+                timestamp_ms: None,
+                duration_ms: None,
+            },
+        ],
+    });
+
+    wait(
+        visual,
+        "replayed ACP session hydrated from SQLite",
+        |visual| {
+            visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            matches!(
+                ws.agent_panel.transcript.first(),
+                Some(TranscriptItem::User { timestamp_ms: Some(ts), .. }) if *ts == saved_user_ts
+            ) && matches!(
+                ws.agent_panel.transcript.get(1),
+                Some(TranscriptItem::Assistant { duration_ms: Some(ms), .. }) if *ms == saved_duration
+            )
+        }) && visual.debug_bounds("agent-user-time:0").is_some()
+            && visual.debug_bounds("agent-turn-duration:replay-u1").is_some()
+        },
+    )?;
 
     Ok(())
 }

@@ -39,6 +39,157 @@ pub(crate) struct SessionPreviewMessage {
     pub timestamp_ms: Option<u64>,
 }
 
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct TurnTimingRecord {
+    #[serde(rename = "i")]
+    pub turn_index: usize,
+    #[serde(rename = "h")]
+    pub text_hash: u64,
+    #[serde(rename = "ts", default, skip_serializing_if = "Option::is_none")]
+    pub user_timestamp_ms: Option<u64>,
+    #[serde(rename = "dur", default, skip_serializing_if = "Option::is_none")]
+    pub assistant_duration_ms: Option<u64>,
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn collect_user_turns(transcript: &[TranscriptItem]) -> Vec<(usize, usize, usize, u64)> {
+    let mut turns = Vec::new();
+    let mut current: Option<(usize, usize, u64)> = None;
+    let mut next_turn_idx = 0usize;
+    for (idx, item) in transcript.iter().enumerate() {
+        if let TranscriptItem::User { text, .. } = item {
+            if let Some((turn_idx, user_idx, hash)) = current.take() {
+                turns.push((turn_idx, user_idx, idx, hash));
+            }
+            let hash = fnv1a_64(text.trim().as_bytes());
+            current = Some((next_turn_idx, idx, hash));
+            next_turn_idx += 1;
+        }
+    }
+    if let Some((turn_idx, user_idx, hash)) = current {
+        turns.push((turn_idx, user_idx, transcript.len(), hash));
+    }
+    turns
+}
+
+pub(crate) fn extract_turn_timings(transcript: &[TranscriptItem]) -> Vec<TurnTimingRecord> {
+    let mut out = Vec::new();
+    for (turn_index, user_idx, turn_end, text_hash) in collect_user_turns(transcript) {
+        let user_timestamp_ms = match &transcript[user_idx] {
+            TranscriptItem::User { timestamp_ms, .. } => *timestamp_ms,
+            _ => None,
+        };
+        let assistant_duration_ms =
+            transcript[user_idx + 1..turn_end]
+                .iter()
+                .rev()
+                .find_map(|item| match item {
+                    TranscriptItem::Assistant {
+                        duration_ms: Some(ms),
+                        ..
+                    } => Some(*ms),
+                    _ => None,
+                });
+        if user_timestamp_ms.is_some() || assistant_duration_ms.is_some() {
+            out.push(TurnTimingRecord {
+                turn_index,
+                text_hash,
+                user_timestamp_ms,
+                assistant_duration_ms,
+            });
+        }
+    }
+    out
+}
+
+pub(crate) fn merge_turn_timings(
+    transcript: &[TranscriptItem],
+    existing: &[TurnTimingRecord],
+) -> Vec<TurnTimingRecord> {
+    let mut out = Vec::new();
+    for (turn_index, user_idx, turn_end, text_hash) in collect_user_turns(transcript) {
+        let old = existing
+            .iter()
+            .find(|rec| rec.turn_index == turn_index && rec.text_hash == text_hash);
+        let new_ts = match &transcript[user_idx] {
+            TranscriptItem::User { timestamp_ms, .. } => *timestamp_ms,
+            _ => None,
+        };
+        let new_dur = transcript[user_idx + 1..turn_end]
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                TranscriptItem::Assistant {
+                    duration_ms: Some(ms),
+                    ..
+                } => Some(*ms),
+                _ => None,
+            });
+        let user_timestamp_ms = new_ts.or_else(|| old.and_then(|o| o.user_timestamp_ms));
+        let assistant_duration_ms = new_dur.or_else(|| old.and_then(|o| o.assistant_duration_ms));
+        if user_timestamp_ms.is_some() || assistant_duration_ms.is_some() {
+            out.push(TurnTimingRecord {
+                turn_index,
+                text_hash,
+                user_timestamp_ms,
+                assistant_duration_ms,
+            });
+        }
+    }
+    out
+}
+
+pub(crate) fn apply_turn_timings(
+    transcript: &mut [TranscriptItem],
+    timings: &[TurnTimingRecord],
+) -> bool {
+    if timings.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    let turns = collect_user_turns(transcript);
+    for (turn_index, user_idx, turn_end, text_hash) in turns {
+        let Some(rec) = timings
+            .iter()
+            .find(|rec| rec.turn_index == turn_index && rec.text_hash == text_hash)
+        else {
+            continue;
+        };
+        if let Some(ts) = rec.user_timestamp_ms
+            && let TranscriptItem::User { timestamp_ms, .. } = &mut transcript[user_idx]
+            && timestamp_ms.is_none()
+        {
+            *timestamp_ms = Some(ts);
+            changed = true;
+        }
+        if let Some(dur) = rec.assistant_duration_ms
+            && let Some(asst_idx) = (user_idx + 1..turn_end).rev().find(|&idx| {
+                matches!(
+                    transcript[idx],
+                    TranscriptItem::Assistant {
+                        streaming: false,
+                        ..
+                    }
+                )
+            })
+            && let TranscriptItem::Assistant { duration_ms, .. } = &mut transcript[asst_idx]
+            && duration_ms.is_none()
+        {
+            *duration_ms = Some(dur);
+            changed = true;
+        }
+    }
+    changed
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct IndexedSessionRecord {
     pub summary: AgentSessionSummary,
@@ -311,9 +462,9 @@ impl AgentSessionIndex {
 
         self.database(|db| {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let existing: Option<(i64, String, Option<String>, i64, String)> = tx
+            let existing: Option<(i64, String, Option<String>, i64, String, String)> = tx
                 .query_row(
-                    "SELECT id, cwd, worktree_name, updated_at_ms, title
+                    "SELECT id, cwd, worktree_name, updated_at_ms, title, turn_timings_json
                      FROM agent_sessions
                      WHERE endpoint_key = ?1 AND profile_id = ?2 AND session_id = ?3",
                     params![endpoint_key, profile_id, &summary.id],
@@ -324,12 +475,19 @@ impl AgentSessionIndex {
                             row.get(2)?,
                             row.get(3)?,
                             row.get(4)?,
+                            row.get(5)?,
                         ))
                     },
                 )
                 .optional()?;
 
-            let row_id = if let Some((id, old_cwd, old_wt, old_updated, old_title)) = existing {
+            let row_id = if let Some((id, old_cwd, old_wt, old_updated, old_title, old_timings_json)) =
+                existing
+            {
+                let old_timings: Vec<TurnTimingRecord> =
+                    serde_json::from_str(&old_timings_json).unwrap_or_default();
+                let merged_timings = merge_turn_timings(transcript, &old_timings);
+                let timings_json = serde_json::to_string(&merged_timings)?;
                 let effective_cwd = if cwd_str.is_empty() { old_cwd } else { cwd_str };
                 let effective_wt = summary.worktree_name.clone().or(old_wt);
                 let effective_updated = updated_at.max(old_updated);
@@ -354,7 +512,8 @@ impl AgentSessionIndex {
                          source_size = CASE WHEN ?11 > 0 THEN ?11 ELSE source_size END,
                          tail_preview_json = ?12,
                          edited_files_json = ?13,
-                         search_text = ?14
+                         search_text = ?14,
+                         turn_timings_json = ?15
                      WHERE id = ?1",
                     params![
                         id,
@@ -371,6 +530,7 @@ impl AgentSessionIndex {
                         &tail_json,
                         &edited_json,
                         &extracted.search_text,
+                        &timings_json,
                     ],
                 )?;
                 tx.execute("DELETE FROM agent_sessions_fts WHERE rowid = ?1", [id])?;
@@ -388,13 +548,14 @@ impl AgentSessionIndex {
                 )?;
                 id
             } else {
+                let timings_json = serde_json::to_string(&extract_turn_timings(transcript))?;
                 tx.execute(
                     "INSERT INTO agent_sessions (
                         endpoint_key, profile_id, session_id, path, cwd, title,
                         updated_at_ms, message_count, worktree_name, is_main_worktree,
                         content_indexed, source_path, source_mtime_ms, source_size,
-                        tail_preview_json, edited_files_json, search_text
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, ?11, ?12, ?13, ?14, ?15, ?16)",
+                        tail_preview_json, edited_files_json, search_text, turn_timings_json
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
                     params![
                         endpoint_key,
                         profile_id,
@@ -412,6 +573,7 @@ impl AgentSessionIndex {
                         &tail_json,
                         &edited_json,
                         &extracted.search_text,
+                        &timings_json,
                     ],
                 )?;
                 let id = tx.last_insert_rowid();
@@ -755,6 +917,32 @@ impl AgentSessionIndex {
         })
     }
 
+    pub(crate) fn load_turn_timings(
+        &self,
+        endpoint_key: &str,
+        profile_id: &str,
+        session_id: &str,
+    ) -> Result<Vec<TurnTimingRecord>> {
+        if session_id.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        self.database(|db| {
+            let json: Option<String> = db
+                .query_row(
+                    "SELECT turn_timings_json
+                     FROM agent_sessions
+                     WHERE endpoint_key = ?1 AND profile_id = ?2 AND session_id = ?3",
+                    params![endpoint_key, profile_id, session_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(json) = json.filter(|s| !s.trim().is_empty()) else {
+                return Ok(Vec::new());
+            };
+            Ok(serde_json::from_str(&json).unwrap_or_default())
+        })
+    }
+
     pub(crate) fn index_stats(
         &self,
         endpoint_key: &str,
@@ -820,6 +1008,7 @@ fn open(path: &Path) -> Result<Connection> {
              tail_preview_json TEXT NOT NULL DEFAULT '[]',
              edited_files_json TEXT NOT NULL DEFAULT '[]',
              search_text TEXT NOT NULL DEFAULT '',
+             turn_timings_json TEXT NOT NULL DEFAULT '[]',
              UNIQUE(endpoint_key, profile_id, session_id)
          );
          CREATE INDEX IF NOT EXISTS agent_sessions_lookup
@@ -833,6 +1022,25 @@ fn open(path: &Path) -> Result<Connection> {
              tokenize='trigram'
          );",
     )?;
+    let has_turn_timings: bool = {
+        let mut stmt = db.prepare("PRAGMA table_info(agent_sessions)")?;
+        let mut rows = stmt.query([])?;
+        let mut found = false;
+        while let Some(row) = rows.next()? {
+            let name: String = row.get(1)?;
+            if name == "turn_timings_json" {
+                found = true;
+                break;
+            }
+        }
+        found
+    };
+    if !has_turn_timings {
+        db.execute(
+            "ALTER TABLE agent_sessions ADD COLUMN turn_timings_json TEXT NOT NULL DEFAULT '[]'",
+            [],
+        )?;
+    }
     Ok(db)
 }
 
@@ -1351,6 +1559,7 @@ mod tests {
                 error_message: None,
                 streaming: false,
                 timestamp_ms: Some(2000),
+                duration_ms: None,
             },
         ]
     }
@@ -1509,6 +1718,195 @@ mod tests {
                 .starts_with("Question 11 ")
         );
         assert!(rec.tail_messages[0].text.ends_with('…'));
+
+        Ok(())
+    }
+
+    #[test]
+    fn turn_timings_migrate_merge_preserve_and_drop_on_mismatch() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("legacy.sqlite3");
+        {
+            let db = Connection::open(&db_path)?;
+            db.execute_batch(
+                "CREATE TABLE agent_sessions (
+                    id INTEGER PRIMARY KEY,
+                    endpoint_key TEXT NOT NULL,
+                    profile_id TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    path TEXT NOT NULL,
+                    cwd TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL DEFAULT '',
+                    updated_at_ms INTEGER NOT NULL DEFAULT 0,
+                    message_count INTEGER NOT NULL DEFAULT 0,
+                    worktree_name TEXT,
+                    is_main_worktree INTEGER NOT NULL DEFAULT 1,
+                    content_indexed INTEGER NOT NULL DEFAULT 0,
+                    source_path TEXT NOT NULL DEFAULT '',
+                    source_mtime_ms INTEGER NOT NULL DEFAULT 0,
+                    source_size INTEGER NOT NULL DEFAULT 0,
+                    tail_preview_json TEXT NOT NULL DEFAULT '[]',
+                    edited_files_json TEXT NOT NULL DEFAULT '[]',
+                    search_text TEXT NOT NULL DEFAULT '',
+                    UNIQUE(endpoint_key, profile_id, session_id)
+                );",
+            )?;
+        }
+
+        let index = AgentSessionIndex::new(db_path);
+        let summary = make_summary("acp-1", "ACP session", 50_000);
+        let live_transcript = vec![
+            TranscriptItem::User {
+                id: "u1".into(),
+                text: "First prompt".into(),
+                timestamp_ms: Some(1_700_000_000_000),
+            },
+            TranscriptItem::Assistant {
+                id: "a1".into(),
+                blocks: vec![AssistantBlock::Text {
+                    text: "First reply".into(),
+                }],
+                model: None,
+                provider: None,
+                usage: None,
+                stop_reason: Some("end_turn".into()),
+                error_message: None,
+                streaming: false,
+                timestamp_ms: Some(1_700_000_004_200),
+                duration_ms: Some(4_200),
+            },
+            TranscriptItem::User {
+                id: "u2".into(),
+                text: "Second prompt".into(),
+                timestamp_ms: Some(1_700_000_010_000),
+            },
+            TranscriptItem::Assistant {
+                id: "a2".into(),
+                blocks: vec![AssistantBlock::Text {
+                    text: "Second reply".into(),
+                }],
+                model: None,
+                provider: None,
+                usage: None,
+                stop_reason: Some("end_turn".into()),
+                error_message: None,
+                streaming: false,
+                timestamp_ms: Some(1_700_000_011_500),
+                duration_ms: Some(1_500),
+            },
+        ];
+        index.upsert_transcript("local", "agy", &summary, &live_transcript, None, None, None)?;
+
+        let loaded = index.load_turn_timings("local", "agy", "acp-1")?;
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].user_timestamp_ms, Some(1_700_000_000_000));
+        assert_eq!(loaded[0].assistant_duration_ms, Some(4_200));
+        assert_eq!(loaded[1].user_timestamp_ms, Some(1_700_000_010_000));
+        assert_eq!(loaded[1].assistant_duration_ms, Some(1_500));
+
+        // Re-index with stripped timings (simulating ACP replay) -> stored timings preserved.
+        let mut replay = vec![
+            TranscriptItem::User {
+                id: "r-u1".into(),
+                text: "First prompt".into(),
+                timestamp_ms: None,
+            },
+            TranscriptItem::Assistant {
+                id: "r-a1".into(),
+                blocks: vec![AssistantBlock::Text {
+                    text: "First reply".into(),
+                }],
+                model: None,
+                provider: None,
+                usage: None,
+                stop_reason: None,
+                error_message: None,
+                streaming: false,
+                timestamp_ms: None,
+                duration_ms: None,
+            },
+            TranscriptItem::User {
+                id: "r-u2".into(),
+                text: "Second prompt".into(),
+                timestamp_ms: None,
+            },
+            TranscriptItem::Assistant {
+                id: "r-a2".into(),
+                blocks: vec![AssistantBlock::Text {
+                    text: "Second reply".into(),
+                }],
+                model: None,
+                provider: None,
+                usage: None,
+                stop_reason: None,
+                error_message: None,
+                streaming: false,
+                timestamp_ms: None,
+                duration_ms: None,
+            },
+        ];
+        index.upsert_transcript("local", "agy", &summary, &replay, None, None, None)?;
+        let preserved = index.load_turn_timings("local", "agy", "acp-1")?;
+        assert_eq!(preserved, loaded);
+        assert!(apply_turn_timings(&mut replay, &preserved));
+        assert!(matches!(
+            &replay[0],
+            TranscriptItem::User {
+                timestamp_ms: Some(1_700_000_000_000),
+                ..
+            }
+        ));
+        assert!(matches!(
+            &replay[1],
+            TranscriptItem::Assistant {
+                duration_ms: Some(4_200),
+                ..
+            }
+        ));
+        assert!(matches!(
+            &replay[2],
+            TranscriptItem::User {
+                timestamp_ms: Some(1_700_000_010_000),
+                ..
+            }
+        ));
+        assert!(matches!(
+            &replay[3],
+            TranscriptItem::Assistant {
+                duration_ms: Some(1_500),
+                ..
+            }
+        ));
+
+        // Rewind/edit changes turn 1 text -> old turn 1 timing is dropped, turn 0 kept.
+        let edited = vec![
+            TranscriptItem::User {
+                id: "e-u1".into(),
+                text: "First prompt".into(),
+                timestamp_ms: None,
+            },
+            TranscriptItem::Assistant {
+                id: "e-a1".into(),
+                blocks: vec![],
+                model: None,
+                provider: None,
+                usage: None,
+                stop_reason: None,
+                error_message: None,
+                streaming: false,
+                timestamp_ms: None,
+                duration_ms: None,
+            },
+            TranscriptItem::User {
+                id: "e-u2".into(),
+                text: "Rewritten second prompt".into(),
+                timestamp_ms: None,
+            },
+        ];
+        let merged = merge_turn_timings(&edited, &preserved);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].turn_index, 0);
+        assert_eq!(merged[0].assistant_duration_ms, Some(4_200));
 
         Ok(())
     }

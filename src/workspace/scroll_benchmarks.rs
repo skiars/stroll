@@ -531,6 +531,7 @@ fn build_dense_agent_items(turns: usize) -> Vec<TranscriptItem> {
             error_message: None,
             streaming: false,
             timestamp_ms: Some(turn as u64 * 10 + 5),
+            duration_ms: None,
         });
     }
     items
@@ -958,6 +959,7 @@ fn cross_pane_scroll_with_dense_agent_streaming() -> Result<()> {
         error_message: None,
         streaming: true,
         timestamp_ms: Some(9_999),
+        duration_ms: None,
     };
     bench.app.update_window(bench.handle, |_, window, cx| {
         window.activate_window();

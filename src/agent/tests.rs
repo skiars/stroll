@@ -12444,4 +12444,184 @@ for raw in sys.stdin.buffer:
             "expected Abort during deferred load to send session/cancel for slow-active: {logged:?}"
         );
     }
+
+    #[test]
+    fn acp_live_prompt_records_user_timestamp_and_assistant_duration() {
+        use crate::agent::protocol::AgentDriver as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script_path = write_python_script(
+            dir.path(),
+            "mock_acp_timing.py",
+            r#"#!/usr/bin/env python3
+import json, sys, time
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        emit({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
+    elif method == "session/new":
+        emit({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "acp-timed"}})
+    elif method == "session/prompt":
+        sid = msg["params"]["sessionId"]
+        time.sleep(0.025)
+        emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Done!"}}}})
+        emit({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+"#,
+        );
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let driver = AcpDriver::start(
+            AgentEndpoint::Local,
+            AgentLaunch {
+                repository: repo.clone(),
+                cwd: repo,
+                profile: AgentProfile {
+                    id: "acp-timing".into(),
+                    label: "ACP Timing".into(),
+                    protocol: AgentProtocol::Acp,
+                    command: script_path.to_string_lossy().into_owned(),
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                },
+                session_path: None,
+            },
+        )
+        .unwrap();
+        let events = driver.events();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready { .. } => Some(()),
+            _ => None,
+        });
+
+        driver
+            .send(AgentCommand::Prompt {
+                text: "Measure me".into(),
+                delivery: DeliveryMode::Normal,
+                images: Vec::new(),
+            })
+            .unwrap();
+
+        let user_ts = recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::MessageStarted {
+                item: TranscriptItem::User { timestamp_ms, .. },
+            } => Some(*timestamp_ms),
+            _ => None,
+        });
+        assert!(
+            user_ts.is_some_and(|ts| ts > 0),
+            "expected optimistic user timestamp_ms, got {user_ts:?}"
+        );
+
+        let asst_dur = recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::MessageEnded {
+                item: TranscriptItem::Assistant { duration_ms, .. },
+            } => Some(*duration_ms),
+            _ => None,
+        });
+        assert!(
+            asst_dur.is_some_and(|ms| ms >= 15),
+            "expected assistant duration_ms >= 15ms, got {asst_dur:?}"
+        );
+    }
+
+    #[test]
+    fn pi_live_turn_records_assistant_duration_ms() {
+        use crate::agent::{pi::PiDriver, protocol::AgentDriver as _};
+
+        let dir = tempfile::tempdir().unwrap();
+        let script_path = write_python_script(
+            dir.path(),
+            "mock_pi_timing.py",
+            r#"#!/usr/bin/env python3
+import json, sys, time
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    cmd = json.loads(line)
+    cid = cmd.get("id")
+    ctype = cmd.get("type")
+    if ctype == "get_state":
+        emit({"id": cid, "type": "response", "command": ctype, "success": True, "data": {"sessionId": "pi-timed", "isStreaming": False, "isCompacting": False, "autoCompactionEnabled": True, "messageCount": 0, "pendingMessageCount": 0}})
+    elif ctype == "get_messages":
+        emit({"id": cid, "type": "response", "command": ctype, "success": True, "data": {"messages": []}})
+    elif ctype == "get_available_models":
+        emit({"id": cid, "type": "response", "command": ctype, "success": True, "data": {"models": []}})
+    elif ctype == "get_available_thinking_levels":
+        emit({"id": cid, "type": "response", "command": ctype, "success": True, "data": {"levels": []}})
+    elif ctype == "get_session_stats":
+        emit({"id": cid, "type": "response", "command": ctype, "success": True, "data": {"tokens": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0}, "cost": 0}})
+    elif ctype == "get_fork_messages":
+        emit({"id": cid, "type": "response", "command": ctype, "success": True, "data": {"messages": []}})
+    elif ctype == "prompt":
+        emit({"id": cid, "type": "response", "command": ctype, "success": True, "data": {"disposition": "started"}})
+        emit({"type": "agent_start"})
+        emit({"type": "message_start", "message": {"role": "user", "content": cmd["message"], "timestamp": 1000}})
+        emit({"type": "message_end", "message": {"role": "user", "content": cmd["message"], "timestamp": 1000}})
+        emit({"type": "message_start", "message": {"role": "assistant", "content": [], "stopReason": "pending", "timestamp": 1001}})
+        time.sleep(0.025)
+        emit({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "Pi done."}], "stopReason": "stop", "timestamp": 1002}})
+        emit({"type": "agent_end", "messages": [], "willRetry": False})
+        emit({"type": "agent_settled", "aborted": False})
+"#,
+        );
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let driver = PiDriver::start(
+            AgentEndpoint::Local,
+            AgentLaunch {
+                repository: repo.clone(),
+                cwd: repo,
+                profile: AgentProfile {
+                    id: "pi-timing".into(),
+                    label: "Pi Timing".into(),
+                    protocol: AgentProtocol::PiRpc,
+                    command: script_path.to_string_lossy().into_owned(),
+                    args: vec!["--mode".into(), "rpc".into()],
+                    env: BTreeMap::new(),
+                },
+                session_path: None,
+            },
+        )
+        .unwrap();
+        let events = driver.events();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready { .. } => Some(()),
+            _ => None,
+        });
+
+        driver
+            .send(AgentCommand::Prompt {
+                text: "Time Pi".into(),
+                delivery: DeliveryMode::Normal,
+                images: Vec::new(),
+            })
+            .unwrap();
+
+        let asst_dur = recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::MessageEnded {
+                item: TranscriptItem::Assistant { duration_ms, .. },
+            } => Some(*duration_ms),
+            _ => None,
+        });
+        assert!(
+            asst_dur.is_some_and(|ms| ms >= 15),
+            "expected Pi assistant duration_ms >= 15ms, got {asst_dur:?}"
+        );
+    }
 }
