@@ -256,6 +256,13 @@ impl Review {
         )
     }
 
+    pub(super) fn counts_as_untracked(&self, file: &git::ChangedFile) -> bool {
+        matches!(
+            self.detail.comparison.worktree_mode(),
+            Some(Mode::All | Mode::Unstaged)
+        ) && file.untracked()
+    }
+
     pub(super) fn defer_image_patch(&self, ix: usize, stats_loading: bool) -> bool {
         let file = &self.detail.files[ix];
         let regular = |mode: &str| matches!(mode, "100644" | "100755");
@@ -285,7 +292,7 @@ impl Review {
         for file in &self.detail.files {
             if file.conflict() {
                 stats.remove(&file.path);
-            } else if file.untracked() {
+            } else if self.counts_as_untracked(file) {
                 // A path recreated after staging its deletion can appear in numstat as deleted.
                 match self.stats.get(&file.path) {
                     Some(&stat) => {
@@ -313,13 +320,20 @@ impl Review {
             {
                 continue;
             }
-            let previous = change_stat(&self.stats, &self.detail.files[ix]);
+            let file = &self.detail.files[ix];
+            let previous = change_stat(&self.stats, file);
+            let untracked = self.counts_as_untracked(file);
             Rc::make_mut(&mut self.stats).insert(path, stat);
             if stat != previous {
                 let (old_add, old_del) = previous.counts.unwrap_or_default();
                 let (add, del) = stat.counts.unwrap_or_default();
-                self.totals.0 = self.totals.0 - old_add + add;
-                self.totals.1 = self.totals.1 - old_del + del;
+                let target = if untracked {
+                    &mut self.untracked_totals
+                } else {
+                    &mut self.totals
+                };
+                target.0 = target.0 - old_add + add;
+                target.1 = target.1 - old_del + del;
                 updated = true;
             }
         }
@@ -330,18 +344,27 @@ impl Review {
     }
 
     pub(super) fn update_totals(&mut self) {
-        self.totals = self
-            .detail
-            .files
-            .iter()
-            .enumerate()
-            .filter_map(|(ix, file)| {
-                self.counts
-                    .get(&ix)
-                    .copied()
-                    .or(change_stat(&self.stats, file).counts)
-            })
-            .fold((0, 0), |(a, d), (add, del)| (a + add, d + del));
+        let mut tracked = (0, 0);
+        let mut untracked = (0, 0);
+        for (ix, file) in self.detail.files.iter().enumerate() {
+            let Some((add, del)) = self
+                .counts
+                .get(&ix)
+                .copied()
+                .or(change_stat(&self.stats, file).counts)
+            else {
+                continue;
+            };
+            let target = if self.counts_as_untracked(file) {
+                &mut untracked
+            } else {
+                &mut tracked
+            };
+            target.0 += add;
+            target.1 += del;
+        }
+        self.totals = tracked;
+        self.untracked_totals = untracked;
     }
 
     pub(super) fn reconcile_worktree(&mut self, previous: &mut Self, changed: &HashSet<String>) {

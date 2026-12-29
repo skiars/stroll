@@ -575,7 +575,16 @@ impl GitPanel {
         cx: &Context<Self>,
         colors: Palette,
     ) -> impl IntoElement {
-        let counts = review.totals;
+        let tracked_counts = review.totals;
+        let untracked_counts = review.untracked_totals;
+        let total_files = review.detail.files.len();
+        let untracked_files = review
+            .detail
+            .files
+            .iter()
+            .filter(|file| review.counts_as_untracked(file))
+            .count();
+        let tracked_files = total_files - untracked_files;
         let (title, subtitle) = match &review.detail.comparison {
             Comparison::Versions { .. } => {
                 let title = match self.selection.as_ref() {
@@ -828,9 +837,134 @@ impl GitPanel {
                         div()
                             .debug_selector(|| "git-review-file-count".into())
                             .flex_shrink_0()
-                            .child(file_count(review.detail.files.len())),
+                            .child(file_count(total_files)),
                     )
-                    .child(diff_counts(counts, GIT_TEXT_SIZE, cx)),
+                    .child(if untracked_files == 0 {
+                        diff_counts(tracked_counts, GIT_TEXT_SIZE, cx).into_any_element()
+                    } else {
+                        h_flex()
+                            .id("git-review-diff-counts")
+                            .debug_selector(|| "git-review-diff-counts".into())
+                            .flex_shrink_0()
+                            .gap_2()
+                            .child(diff_counts(tracked_counts, GIT_TEXT_SIZE, cx))
+                            .when(untracked_counts != (0, 0), |row| {
+                                row.child(
+                                    h_flex()
+                                        .debug_selector(|| "git-review-untracked-counts".into())
+                                        .flex_shrink_0()
+                                        .text_size(GIT_TEXT_SIZE)
+                                        .text_color(colors.muted)
+                                        .child("(")
+                                        .child(div().text_color(colors.accent).child("?"))
+                                        .child(
+                                            div()
+                                                .pl(px(3.))
+                                                .text_color(cx.theme().success)
+                                                .child(format!("+{}", untracked_counts.0)),
+                                        )
+                                        .when(untracked_counts.1 > 0, |row| {
+                                            row.child(
+                                                div()
+                                                    .pl_1()
+                                                    .text_color(cx.theme().danger)
+                                                    .child(format!("−{}", untracked_counts.1)),
+                                            )
+                                        })
+                                        .child(")"),
+                                )
+                            })
+                            .managed_tooltip(move |window, cx| {
+                                let total_counts = (
+                                    tracked_counts.0 + untracked_counts.0,
+                                    tracked_counts.1 + untracked_counts.1,
+                                );
+                                Tooltip::element(move |_, cx| {
+                                    v_flex()
+                                        .gap_0p5()
+                                        .text_size(GIT_TEXT_SIZE)
+                                        .child(
+                                            h_flex()
+                                                .justify_between()
+                                                .gap_3()
+                                                .child(t!("git.summary_tracked"))
+                                                .child(
+                                                    h_flex()
+                                                        .gap_2()
+                                                        .child(file_count(tracked_files))
+                                                        .child(diff_counts(
+                                                            tracked_counts,
+                                                            GIT_TEXT_SIZE,
+                                                            cx,
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .justify_between()
+                                                .gap_3()
+                                                .child(t!("git.summary_untracked"))
+                                                .child(
+                                                    h_flex()
+                                                        .gap_2()
+                                                        .child(file_count(untracked_files))
+                                                        .when(untracked_counts != (0, 0), |row| {
+                                                            row.child(
+                                                                h_flex()
+                                                                    .flex_shrink_0()
+                                                                    .gap_1()
+                                                                    .text_size(GIT_TEXT_SIZE)
+                                                                    .child(
+                                                                        div()
+                                                                            .text_color(
+                                                                                cx.theme().success,
+                                                                            )
+                                                                            .child(format!(
+                                                                                "+{}",
+                                                                                untracked_counts.0
+                                                                            )),
+                                                                    )
+                                                                    .when(
+                                                                        untracked_counts.1 > 0,
+                                                                        |row| {
+                                                                            row.child(
+                                                                                div()
+                                                                                    .text_color(
+                                                                                        cx.theme()
+                                                                                            .danger,
+                                                                                    )
+                                                                                    .child(format!(
+                                                                                        "−{}",
+                                                                                        untracked_counts.1
+                                                                                    )),
+                                                                            )
+                                                                        },
+                                                                    ),
+                                                            )
+                                                        }),
+                                                ),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .justify_between()
+                                                .gap_3()
+                                                .child(t!("git.summary_total"))
+                                                .child(
+                                                    h_flex()
+                                                        .gap_2()
+                                                        .child(file_count(total_files))
+                                                        .child(diff_counts(
+                                                            total_counts,
+                                                            GIT_TEXT_SIZE,
+                                                            cx,
+                                                        )),
+                                                ),
+                                        )
+                                })
+                                .build(window, cx)
+                            })
+                            .into_any_element()
+                    }),
             )
             .when(
                 self.snapshot.is_none()

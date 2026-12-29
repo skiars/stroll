@@ -1591,27 +1591,6 @@ fn click(window: &mut Window, cx: &mut App, position: Point<Pixels>) {
     );
 }
 
-fn overflow_position(window: &Window, mode: ThemeMode, row: Bounds<Pixels>) -> Point<Pixels> {
-    let colors = Palette::for_mode(mode);
-    let factor = window.scale_factor();
-    window
-        .painted_quads()
-        .into_iter()
-        .find(|quad| {
-            quad.border_color == colors.border
-                && (20. ..35.).contains(&(quad.bounds.size.width.0 / factor))
-                && (quad.bounds.size.height.0 / factor - 16.).abs() < 1.
-                && quad.bounds.top().0 / factor > row.top().as_f32()
-                && quad.bounds.bottom().0 / factor <= row.bottom().as_f32()
-                && quad.bounds.right().0 / factor < row.right().as_f32()
-        })
-        .map(|quad| {
-            let center = quad.bounds.center();
-            point(px(center.x.0 / factor), px(center.y.0 / factor))
-        })
-        .expect("a visible +N trigger in the head row")
-}
-
 fn render_history_style(
     cx: &mut HeadlessAppContext,
     handle: WindowHandle<Root>,
@@ -1667,12 +1646,38 @@ fn save_history_pane(
 }
 
 #[::core::prelude::v1::test]
-fn commit_history_wraps_titles_and_opens_hidden_refs_without_selecting() -> Result<()> {
+fn commit_history_wraps_titles_and_shows_ref_badges_in_hover_preview() -> Result<()> {
     let fixture = tempfile::tempdir()?;
     create_history(fixture.path(), None);
     let state = tempfile::tempdir()?;
-    let (mut cx, handle, _, panel) = open_history(fixture.path(), state.path(), None, None)?;
+    let paths = PaintedPaths::default();
+    let (mut cx, handle, _, panel) =
+        open_history(fixture.path(), state.path(), Some(paths.clone()), None)?;
     let output = std::env::var_os("STROLL_HISTORY_SCREENSHOTS").map(PathBuf::from);
+    cx.read_entity(&panel, |panel, _| {
+        let head = &panel.commits[0];
+        let refs = &panel.history.as_ref().unwrap().refs[head.oid.as_str()];
+        assert!(
+            refs.iter()
+                .any(|r| r.head && !r.remote && !r.tag && r.label == "HEAD → main"),
+            "HEAD ref flags: {refs:?}"
+        );
+        assert!(
+            refs.iter()
+                .any(|r| r.remote && !r.tag && r.label == "origin/review/long-running-topic"),
+            "remote ref flags: {refs:?}"
+        );
+        assert!(
+            refs.iter()
+                .any(|r| r.tag && !r.remote && r.label == "candidate-with-release-notes"),
+            "tag ref flags: {refs:?}"
+        );
+        assert!(
+            refs.iter()
+                .any(|r| !r.head && !r.remote && !r.tag && r.label == "review/long-running-topic"),
+            "local branch ref flags: {refs:?}"
+        );
+    });
     let mut full_height = px(0.);
     for (mode, width, name) in [
         (ThemeMode::Light, px(300.), "fixture-light.png"),
@@ -1744,29 +1749,106 @@ fn commit_history_wraps_titles_and_opens_hidden_refs_without_selecting() -> Resu
             save_history_pane(&image, head, output, name)?;
         }
         if width == px(230.) {
+            let head_oid = cx.read_entity(&panel, |panel, _| panel.commits[0].oid.clone());
             cx.update_window(handle.into(), |_, window, cx| {
-                let target = overflow_position(window, mode, head);
+                let factor = window.scale_factor();
+                let target = window
+                    .painted_quads()
+                    .into_iter()
+                    .find(|quad| {
+                        color_bytes(quad.border_color) == color_bytes(palette.border)
+                            && (20. ..35.).contains(&(quad.bounds.size.width.0 / factor))
+                            && (quad.bounds.size.height.0 / factor - 16.).abs() < 1.
+                            && quad.bounds.top().0 / factor > head.top().as_f32()
+                            && quad.bounds.bottom().0 / factor <= head.bottom().as_f32()
+                            && quad.bounds.right().0 / factor < head.right().as_f32()
+                    })
+                    .map(|quad| {
+                        let center = quad.bounds.center();
+                        point(px(center.x.0 / factor), px(center.y.0 / factor))
+                    })
+                    .expect("a passive +N badge should be painted in the head row");
                 click(window, cx, target);
                 window.draw(cx).clear(cx);
-                assert!(matches!(
-                    panel.read(cx).selection,
-                    Some(Selection::Worktree(_))
-                ));
                 assert!(
-                    window.painted_quads().iter().any(|quad| {
-                        quad.bounds.size.width.0 >= 298.
-                            && quad.bounds.right().0 > head.right().as_f32()
-                            && quad.bounds.top().0 >= head.top().as_f32()
-                            && quad.bounds.top().0 < head.bottom().as_f32() + 12.
+                    !window.painted_quads().iter().any(|quad| {
+                        quad.bounds.size.width.0 / factor >= 298.
+                            && quad.bounds.right().0 / factor > head.right().as_f32()
+                            && quad.bounds.top().0 / factor >= head.top().as_f32()
+                            && quad.bounds.top().0 / factor < head.bottom().as_f32() + 12.
                     }),
-                    "the overflow popup is painted"
+                    "clicking the passive +N badge must not open an overflow popup"
+                );
+                assert!(
+                    matches!(
+                        &panel.read(cx).selection,
+                        Some(Selection::Commit(oid, _)) if oid == head_oid.as_str()
+                    ),
+                    "clicking the passive +N badge selects the head commit"
                 );
             })?;
-            if let Some(output) = &output {
-                cx.capture_screenshot(handle.into())?
-                    .save(output.join("fixture-narrow-overflow.png"))?;
-            }
         }
+    }
+    for (mode, name) in [
+        (ThemeMode::Light, "fixture-hover-light.png"),
+        (ThemeMode::Dark, "fixture-hover-dark.png"),
+    ] {
+        let (_, head, _) = render_history_style(&mut cx, handle, &panel, mode, px(230.), false)?;
+        let shot = show_commit_preview(&mut cx, handle, head)?;
+        if let Some(output) = &output {
+            fs::create_dir_all(output)?;
+            shot.save(output.join(name))?;
+        }
+        let palette = Palette::for_mode(mode);
+        let lane_color = graph::main_color(mode);
+        let head_refs = cx.read_entity(&panel, |panel, _| {
+            let head = &panel.commits[0];
+            panel.history.as_ref().unwrap().refs[head.oid.as_str()].clone()
+        });
+        cx.update_window(handle.into(), |_, window, _| {
+            let factor = window.scale_factor();
+            let (card, _) = preview_geometry(&paths, window, palette, factor, head)
+                .unwrap_or_else(|| panic!("hover preview card for {mode:?}"));
+            let quads = window.painted_quads();
+            let inside = quads
+                .iter()
+                .filter(|quad| {
+                    let b = quad.bounds.map(|v| px(v.0 / factor));
+                    b.left() >= card.left()
+                        && b.right() <= card.right()
+                        && b.top() >= card.top()
+                        && b.bottom() <= card.bottom()
+                })
+                .collect::<Vec<_>>();
+            for (kind, sample_ref) in [
+                ("HEAD", head_refs.iter().find(|r| r.head).unwrap()),
+                (
+                    "local",
+                    head_refs
+                        .iter()
+                        .find(|r| !r.head && !r.remote && !r.tag)
+                        .unwrap(),
+                ),
+                ("remote", head_refs.iter().find(|r| r.remote).unwrap()),
+                ("tag", head_refs.iter().find(|r| r.tag).unwrap()),
+            ] {
+                let expected = history_rows::ref_badge_colors(sample_ref, lane_color, palette);
+                let fill_bounds = inside.iter().find_map(|quad| {
+                    (quad.background.as_solid().map(color_bytes) == Some(color_bytes(expected.bg)))
+                        .then_some(quad.bounds)
+                });
+                let has_border = fill_bounds.is_some_and(|bounds| {
+                    inside.iter().any(|quad| {
+                        quad.bounds == bounds
+                            && color_bytes(quad.border_color) == color_bytes(expected.border)
+                    })
+                });
+                assert!(
+                    fill_bounds.is_some() && has_border,
+                    "{mode:?} hover preview should paint {kind} badge with expected fill/border"
+                );
+            }
+        })?;
     }
     cx.update_window(handle.into(), |_, window, cx| {
         let history = panel.read(cx).history_scroll.clone();

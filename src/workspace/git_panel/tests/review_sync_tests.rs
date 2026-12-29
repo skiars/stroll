@@ -296,7 +296,10 @@ fn collapsed_untracked_files_show_counts_without_loading_patches() {
             let Some(review) = &panel.review else {
                 return false;
             };
-            if panel.detail_loading || review.totals != (expected, 0) {
+            if panel.detail_loading
+                || review.totals != (0, 0)
+                || review.untracked_totals != (expected, 0)
+            {
                 return false;
             }
             for path in [path, "binary"] {
@@ -313,6 +316,7 @@ fn collapsed_untracked_files_show_counts_without_loading_patches() {
         has_stats(visual, 3)
     });
     assert!(visual.debug_bounds("git-tree-counts:new.txt").is_some());
+    assert!(visual.debug_bounds("git-review-untracked-counts").is_some());
     fs::write(root.join(path), "one\ntwo\nthree\nfour\n").unwrap();
     visual.update(|window, cx| {
         panel.update(cx, |panel, cx| {
@@ -322,6 +326,7 @@ fn collapsed_untracked_files_show_counts_without_loading_patches() {
     wait_for_review(visual, "updated statistics after an edit", |visual| {
         has_stats(visual, 4)
     });
+    assert!(visual.debug_bounds("git-review-untracked-counts").is_some());
     visual.update(|window, cx| {
         panel.update(cx, |panel, cx| panel.toggle_whitespace(window, cx));
     });
@@ -339,11 +344,16 @@ fn collapsed_untracked_files_show_counts_without_loading_patches() {
         })
     });
     visual.update(|_, cx| {
-        assert_eq!(
-            panel.read(cx).review.as_ref().unwrap().stats[path].counts,
-            Some((4, 0))
-        );
+        let review = panel.read(cx).review.as_ref().unwrap();
+        assert_eq!(review.stats[path].counts, Some((4, 0)));
+        assert_eq!(review.totals, (0, 0));
+        assert_eq!(review.untracked_totals, (4, 0));
     });
+    // Clicking the second file can scroll the summary preamble offscreen.
+    assert_eq!(
+        visual.debug_bounds("git-review-untracked-counts").is_some(),
+        visual.debug_bounds("git-review-summary").is_some()
+    );
 }
 
 #[::core::prelude::v1::test]
@@ -3226,4 +3236,128 @@ fn upward_smooth_scroll_from_last_file_bottom_with_real_loading_and_soft_wrap() 
             .is_some_and(|path| path.starts_with("docs_") && path.ends_with(".md")),
         "upward smooth scroll should smoothly cross from tail_*.rs into docs_*.md: start={start_top_file:?}, end={end_top_file:?}"
     );
+}
+
+#[::core::prelude::v1::test]
+fn review_summary_separates_tracked_and_untracked_totals() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("repo");
+    fs::create_dir(&root).unwrap();
+    setup(&root);
+    fs::write(root.join("tracked.txt"), "one\ntwo\nthree\n").unwrap();
+    fs::write(root.join("deleted.txt"), "gone1\ngone2\n").unwrap();
+    command(&root, &["add", "."]);
+    command(&root, &["commit", "-qm", "Initial"]);
+    let head = String::from_utf8(
+        Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+
+    fs::write(root.join("tracked.txt"), "one\ntwo changed\nthree\nfour\n").unwrap();
+    fs::remove_file(root.join("deleted.txt")).unwrap();
+    fs::write(root.join("untracked.txt"), "u1\nu2\nu3\nu4\nu5\n").unwrap();
+    fs::write(root.join("untracked.bin"), b"\0binary").unwrap();
+
+    let mut cx = test_context();
+    let (panel, visual) = open(&mut cx, temp.path(), &root);
+    visual.update(|window, cx| {
+        panel.update(cx, |panel, cx| {
+            panel.set_tree_visible(true, cx);
+            panel.set_files_collapsed(true, cx);
+            panel.load_review(Selection::Worktree(Mode::All), false, window, cx);
+        });
+    });
+    for mode in [Mode::All, Mode::Unstaged] {
+        visual.update(|window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.load_review(Selection::Worktree(mode), false, window, cx);
+            });
+        });
+        wait_for_review(visual, "mixed worktree stats", |visual| {
+            visual.update(|_, cx| {
+                let panel = panel.read(cx);
+                let Some(review) = &panel.review else {
+                    return false;
+                };
+                !panel.detail_loading
+                    && review.totals == (2, 3)
+                    && review.untracked_totals == (5, 0)
+            })
+        });
+        let metadata = visual.debug_bounds("git-review-metadata").unwrap();
+        let diff_counts = visual.debug_bounds("git-review-diff-counts").unwrap();
+        let untracked_counts = visual.debug_bounds("git-review-untracked-counts").unwrap();
+        assert!(metadata.contains(&diff_counts.origin));
+        assert!(diff_counts.right() <= metadata.right() + px(0.5));
+        assert!(diff_counts.contains(&untracked_counts.origin));
+        assert!(untracked_counts.right() <= diff_counts.right() + px(0.5));
+    }
+
+    // Loading the untracked file's patch preserves split totals without moving or double-counting.
+    let tree_row = visual
+        .debug_bounds("git-tree-row:file:untracked.txt")
+        .unwrap();
+    visual.simulate_click(tree_row.center(), Modifiers::default());
+    wait_for_review(visual, "loaded untracked patch", |visual| {
+        visual.update(|_, cx| {
+            let review = panel.read(cx).review.as_ref().unwrap();
+            matches!(
+                review.patches[review.by_path["untracked.txt"]],
+                PatchState::Ready
+            )
+        })
+    });
+    visual.update(|_, cx| {
+        let review = panel.read(cx).review.as_ref().unwrap();
+        assert_eq!(review.totals, (2, 3));
+        assert_eq!(review.untracked_totals, (5, 0));
+    });
+
+    // Staged mode only includes tracked staged changes and hides the untracked indicator.
+    command(&root, &["add", "tracked.txt"]);
+    visual.update(|window, cx| {
+        panel.update(cx, |panel, cx| {
+            panel.load_review(Selection::Worktree(Mode::Staged), false, window, cx);
+        });
+    });
+    wait_for_review(visual, "staged review stats", |visual| {
+        visual.update(|_, cx| {
+            let panel = panel.read(cx);
+            let Some(review) = &panel.review else {
+                return false;
+            };
+            !panel.detail_loading
+                && review.detail.files.len() == 1
+                && review.totals == (2, 1)
+                && review.untracked_totals == (0, 0)
+        })
+    });
+    assert!(visual.debug_bounds("git-review-diff-counts").is_none());
+    assert!(visual.debug_bounds("git-review-untracked-counts").is_none());
+
+    // Commit reviews never report untracked totals or render the untracked indicator.
+    visual.update(|window, cx| {
+        panel.update(cx, |panel, cx| {
+            panel.load_review(Selection::Commit(head.clone(), None), false, window, cx);
+        });
+    });
+    wait_for_review(visual, "commit review stats", |visual| {
+        visual.update(|_, cx| {
+            let panel = panel.read(cx);
+            let Some(review) = &panel.review else {
+                return false;
+            };
+            !panel.detail_loading && review.totals == (5, 0) && review.untracked_totals == (0, 0)
+        })
+    });
+    assert!(visual.debug_bounds("git-review-diff-counts").is_none());
+    assert!(visual.debug_bounds("git-review-untracked-counts").is_none());
 }

@@ -9,10 +9,8 @@ use crate::{git, workspace::ui_code_font};
 
 use super::{
     CommitRow, GIT_BADGE_SIZE, GIT_RESIZE_GUTTER, GIT_TEXT_SIZE, MESSAGE_LINE_HEIGHT, Palette,
-    file_count, icon, inline_arrow::ArrowLabel, quiet_button, text_base_size,
+    file_count, icon, inline_arrow::ArrowLabel, text_base_size,
 };
-
-use gpui_component::popover::Popover;
 
 pub(super) const LEFT_INSET: Pixels = px(8.);
 pub(super) const GRAPH_GAP: Pixels = px(4.);
@@ -54,9 +52,52 @@ fn badge() -> Div {
         .line_height(BADGE_HEIGHT)
 }
 
-fn ref_icon(reference: &git::Reference) -> IconName {
+pub(super) struct RefBadgeColors {
+    pub fg: Hsla,
+    pub bg: Hsla,
+    pub border: Hsla,
+}
+
+pub(super) fn ref_badge_colors(
+    reference: &git::Reference,
+    lane_color: Hsla,
+    colors: Palette,
+) -> RefBadgeColors {
+    let dark = colors.is_dark();
+    if reference.tag {
+        let tint = colors.warning;
+        RefBadgeColors {
+            fg: colors.ink.blend(tint.opacity(0.75)),
+            bg: tint.opacity(if dark { 0.16 } else { 0.12 }),
+            border: tint.opacity(if dark { 0.32 } else { 0.28 }),
+        }
+    } else if reference.remote {
+        let tint = colors.accent;
+        RefBadgeColors {
+            fg: colors.ink.blend(tint.opacity(0.72)),
+            bg: tint.opacity(if dark { 0.15 } else { 0.10 }),
+            border: tint.opacity(if dark { 0.30 } else { 0.24 }),
+        }
+    } else if reference.head {
+        RefBadgeColors {
+            fg: colors.ink.blend(lane_color.opacity(0.72)),
+            bg: lane_color.opacity(if dark { 0.22 } else { 0.16 }),
+            border: lane_color.opacity(if dark { 0.36 } else { 0.26 }),
+        }
+    } else {
+        RefBadgeColors {
+            fg: colors.ink.blend(lane_color.opacity(0.68)),
+            bg: lane_color.opacity(if dark { 0.13 } else { 0.09 }),
+            border: lane_color.opacity(if dark { 0.28 } else { 0.22 }),
+        }
+    }
+}
+
+pub(super) fn ref_icon(reference: &git::Reference) -> IconName {
     if reference.tag {
         IconName::Tag
+    } else if reference.remote {
+        IconName::Cloud
     } else {
         IconName::GitBranch
     }
@@ -284,7 +325,6 @@ fn ref_strip(
         visible.push(width);
         used = next;
     }
-    // Give the first ref (HEAD when present) a chance to stay visible on narrow panes.
     while visible.len() < references.len() && !visible.is_empty() {
         let overflow = more_width(references.len() - visible.len());
         if used + BADGE_GAP + overflow <= budget {
@@ -302,9 +342,8 @@ fn ref_strip(
             visible.push(available);
         }
     }
+    let hidden = references.len() - visible.len();
 
-    let shown = visible.len();
-    let hidden = references.len() - shown;
     h_flex()
         .id("git-commit-refs")
         .h(BADGE_HEIGHT)
@@ -321,83 +360,26 @@ fn ref_strip(
         })
         .children(references.iter().zip(visible).map(|(reference, width)| {
             let label = ArrowLabel::reference(reference);
-            let color = if reference.tag {
-                colors.ink
-            } else {
-                colors.ink.blend(lane_color.opacity(0.68))
-            };
+            let style = ref_badge_colors(reference, lane_color, colors);
             badge()
                 .w(width)
                 .border_1()
-                .border_color(if reference.head {
-                    transparent_black()
-                } else {
-                    colors.border
-                })
-                .bg(if reference.head {
-                    lane_color.opacity(0.16)
-                } else if reference.tag {
-                    colors.elevated
-                } else {
-                    lane_color.opacity(0.08)
-                })
-                .text_color(color)
-                .child(icon(ref_icon(reference), color, REF_ICON.as_f32()))
+                .border_color(style.border)
+                .bg(style.bg)
+                .text_color(style.fg)
+                .child(icon(ref_icon(reference), style.fg, REF_ICON.as_f32()))
                 .child(label.render(div().min_w_0().truncate()))
         }))
         .when(hidden > 0, |row| {
-            let refs = refs.clone();
-            let oid = commit.oid.clone();
-            let label = format!("+{hidden}");
             row.child(
-                Popover::new("git-ref-overflow")
-                    .dropdown_motion()
-                    .offset(px(4.))
-                    .p(px(6.))
-                    .w(px(300.))
-                    .scrollable(false)
-                    .trigger(
-                        quiet_button("git-ref-overflow-trigger")
-                            .h(BADGE_HEIGHT)
-                            .w(more_width(hidden).min(budget))
-                            .p_0()
-                            .rounded(px(4.))
-                            .label_size(GIT_BADGE_SIZE)
-                            .border_1()
-                            .border_color(colors.border)
-                            .label(label)
-                            .accessibility_label(t!("git.more_refs", count = hidden))
-                            .on_click(|_, _, cx| cx.stop_propagation()),
-                    )
-                    .content(move |_, _, _| {
-                        v_flex()
-                            .id("git-hidden-refs")
-                            .max_h(px(224.))
-                            .overflow_y_scroll()
-                            .gap(px(3.))
-                            .text_size(GIT_TEXT_SIZE)
-                            .children(
-                                refs.get(oid.as_str())
-                                    .into_iter()
-                                    .flatten()
-                                    .skip(shown)
-                                    .map(|reference| {
-                                        h_flex()
-                                            .gap_2()
-                                            .px_1()
-                                            .py_0p5()
-                                            .child(icon(
-                                                ref_icon(reference),
-                                                colors.muted,
-                                                REF_ICON.as_f32(),
-                                            ))
-                                            .child(
-                                                ArrowLabel::reference(reference)
-                                                    .render(div().min_w_0()),
-                                            )
-                                    }),
-                            )
-                    }),
+                badge()
+                    .w(more_width(hidden).min(budget))
+                    .justify_center()
+                    .border_1()
+                    .border_color(colors.border)
+                    .bg(colors.soft)
+                    .text_color(colors.muted)
+                    .child(format!("+{hidden}")),
             )
         })
 }

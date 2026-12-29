@@ -47,6 +47,8 @@ pub(crate) struct Reference {
     pub label: String,
     pub tag: bool,
     pub head: bool,
+    #[serde(default)]
+    pub remote: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -175,6 +177,7 @@ pub(crate) fn history(root: &Path) -> Result<History> {
             label: "HEAD".into(),
             tag: false,
             head: true,
+            remote: false,
         });
     }
     for line in output
@@ -222,6 +225,7 @@ pub(crate) fn history(root: &Path) -> Result<History> {
             },
             tag,
             head: is_head,
+            remote: namespace == "remotes",
         };
         let decorations = refs.entry(oid.clone()).or_default();
         if is_head {

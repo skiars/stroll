@@ -305,6 +305,7 @@ struct Review {
     summary_layout: Option<(review::CommitSummaryLayout, Pixels)>,
     openable: Vec<bool>,
     totals: (usize, usize),
+    untracked_totals: (usize, usize),
     counts: Rc<HashMap<usize, (usize, usize)>>,
     stats: Rc<git::ChangeStats>,
     active: Option<usize>,
@@ -2547,6 +2548,7 @@ impl GitPanel {
             let menu_view = weak.clone();
             let left = history_rows::LEFT_INSET + graph[ix].width() + history_rows::GRAPH_GAP;
             let content_width = (width - px(1.) - left - history_rows::right_inset()).max(px(0.));
+            let lane_color = graph[ix].color(mode);
             v_flex()
                 .id(commit.oid.clone())
                 .relative()
@@ -2564,7 +2566,7 @@ impl GitPanel {
                     let commit = commit.clone();
                     let refs = refs.clone();
                     history_preview::attach(row, title_y.clone(), colors, move || {
-                        history_preview::PreviewContent::commit(&commit, &refs)
+                        history_preview::PreviewContent::commit(&commit, &refs, lane_color)
                     })
                 })
                 .on_click(move |event: &ClickEvent, window, cx| {
@@ -2585,7 +2587,7 @@ impl GitPanel {
                     commit.time_labels(now, &locale),
                     &refs,
                     content_width,
-                    graph[ix].color(mode),
+                    lane_color,
                     colors,
                     window,
                     cx,

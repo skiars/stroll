@@ -456,6 +456,7 @@ impl GitPanel {
                             counts: Rc::default(),
                             stats: Rc::default(),
                             totals,
+                            untracked_totals: (0, 0),
                             tree_rows: Default::default(),
                             tree_motion: Default::default(),
                             summary_layout: None,
@@ -1217,6 +1218,7 @@ impl GitPanel {
                 let same_content = assets.content.is_some()
                     && assets.content == review.patch_display[ix].content
                     && review.patch_display[ix].truncated == Some(patch.truncated);
+                let is_untracked = review.counts_as_untracked(&review.detail.files[ix]);
                 let file = &review.detail.files[ix];
                 let counts = |review: &Review| {
                     review
@@ -1245,8 +1247,13 @@ impl GitPanel {
                     Rc::make_mut(&mut review.counts).insert(ix, counts);
                 }
                 let after = counts(review);
-                review.totals.0 = review.totals.0 - before.0 + after.0;
-                review.totals.1 = review.totals.1 - before.1 + after.1;
+                let target = if is_untracked {
+                    &mut review.untracked_totals
+                } else {
+                    &mut review.totals
+                };
+                target.0 = target.0 - before.0 + after.0;
+                target.1 = target.1 - before.1 + after.1;
                 // Index-only changes keep the rendered projection, including expanded context.
                 if !same_content {
                     let patch = scope_diff_document(patch.document, &self.workspace, cx);
