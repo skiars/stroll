@@ -289,6 +289,8 @@ struct ErSubgraphRenderContext<'a> {
     use_html_labels: bool,
     measurer: &'a dyn crate::text::TextMeasurer,
     label_style: &'a crate::text::TextStyle,
+    mermaid_config: &'a merman_core::MermaidConfig,
+    math_renderer: Option<&'a (dyn crate::math::MathRenderer + Send + Sync)>,
     translate_x: f64,
     translate_y: f64,
 }
@@ -343,6 +345,12 @@ fn render_er_subgraph_cluster(
         fmt(height),
     );
     if context.use_html_labels {
+        let content = crate::math::render_math_html_label(
+            &subgraph.title,
+            context.mermaid_config,
+            context.math_renderer,
+        )
+        .unwrap_or_else(|| er_subgraph_label_fragment(subgraph));
         let _ = write!(
             out,
             r#"<g class="cluster-label" transform="translate({}, {})"><foreignObject x="{}" y="{}" width="{}" height="{}"><div xmlns="http://www.w3.org/1999/xhtml" style="display: table-cell; white-space: nowrap; line-height: 1.5; text-align: center;"><span class="nodeLabel" {}>{}</span></div></foreignObject></g>"#,
@@ -353,7 +361,7 @@ fn render_er_subgraph_cluster(
             fmt(title_width),
             fmt(title_height),
             text_style_attr,
-            er_subgraph_label_fragment(subgraph),
+            content,
         );
     } else {
         let _ = write!(
@@ -835,6 +843,8 @@ pub(crate) fn render_er_diagram_svg_model(
         format!("id_{}_{}_{}", rel.entity_a, rel.entity_b, idx)
     }
 
+    let mermaid_config = merman_core::MermaidConfig::from_value(effective_config.clone());
+    let math_renderer = options.math_renderer();
     let subgraph_context = ErSubgraphRenderContext {
         diagram_id,
         data_look,
@@ -842,6 +852,8 @@ pub(crate) fn render_er_diagram_svg_model(
         use_html_labels: edge_html_labels,
         measurer,
         label_style: &label_style,
+        mermaid_config: &mermaid_config,
+        math_renderer,
         translate_x,
         translate_y,
     };
@@ -1097,8 +1109,14 @@ pub(crate) fn render_er_diagram_svg_model(
                     // Mermaid ER relationship labels use the generic HTML edge-label path, so they
                     // inherit `markdownToHTML()` semantics (Markdown emphasis + inline `<br/>`
                     // handling) rather than rendering literal `**...**` marker text.
-                    let html =
-                        crate::text::mermaid_markdown_to_xhtml_label_fragment(rel_text, true);
+                    let html = crate::math::render_math_html_label(
+                        rel_text,
+                        &mermaid_config,
+                        math_renderer,
+                    )
+                    .unwrap_or_else(|| {
+                        crate::text::mermaid_markdown_to_xhtml_label_fragment(rel_text, true)
+                    });
                     out.push_str(&html);
                     out.push_str(r#"</span></div></foreignObject></g></g>"#);
                 } else {
@@ -1279,7 +1297,14 @@ pub(crate) fn render_er_diagram_svg_model(
                     fmt(lw),
                     fmt(lh),
                     measure.label_max_width_px.max(0),
-                    html_label_content(&measure.label, "", true),
+                    html_label_content(
+                        &measure.label,
+                        "",
+                        true,
+                        &mermaid_config,
+                        math_renderer,
+                    )
+                    .0,
                 );
             } else {
                 super::super::label::write_svg_text_markdown_from_create_text_source(
@@ -1297,7 +1322,9 @@ pub(crate) fn render_er_diagram_svg_model(
             label: &crate::er::ErBoxLabel,
             span_style_attr: &str,
             markdown_node_label: bool,
-        ) -> String {
+            mermaid_config: &merman_core::MermaidConfig,
+            math_renderer: Option<&(dyn crate::math::MathRenderer + Send + Sync)>,
+        ) -> (String, bool) {
             let span_class = if markdown_node_label {
                 "nodeLabel markdown-node-label"
             } else {
@@ -1305,18 +1332,36 @@ pub(crate) fn render_er_diagram_svg_model(
             };
             let text = label.rendered_text();
             if text.is_empty() {
-                return format!(r#"<span class="{}"{}></span>"#, span_class, span_style_attr);
+                return (
+                    format!(r#"<span class="{}"{}></span>"#, span_class, span_style_attr),
+                    false,
+                );
+            }
+
+            if let Some(math_html) =
+                crate::math::render_math_html_label(text, mermaid_config, math_renderer)
+            {
+                return (
+                    format!(
+                        r#"<span class="{}"{}>{}</span>"#,
+                        span_class, span_style_attr, math_html
+                    ),
+                    true,
+                );
             }
 
             if label.uses_generic_workaround() {
-                return escape_xml(text);
+                return (escape_xml(text), false);
             }
 
-            format!(
-                r#"<span class="{}"{}>{}</span>"#,
-                span_class,
-                span_style_attr,
-                label.xhtml_fragment()
+            (
+                format!(
+                    r#"<span class="{}"{}>{}</span>"#,
+                    span_class,
+                    span_style_attr,
+                    label.xhtml_fragment()
+                ),
+                false,
             )
         }
 
@@ -1573,7 +1618,21 @@ pub(crate) fn render_er_diagram_svg_model(
 
         let name_w = measure.label_html_width.max(0.0);
         let name_x = -name_w / 2.0;
-        let name_y = oy + name_row_h / 2.0 - line_h / 2.0;
+        let name_math = (entity_wrap_mode == crate::text::WrapMode::HtmlLike).then(|| {
+            html_label_content(
+                &measure.label,
+                &span_style_attr,
+                false,
+                &mermaid_config,
+                math_renderer,
+            )
+        });
+        let name_fo_height = if name_math.as_ref().is_some_and(|(_, is_math)| *is_math) {
+            measure.label_height.max(line_h)
+        } else {
+            line_h
+        };
+        let name_y = oy + name_row_h / 2.0 - name_fo_height / 2.0;
         let name_mw_px = measure.label_text_width_px + 100;
         let _ = write!(
             &mut out,
@@ -1582,15 +1641,16 @@ pub(crate) fn render_er_diagram_svg_model(
             fmt(name_y),
             label_style_attr,
         );
-        if entity_wrap_mode == crate::text::WrapMode::HtmlLike {
+        if let Some((content, is_math)) = name_math {
+            let anchor_attr = if is_math { r#" text-anchor="start""# } else { "" };
             let _ = write!(
                 &mut out,
-                r#"<foreignObject width="{}" height="{}"><div xmlns="http://www.w3.org/1999/xhtml" style="{}display: table-cell; white-space: nowrap; line-height: 1.5; max-width: {}px; text-align: start;">{}</div></foreignObject>"#,
+                r#"<foreignObject width="{}" height="{}"{anchor_attr}><div xmlns="http://www.w3.org/1999/xhtml" style="{}display: table-cell; white-space: nowrap; line-height: 1.5; max-width: {}px; text-align: start;">{}</div></foreignObject>"#,
                 fmt(name_w),
-                fmt(line_h),
+                fmt(name_fo_height),
                 escape_xml(&label_div_color_prefix),
                 name_mw_px.max(0),
-                html_label_content(&measure.label, &span_style_attr, false),
+                content,
             );
         } else {
             super::super::label::write_svg_text_markdown_from_create_text_source(
@@ -1630,32 +1690,48 @@ pub(crate) fn render_er_diagram_svg_model(
             .into_iter()
             .enumerate()
             {
+                let cell_html = (entity_wrap_mode == crate::text::WrapMode::HtmlLike).then(|| {
+                    html_label_content(
+                        label,
+                        &span_style_attr,
+                        false,
+                        &mermaid_config,
+                        math_renderer,
+                    )
+                });
+                let cell_fo_height = if matches!(class, "attribute-keys" | "attribute-comment")
+                    && label.rendered_text().is_empty()
+                {
+                    0.0
+                } else if cell_html.as_ref().is_some_and(|(_, is_math)| *is_math) {
+                    (row_h - measure.text_padding).max(line_h)
+                } else {
+                    line_h
+                };
+                let effective_cell_y = if cell_html.as_ref().is_some_and(|(_, is_math)| *is_math) {
+                    row_top + row_h / 2.0 - cell_fo_height / 2.0
+                } else {
+                    cell_y
+                };
                 let _ = write!(
                     &mut out,
                     r#"<g class="label {}" transform="translate({}, {})" {}>"#,
                     class,
                     fmt(left),
-                    fmt(cell_y),
+                    fmt(effective_cell_y),
                     label_style_attr,
                 );
-                if entity_wrap_mode == crate::text::WrapMode::HtmlLike {
+                if let Some((content, is_math)) = cell_html {
                     let max_width = row.cell_max_widths_px[index];
+                    let anchor_attr = if is_math { r#" text-anchor="start""# } else { "" };
                     let _ = write!(
                         &mut out,
-                        r#"<foreignObject width="{}" height="{}"><div xmlns="http://www.w3.org/1999/xhtml" style="{}display: table-cell; white-space: nowrap; line-height: 1.5; max-width: {}px; text-align: start;">{}</div></foreignObject>"#,
+                        r#"<foreignObject width="{}" height="{}"{anchor_attr}><div xmlns="http://www.w3.org/1999/xhtml" style="{}display: table-cell; white-space: nowrap; line-height: 1.5; max-width: {}px; text-align: start;">{}</div></foreignObject>"#,
                         fmt(row.cell_widths[index]),
-                        fmt(
-                            if matches!(class, "attribute-keys" | "attribute-comment")
-                                && label.rendered_text().is_empty()
-                            {
-                                0.0
-                            } else {
-                                line_h
-                            }
-                        ),
+                        fmt(cell_fo_height),
                         escape_xml(&label_div_color_prefix),
                         max_width.max(0),
-                        html_label_content(label, &span_style_attr, false),
+                        content,
                     );
                 } else {
                     super::super::label::write_svg_text_markdown_from_create_text_source(

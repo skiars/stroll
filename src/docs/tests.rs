@@ -2355,6 +2355,130 @@ fn mermaid_reader_renders_light_and_dark_offscreen() -> Result<()> {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn mermaid_math_renders_light_and_dark_offscreen() -> Result<()> {
+    use gpui_component::ThemeMode;
+    use gpui_wgpu::WgpuHeadlessRenderer;
+
+    let mut app = HeadlessAppContext::with_platform(
+        gpui_platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit_assets::AllAssets),
+        || Ok(Some(Box::new(WgpuHeadlessRenderer::new()?))),
+    );
+    let output = std::env::var_os("STROLL_MERMAID_SCREENSHOTS").map(PathBuf::from);
+    let cases = [
+        (
+            "math-flowchart",
+            concat!(
+                "```mermaid\n",
+                "flowchart LR\n",
+                "A([\"MIR 与 LLVM 管线<br/>修补\"]) --> B[\"$c_{\\text{page}}$ / $c_{\\text{state}}$ / 编译成本\"]\n",
+                "```\n",
+                "\n```mermaid\n",
+                "flowchart LR\n",
+                "X[\"$$\\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}$$\"] --> Y[\"$$\\sum_{i=1}^{n} x_i$$\"]\n",
+                "```\n",
+            ),
+            760.,
+            480.,
+        ),
+        (
+            "math-all-families",
+            concat!(
+                "```mermaid\n",
+                "sequenceDiagram\n",
+                "A->>B: $c_{\\text{page}}$ / $$\\Delta t$$\n",
+                "```\n",
+                "\n```mermaid\n",
+                "classDiagram\n",
+                "class Box {\n  +$c_{\\text{page}}$ cost\n  +f($x$) $$y^2$$ res\n}\n",
+                "```\n",
+                "\n```mermaid\n",
+                "stateDiagram-v2\n",
+                "[*] --> S1\n",
+                "S1 : $c_{\\text{state}}$\n",
+                "S1 --> [*] : $$\\alpha$$\n",
+                "```\n",
+                "\n```mermaid\n",
+                "erDiagram\n",
+                "ITEM ||--o{ COST : \"$c_{\\\\text{page}}$\"\n",
+                "ITEM {\n  float x \"cost $$c_0$$\"\n}\n",
+                "```\n",
+                "\n```mermaid\n",
+                "gantt\n",
+                "  title Plan $T_{\\text{total}}$\n",
+                "  dateFormat YYYY-MM-DD\n",
+                "  section Phase $k$\n",
+                "  Build $c_{\\text{state}}$ :a1, 2026-01-01, 5d\n",
+                "```\n",
+                "\n```mermaid\n",
+                "pie title Cost $C_{\\text{total}}$\n",
+                "  \"$c_{\\\\text{page}}$\" : 40\n",
+                "  \"$$c_{\\\\text{state}}$$\" : 60\n",
+                "```\n",
+            ),
+            760.,
+            1600.,
+        ),
+    ];
+
+    for (mode, name, text_rgb, bg_rgb) in [
+        (ThemeMode::Light, "light", [48u8, 53, 64], [255u8, 255, 255]),
+        (ThemeMode::Dark, "dark", [224u8, 227, 239], [28u8, 29, 34]),
+    ] {
+        app.update(|cx| {
+            gpui_component::init(cx);
+            crate::workspace::apply_theme(mode, cx);
+        });
+        for (case, source, width, height) in cases {
+            let window = app.open_window(size(px(width), px(height)), |window, cx| {
+                cx.new(|cx| {
+                    DocReader::new(
+                        PathBuf::new(),
+                        "mermaid-math.md".into(),
+                        PreparedDocument::new(source.into()).unwrap(),
+                        None,
+                        WeakEntity::new_invalid(),
+                        window,
+                        cx,
+                    )
+                })
+            })?;
+            for _ in 0..8 {
+                app.run_until_parked();
+                app.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))?;
+            }
+            let screenshot = app.capture_screenshot(window.into())?;
+            if let Some(directory) = &output {
+                screenshot.save(directory.join(format!("mermaid-{case}-{name}.png")))?;
+            }
+            if case == "math-flowchart" {
+                // Verify real rendered formula glyphs match the theme foreground polarity
+                // (not hardcoded black in dark mode).
+                let matching_ink = screenshot
+                    .pixels()
+                    .filter(|pixel| {
+                        let [r, g, b, _] = pixel.0;
+                        let dist_text = r.abs_diff(text_rgb[0]) as u16
+                            + g.abs_diff(text_rgb[1]) as u16
+                            + b.abs_diff(text_rgb[2]) as u16;
+                        let dist_bg = r.abs_diff(bg_rgb[0]) as u16
+                            + g.abs_diff(bg_rgb[1]) as u16
+                            + b.abs_diff(bg_rgb[2]) as u16;
+                        dist_text < 60 && dist_bg > 80
+                    })
+                    .count();
+                assert!(
+                    matching_ink > 200,
+                    "{case} {name}: expected theme-colored math/label ink pixels, got {matching_ink}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn document_svg_rasters_follow_ui_fonts_offscreen() -> Result<()> {
     use gpui_component::{Root, Theme, ThemeMode};
     use gpui_wgpu::WgpuHeadlessRenderer;

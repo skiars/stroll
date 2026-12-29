@@ -339,6 +339,12 @@ pub(super) fn measure_state_svg_plain_label(
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct StateMathContext<'a> {
+    pub(crate) config: &'a merman_core::MermaidConfig,
+    pub(crate) renderer: &'a (dyn crate::math::MathRenderer + Send + Sync),
+}
+
 pub(crate) fn measure_state_markdown_label(
     text: &str,
     measurer: &dyn TextMeasurer,
@@ -346,6 +352,37 @@ pub(crate) fn measure_state_markdown_label(
     max_width: Option<f64>,
     wrap_mode: WrapMode,
 ) -> StateLabelMeasurement {
+    measure_state_markdown_label_with_math(text, measurer, style, max_width, wrap_mode, None)
+}
+
+pub(crate) fn measure_state_markdown_label_with_math(
+    text: &str,
+    measurer: &dyn TextMeasurer,
+    style: &TextStyle,
+    max_width: Option<f64>,
+    wrap_mode: WrapMode,
+    math: Option<StateMathContext<'_>>,
+) -> StateLabelMeasurement {
+    if wrap_mode == WrapMode::HtmlLike
+        && let Some(math) = math
+        && let Some(metrics) =
+            crate::math::math_label_metrics_for_layout(crate::math::MathLabelMetricsRequest {
+                measurer,
+                raw_label: text,
+                style,
+                max_width_px: max_width,
+                wrap_mode,
+                config: math.config,
+                math_renderer: Some(math.renderer),
+            })
+    {
+        return StateLabelMeasurement {
+            metrics,
+            uses_html_wrapping_table: false,
+            svg_word_lines: Vec::new(),
+        };
+    }
+
     if wrap_mode != WrapMode::HtmlLike {
         let lines = state_svg_markdown_word_lines(text, measurer, style, max_width, wrap_mode);
         return StateLabelMeasurement {

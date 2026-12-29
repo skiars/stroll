@@ -295,7 +295,7 @@ pub(super) fn layout_sequence_message(
     };
 
     let text = msg.message_text();
-    let is_math_message = text.contains("$$");
+    let is_math_message = crate::math::contains_delimited_math(text);
     let wrapped_text = wrapped_message_text(
         text,
         msg.wrap,

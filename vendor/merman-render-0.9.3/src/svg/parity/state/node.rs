@@ -292,12 +292,19 @@ pub(super) fn render_state_node_svg(
             } else {
                 WrapMode::SvgLike
             };
-            let measurement = crate::state::measure_state_markdown_label(
+            let math_ctx = ctx
+                .math_renderer
+                .map(|renderer| crate::state::StateMathContext {
+                    config: &ctx.mermaid_config,
+                    renderer,
+                });
+            let measurement = crate::state::measure_state_markdown_label_with_math(
                 &label,
                 ctx.measurer,
                 &ctx.text_style,
                 Some(ctx.html_label_wrapping_width),
                 wrap_mode,
+                math_ctx,
             );
             let metrics = &measurement.metrics;
             if let Some(s) = measure_start {
@@ -332,7 +339,18 @@ pub(super) fn render_state_node_svg(
             }
             let label_html_start = timing.start();
             let label_dom = if ctx.html_labels {
-                state_node_label_html(&label, ctx.text_style.font_size)
+                ctx.math_renderer
+                    .and_then(|renderer| {
+                        crate::math::render_math_html_label(
+                            &label,
+                            &ctx.mermaid_config,
+                            Some(renderer),
+                        )
+                        .map(|math| {
+                            format!(r#"<span class="nodeLabel markdown-node-label">{math}</span>"#)
+                        })
+                    })
+                    .unwrap_or_else(|| state_node_label_html(&label, ctx.text_style.font_size))
             } else {
                 state_svg_word_label(&measurement.svg_word_lines, false, None)
             };
@@ -412,6 +430,21 @@ pub(super) fn render_state_node_svg(
             let measure_start = timing.start();
             let measure_plain = |text: &str| {
                 if ctx.html_labels {
+                    if let Some(renderer) = ctx.math_renderer
+                        && let Some(metrics) = crate::math::math_label_metrics_for_layout(
+                            crate::math::MathLabelMetricsRequest {
+                                measurer: ctx.measurer,
+                                raw_label: text,
+                                style: &ctx.text_style,
+                                max_width_px: None,
+                                wrap_mode: WrapMode::HtmlLike,
+                                config: &ctx.mermaid_config,
+                                math_renderer: Some(renderer),
+                            },
+                        )
+                    {
+                        return metrics;
+                    }
                     ctx.measurer
                         .measure_wrapped(text, &ctx.text_style, None, WrapMode::HtmlLike)
                 } else {
@@ -434,10 +467,19 @@ pub(super) fn render_state_node_svg(
             );
             let label_html_start = timing.start();
             let (title_dom, desc_dom) = if ctx.html_labels {
-                (
-                    state_node_label_plain_html(&title),
-                    state_node_label_plain_html(&desc),
-                )
+                let plain_or_math = |text: &str| {
+                    ctx.math_renderer
+                        .and_then(|renderer| {
+                            crate::math::render_math_html_label(
+                                text,
+                                &ctx.mermaid_config,
+                                Some(renderer),
+                            )
+                            .map(|math| format!(r#"<span class="nodeLabel">{math}</span>"#))
+                        })
+                        .unwrap_or_else(|| state_node_label_plain_html(text))
+                };
+                (plain_or_math(&title), plain_or_math(&desc))
             } else {
                 (
                     state_svg_text_label(&title, false, None),
@@ -550,12 +592,19 @@ pub(super) fn render_state_node_svg(
             } else {
                 WrapMode::SvgLike
             };
-            let measurement = crate::state::measure_state_markdown_label(
+            let math_ctx = ctx
+                .math_renderer
+                .map(|renderer| crate::state::StateMathContext {
+                    config: &ctx.mermaid_config,
+                    renderer,
+                });
+            let measurement = crate::state::measure_state_markdown_label_with_math(
                 &label,
                 ctx.measurer,
                 &measure_style,
                 Some(ctx.html_label_wrapping_width),
                 wrap_mode,
+                math_ctx,
             );
             let metrics = &measurement.metrics;
             if let Some(s) = measure_start {
@@ -630,7 +679,30 @@ pub(super) fn render_state_node_svg(
             };
             let label_html_start = timing.start();
             let label_dom = if ctx.html_labels {
-                state_node_label_html_with_style(&label, label_span_style, ctx.text_style.font_size)
+                ctx.math_renderer
+                    .and_then(|renderer| {
+                        crate::math::render_math_html_label(
+                            &label,
+                            &ctx.mermaid_config,
+                            Some(renderer),
+                        )
+                        .map(|math| {
+                            let style_attr = label_span_style
+                                .filter(|s| !s.is_empty())
+                                .map(|s| format!(r#" style="{}""#, escape_xml_display(s)))
+                                .unwrap_or_default();
+                            format!(
+                                r#"<span{style_attr} class="nodeLabel markdown-node-label">{math}</span>"#
+                            )
+                        })
+                    })
+                    .unwrap_or_else(|| {
+                        state_node_label_html_with_style(
+                            &label,
+                            label_span_style,
+                            ctx.text_style.font_size,
+                        )
+                    })
             } else {
                 state_svg_word_label(&measurement.svg_word_lines, false, label_span_style)
             };

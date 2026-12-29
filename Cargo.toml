@@ -62,7 +62,7 @@ lsp-types = { version = "0.97", optional = true }
 markdown = { version = "1", optional = true }
 memchr = "2.8.3"
 memmap2 = "0.9.12"
-merman = { version = "0.9.3", default-features = false, features = ["diagram-class", "diagram-er", "diagram-flowchart", "diagram-gantt", "diagram-pie", "diagram-sequence", "diagram-state", "layout-elk", "svg"], optional = true }
+merman = { version = "0.9.3", default-features = false, features = ["diagram-class", "diagram-er", "diagram-flowchart", "diagram-gantt", "diagram-pie", "diagram-sequence", "diagram-state", "layout-elk", "math", "svg"], optional = true }
 notify = "=8.2.2"
 percent-encoding = { version = "2", optional = true }
 ratex-layout = { version = "0.1.15", optional = true }

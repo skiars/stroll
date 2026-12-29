@@ -8,8 +8,6 @@
 
 pub(crate) mod glyph_svg;
 
-#[cfg(feature = "math")]
-use crate::text::split_html_br_lines;
 use crate::text::{TextMetrics, TextStyle, WrapMode};
 use merman_core::MermaidConfig;
 use serde::{Deserialize, Serialize};
@@ -82,12 +80,19 @@ impl MathRenderer for NoopMathRenderer {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MathDelimiter {
+    Double,
+    Single,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DelimitedMathFragment<'a> {
     pub(crate) leading_text: &'a str,
     #[cfg(feature = "math")]
     pub(crate) formula: &'a str,
     pub(crate) delimited: &'a str,
+    pub(crate) delimiter: MathDelimiter,
 }
 
 #[derive(Debug)]
@@ -96,25 +101,120 @@ pub(crate) struct DelimitedMathLine<'a> {
     pub(crate) trailing_text: &'a str,
 }
 
+pub(crate) fn split_math_lines(text: &str) -> Vec<&str> {
+    let mut lines = Vec::new();
+    for br_line in crate::text::split_html_br_lines(text) {
+        for line in br_line.split('\n') {
+            lines.push(line.strip_suffix('\r').unwrap_or(line));
+        }
+    }
+    lines
+}
+
+fn is_escaped(bytes: &[u8], pos: usize) -> bool {
+    let mut backslashes = 0usize;
+    let mut idx = pos;
+    while idx > 0 && bytes[idx - 1] == b'\\' {
+        backslashes += 1;
+        idx -= 1;
+    }
+    backslashes % 2 == 1
+}
+
+fn find_closing_double_dollar(text: &str, from: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = from;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'$' && bytes[i + 1] == b'$' && !is_escaped(bytes, i) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_closing_single_dollar(text: &str, open: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let prev = text[..open].chars().next_back();
+    if prev.is_some_and(|ch| ch.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let next = text[open + 1..].chars().next()?;
+    if next.is_ascii_whitespace() || next == '$' {
+        return None;
+    }
+
+    let mut i = open + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && !is_escaped(bytes, i) {
+            if bytes.get(i + 1) == Some(&b'$') {
+                // Encountered `$$` before closing single `$`; abort so outer loop handles `$$`.
+                return None;
+            }
+            let before = text[open + 1..i].chars().next_back();
+            let after = text[i + 1..].chars().next();
+            let valid_close = !before.is_some_and(|ch| ch.is_ascii_whitespace())
+                && !after.is_some_and(|ch| ch.is_ascii_alphanumeric());
+            if valid_close {
+                let formula = &text[open + 1..i];
+                if !formula.trim().is_empty() {
+                    return Some(i);
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 pub(crate) fn parse_delimited_math_line(text: &str) -> Option<DelimitedMathLine<'_>> {
+    let bytes = text.as_bytes();
     let mut fragments = Vec::new();
     let mut search_from = 0usize;
+    let mut i = 0usize;
 
-    while let Some(start_rel) = text[search_from..].find("$$") {
-        let start = search_from + start_rel;
-        let content_start = start + 2;
-        let Some(end_rel) = text[content_start..].find("$$") else {
-            break;
-        };
-        let end_start = content_start + end_rel;
-        let end = end_start + 2;
-        fragments.push(DelimitedMathFragment {
-            leading_text: &text[search_from..start],
-            #[cfg(feature = "math")]
-            formula: &text[content_start..end_start],
-            delimited: &text[start..end],
-        });
-        search_from = end;
+    while i < bytes.len() {
+        if bytes[i] != b'$' || is_escaped(bytes, i) {
+            i += 1;
+            continue;
+        }
+        if bytes.get(i + 1) == Some(&b'$') {
+            let content_start = i + 2;
+            if let Some(end_start) = find_closing_double_dollar(text, content_start) {
+                let formula = &text[content_start..end_start];
+                if !formula.trim().is_empty() {
+                    let end = end_start + 2;
+                    fragments.push(DelimitedMathFragment {
+                        leading_text: &text[search_from..i],
+                        #[cfg(feature = "math")]
+                        formula,
+                        delimited: &text[i..end],
+                        delimiter: MathDelimiter::Double,
+                    });
+                    search_from = end;
+                    i = end;
+                    continue;
+                }
+            }
+            // Skip unmatched `$$` pair marker as plain text.
+            i += 2;
+            continue;
+        }
+        if let Some(end_start) = find_closing_single_dollar(text, i) {
+            let content_start = i + 1;
+            let end = end_start + 1;
+            fragments.push(DelimitedMathFragment {
+                leading_text: &text[search_from..i],
+                #[cfg(feature = "math")]
+                formula: &text[content_start..end_start],
+                delimited: &text[i..end],
+                delimiter: MathDelimiter::Single,
+            });
+            search_from = end;
+            i = end;
+            continue;
+        }
+        i += 1;
     }
 
     (!fragments.is_empty()).then_some(DelimitedMathLine {
@@ -124,9 +224,109 @@ pub(crate) fn parse_delimited_math_line(text: &str) -> Option<DelimitedMathLine<
 }
 
 pub(crate) fn contains_delimited_math(text: &str) -> bool {
-    crate::text::split_html_br_lines(text)
+    if !text.contains('$') {
+        return false;
+    }
+    split_math_lines(text)
         .into_iter()
         .any(|line| parse_delimited_math_line(line).is_some())
+}
+
+#[cfg(feature = "math")]
+fn escape_math_adjacent_text(
+    text: &str,
+    preserve_leading: bool,
+    preserve_trailing: bool,
+) -> String {
+    let escaped = escape_plain_math_text(text);
+    if escaped.is_empty() {
+        return escaped;
+    }
+    let has_leading_space = preserve_leading
+        && escaped
+            .chars()
+            .next()
+            .is_some_and(crate::text::is_html_collapsible_ascii_whitespace);
+    let has_trailing_space = preserve_trailing
+        && escaped
+            .chars()
+            .next_back()
+            .is_some_and(crate::text::is_html_collapsible_ascii_whitespace);
+    if !has_leading_space && !has_trailing_space {
+        return escaped;
+    }
+    let trimmed = escaped.trim_matches(crate::text::is_html_collapsible_ascii_whitespace);
+    if trimmed.is_empty() {
+        return "&#160;".to_string();
+    }
+    let mut out = String::with_capacity(trimmed.len() + 12);
+    if has_leading_space {
+        out.push_str("&#160;");
+    }
+    out.push_str(trimmed);
+    if has_trailing_space {
+        out.push_str("&#160;");
+    }
+    out
+}
+
+#[cfg(feature = "math")]
+fn escape_plain_math_text(text: &str) -> String {
+    let decoded = crate::entities::decode_mermaid_entities_for_render_text(text);
+    let mut out = String::with_capacity(decoded.len());
+    let s = decoded.as_ref();
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'<' => {
+                out.push_str("&lt;");
+                i += 1;
+            }
+            b'>' => {
+                out.push_str("&gt;");
+                i += 1;
+            }
+            b'&' => {
+                // Preserve valid existing XML entities such as `&amp;`, `&lt;`, `&gt;`,
+                // `&quot;`, `&apos;`, and numeric references `&#...;`.
+                if let Some(len) = valid_xml_entity_len(&s[i..]) {
+                    out.push_str(&s[i..i + len]);
+                    i += len;
+                } else {
+                    out.push_str("&amp;");
+                    i += 1;
+                }
+            }
+            _ => {
+                let ch = s[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    out
+}
+
+#[cfg(feature = "math")]
+fn valid_xml_entity_len(tail: &str) -> Option<usize> {
+    let rest = tail.strip_prefix('&')?;
+    let semi = rest.find(';')?;
+    if semi == 0 || semi > 16 {
+        return None;
+    }
+    let body = &rest[..semi];
+    let valid = if let Some(hex) = body
+        .strip_prefix("#x")
+        .or_else(|| body.strip_prefix("#X"))
+    {
+        !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    } else if let Some(dec) = body.strip_prefix('#') {
+        !dec.is_empty() && dec.bytes().all(|b| b.is_ascii_digit())
+    } else {
+        matches!(body, "amp" | "lt" | "gt" | "quot" | "apos")
+    };
+    valid.then_some(semi + 2)
 }
 
 pub(crate) struct MathLabelMetricsRequest<'a> {
@@ -139,6 +339,39 @@ pub(crate) struct MathLabelMetricsRequest<'a> {
     pub(crate) math_renderer: Option<&'a (dyn MathRenderer + Send + Sync)>,
 }
 
+fn preserve_adjacent_nbsp(
+    text: &str,
+    preserve_leading: bool,
+    preserve_trailing: bool,
+) -> String {
+    let has_leading_space = preserve_leading
+        && text
+            .chars()
+            .next()
+            .is_some_and(crate::text::is_html_collapsible_ascii_whitespace);
+    let has_trailing_space = preserve_trailing
+        && text
+            .chars()
+            .next_back()
+            .is_some_and(crate::text::is_html_collapsible_ascii_whitespace);
+    if !has_leading_space && !has_trailing_space {
+        return text.to_string();
+    }
+    let trimmed = text.trim_matches(crate::text::is_html_collapsible_ascii_whitespace);
+    if trimmed.is_empty() {
+        return "\u{a0}".to_string();
+    }
+    let mut out = String::with_capacity(trimmed.len() + 4);
+    if has_leading_space {
+        out.push('\u{a0}');
+    }
+    out.push_str(trimmed);
+    if has_trailing_space {
+        out.push('\u{a0}');
+    }
+    out
+}
+
 fn measure_text_fragment(
     measurer: &dyn crate::text::TextMeasurer,
     text: &str,
@@ -149,38 +382,46 @@ fn measure_text_fragment(
 
 fn measure_mixed_math_line(
     measurer: &dyn crate::text::TextMeasurer,
-    line: &str,
+    parsed: DelimitedMathLine<'_>,
     style: &TextStyle,
     config: &MermaidConfig,
     math_renderer: &(dyn MathRenderer + Send + Sync),
 ) -> Option<(f64, f64)> {
-    let start = line.find("$$")?;
-    let content_start = start + 2;
-    let end_start = line[content_start..].rfind("$$")? + content_start;
-    if line[content_start..end_start].contains("$$") {
-        return None;
-    }
-
     let mut width = 0.0_f64;
     let mut height = 0.0_f64;
-    for text in [&line[..start], &line[end_start + 2..]] {
-        if text.is_empty() {
-            continue;
+
+    for (idx, fragment) in parsed.fragments.iter().enumerate() {
+        if !fragment.leading_text.is_empty() {
+            let decoded = crate::entities::decode_mermaid_entities_for_render_text(
+                fragment.leading_text,
+            );
+            let visible = crate::entities::decode_entities_minimal_cow(decoded.as_ref());
+            let spaced = preserve_adjacent_nbsp(visible.as_ref(), idx > 0, true);
+            let metrics = measure_text_fragment(measurer, &spaced, style);
+            width += metrics.width.max(0.0);
+            height = height.max(metrics.height.max(0.0));
         }
-        let metrics = measure_text_fragment(measurer, text, style);
+
+        let math_metrics = math_renderer.measure_html_label(
+            fragment.delimited,
+            config,
+            style,
+            Some(10_000.0),
+            WrapMode::HtmlLike,
+        )?;
+        width += math_metrics.width.max(0.0);
+        height = height.max(math_metrics.height.max(0.0));
+    }
+
+    if !parsed.trailing_text.is_empty() {
+        let decoded =
+            crate::entities::decode_mermaid_entities_for_render_text(parsed.trailing_text);
+        let visible = crate::entities::decode_entities_minimal_cow(decoded.as_ref());
+        let spaced = preserve_adjacent_nbsp(visible.as_ref(), true, false);
+        let metrics = measure_text_fragment(measurer, &spaced, style);
         width += metrics.width.max(0.0);
         height = height.max(metrics.height.max(0.0));
     }
-
-    let math_metrics = math_renderer.measure_html_label(
-        &line[start..end_start + 2],
-        config,
-        style,
-        Some(10_000.0),
-        WrapMode::HtmlLike,
-    )?;
-    width += math_metrics.width.max(0.0);
-    height = height.max(math_metrics.height.max(0.0));
 
     Some((width, height.max(1.0)))
 }
@@ -189,7 +430,7 @@ fn measure_mixed_math_label(
     request: &MathLabelMetricsRequest<'_>,
     math_renderer: &(dyn MathRenderer + Send + Sync),
 ) -> Option<TextMetrics> {
-    if !request.raw_label.contains("$$") {
+    if !contains_delimited_math(request.raw_label) {
         return None;
     }
     math_renderer.render_html_label(request.raw_label, request.config)?;
@@ -198,13 +439,13 @@ fn measure_mixed_math_label(
     let mut width = 0.0_f64;
     let mut height = 0.0_f64;
     let mut line_count = 0usize;
-    for line in crate::text::split_html_br_lines(request.raw_label) {
+    for line in split_math_lines(request.raw_label) {
         line_count += 1;
-        let (line_width, line_height) = if line.contains("$$") {
+        let (line_width, line_height) = if let Some(parsed) = parse_delimited_math_line(line) {
             saw_math = true;
             measure_mixed_math_line(
                 request.measurer,
-                line,
+                parsed,
                 request.style,
                 request.config,
                 math_renderer,
@@ -233,7 +474,7 @@ fn measure_mixed_math_label(
 pub(crate) fn math_label_metrics_for_layout(
     request: MathLabelMetricsRequest<'_>,
 ) -> Option<TextMetrics> {
-    if request.wrap_mode != WrapMode::HtmlLike || !request.raw_label.contains("$$") {
+    if request.wrap_mode != WrapMode::HtmlLike || !contains_delimited_math(request.raw_label) {
         return None;
     }
     let math_renderer = request.math_renderer?;
@@ -254,7 +495,7 @@ pub(crate) fn render_math_html_label(
     config: &MermaidConfig,
     math_renderer: Option<&(dyn MathRenderer + Send + Sync)>,
 ) -> Option<String> {
-    if !text.contains("$$") {
+    if !contains_delimited_math(text) {
         return None;
     }
     let rendered = math_renderer?.render_html_label(text, config)?;
@@ -284,19 +525,30 @@ impl RatexMathRenderer {
         text.replace("\\\\", "\\")
     }
 
-    fn math_only_lines(text: &str) -> Option<Vec<String>> {
+    fn math_style_for(delimiter: MathDelimiter) -> ratex_types::MathStyle {
+        match delimiter {
+            MathDelimiter::Double => ratex_types::MathStyle::Display,
+            MathDelimiter::Single => ratex_types::MathStyle::Text,
+        }
+    }
+
+    fn math_only_lines(text: &str) -> Option<Vec<(String, MathDelimiter)>> {
         let normalized = Self::normalized_text(text);
         let mut formulas = Vec::new();
-        for raw_line in split_html_br_lines(&normalized) {
+        for raw_line in split_math_lines(&normalized) {
             let line = raw_line.trim();
             if line.is_empty() {
                 continue;
             }
-            let inner = line.strip_prefix("$$")?.strip_suffix("$$")?;
-            if inner.contains("$$") {
+            let parsed = parse_delimited_math_line(line)?;
+            if parsed.fragments.len() != 1
+                || !parsed.fragments[0].leading_text.is_empty()
+                || !parsed.trailing_text.is_empty()
+            {
                 return None;
             }
-            formulas.push(inner.to_string());
+            let fragment = parsed.fragments[0];
+            formulas.push((fragment.formula.to_string(), fragment.delimiter));
         }
         if formulas.is_empty() {
             None
@@ -305,11 +557,21 @@ impl RatexMathRenderer {
         }
     }
 
+    #[cfg(test)]
     fn render_formula_svg_em(latex: &str) -> Option<(String, f64, f64)> {
-        let ast = ratex_parser::parse(latex).ok()?;
+        Self::render_formula_svg_em_with_style(latex, ratex_types::MathStyle::Display)
+    }
+
+    fn render_formula_svg_em_with_style(
+        latex: &str,
+        style: ratex_types::MathStyle,
+    ) -> Option<(String, f64, f64)> {
+        let mermaid_decoded = crate::entities::decode_mermaid_entities_for_render_text(latex);
+        let decoded = crate::entities::decode_svg_text_content_entities(mermaid_decoded.as_ref());
+        let ast = ratex_parser::parse(decoded.as_ref()).ok()?;
         let layout_options = ratex_layout::LayoutOptions::default()
-            .with_style(ratex_types::MathStyle::Display)
-            .with_color(ratex_types::Color::BLACK);
+            .with_style(style)
+            .with_color(glyph_svg::INHERIT_COLOR);
         let layout_box = ratex_layout::layout(&ast, &layout_options);
         let display_list = ratex_layout::to_display_list(&layout_box);
         let rendered = glyph_svg::render(&display_list, layout_box.width)?;
@@ -329,8 +591,9 @@ impl RatexMathRenderer {
         let mut width_em: f64 = 0.0;
         let mut height_em: f64 = 0.0;
         let mut line_count = 0usize;
-        for formula in formulas {
-            let (_svg, line_width_em, line_height_em) = Self::render_formula_svg_em(&formula)?;
+        for (formula, delimiter) in formulas {
+            let (_svg, line_width_em, line_height_em) =
+                Self::render_formula_svg_em_with_style(&formula, Self::math_style_for(delimiter))?;
             width_em = width_em.max(line_width_em);
             height_em += line_height_em;
             line_count += 1;
@@ -344,24 +607,35 @@ impl RatexMathRenderer {
 
     fn render_katex_like_line_html(parsed: DelimitedMathLine<'_>) -> Option<String> {
         let mut html = String::new();
-        for fragment in parsed.fragments {
-            let (svg, _width_em, _height_em) = Self::render_formula_svg_em(fragment.formula)?;
-            html.push_str(fragment.leading_text);
+        for (idx, fragment) in parsed.fragments.iter().enumerate() {
+            let (svg, _width_em, _height_em) = Self::render_formula_svg_em_with_style(
+                fragment.formula,
+                Self::math_style_for(fragment.delimiter),
+            )?;
+            html.push_str(&escape_math_adjacent_text(
+                fragment.leading_text,
+                idx > 0,
+                true,
+            ));
             html.push_str(&svg);
         }
-        html.push_str(parsed.trailing_text);
+        html.push_str(&escape_math_adjacent_text(
+            parsed.trailing_text,
+            true,
+            false,
+        ));
         Some(html)
     }
 
     fn render_katex_like_label(text: &str) -> Option<String> {
         let normalized = Self::normalized_text(text);
-        if !normalized.contains("$$") {
+        if !contains_delimited_math(&normalized) {
             return None;
         }
 
         let mut html = String::new();
         let mut saw_math = false;
-        for line in split_html_br_lines(&normalized) {
+        for line in split_math_lines(&normalized) {
             if let Some(parsed) = parse_delimited_math_line(line) {
                 saw_math = true;
                 let rendered_line = Self::render_katex_like_line_html(parsed)?;
@@ -370,9 +644,10 @@ impl RatexMathRenderer {
                     r#"<div class="merman-native-math-row" style="display: flex; align-items: center; justify-content: center; white-space: nowrap;">{rendered_line}</div>"#
                 );
             } else {
+                let escaped = escape_plain_math_text(line);
                 let _ = write!(
                     &mut html,
-                    r#"<div class="merman-native-math-row">{line}</div>"#
+                    r#"<div class="merman-native-math-row">{escaped}</div>"#
                 );
             }
         }
@@ -404,7 +679,7 @@ impl RatexMathRenderer {
 #[cfg(feature = "math")]
 impl MathRenderer for RatexMathRenderer {
     fn render_html_label(&self, text: &str, _config: &MermaidConfig) -> Option<String> {
-        if !text.contains("$$") {
+        if !contains_delimited_math(text) {
             return None;
         }
         Self::render_katex_like_label(text)
@@ -422,7 +697,7 @@ impl MathRenderer for RatexMathRenderer {
         _max_width_px: Option<f64>,
         wrap_mode: WrapMode,
     ) -> Option<TextMetrics> {
-        if wrap_mode != WrapMode::HtmlLike || !text.contains("$$") {
+        if wrap_mode != WrapMode::HtmlLike || !contains_delimited_math(text) {
             return None;
         }
         let measured = Self::measure_math_only_label(text)?;
@@ -434,7 +709,7 @@ impl MathRenderer for RatexMathRenderer {
         text: &str,
         _config: &MermaidConfig,
     ) -> Option<TextMetrics> {
-        if !text.contains("$$") {
+        if !contains_delimited_math(text) {
             return None;
         }
         let measured = Self::measure_math_only_label(text)?;
@@ -829,8 +1104,12 @@ mod tests {
     #[test]
     fn ratex_math_renderer_splits_math_only_labels_with_source_br_shape() {
         assert_eq!(
-            RatexMathRenderer::math_only_lines("$$x$$<BR /> $$y$$<bR\t/>$$z$$"),
-            Some(vec!["x".to_string(), "y".to_string(), "z".to_string()])
+            RatexMathRenderer::math_only_lines("$$x$$<BR /> $y$<bR\t/>$$z$$"),
+            Some(vec![
+                ("x".to_string(), MathDelimiter::Double),
+                ("y".to_string(), MathDelimiter::Single),
+                ("z".to_string(), MathDelimiter::Double),
+            ])
         );
         assert!(
             RatexMathRenderer::math_only_lines("$$x$$<brx>$$y$$").is_none(),
@@ -881,7 +1160,7 @@ mod tests {
             .render_html_label("value: $$x^2$$", &config)
             .expect("RaTeX HTML rendering should support prose plus math");
         assert!(
-            mixed_html.contains("value: ") && mixed_html.contains("<svg"),
+            mixed_html.contains("value:&#160;") && mixed_html.contains("<svg"),
             "unexpected mixed math HTML: {mixed_html}"
         );
         assert!(
@@ -893,7 +1172,7 @@ mod tests {
             .render_sequence_html_label("value: $$x^2$$", &config)
             .expect("Sequence RaTeX labels should support prose plus math");
         assert!(
-            mixed_sequence.contains("value: ") && mixed_sequence.contains("<svg"),
+            mixed_sequence.contains("value:&#160;") && mixed_sequence.contains("<svg"),
             "unexpected Sequence mixed math HTML: {mixed_sequence}"
         );
         assert!(
@@ -942,7 +1221,7 @@ mod tests {
             "each non-greedy math fragment should render independently: {html}"
         );
         assert!(
-            html.contains("a ") && html.contains(" b ") && html.contains(" c"),
+            html.contains("a&#160;") && html.contains("&#160;b&#160;") && html.contains("&#160;c"),
             "plain text between formulas should be preserved: {html}"
         );
         assert!(
@@ -1310,6 +1589,85 @@ mod tests {
             (30.0..=100.0).contains(&edge_metrics.height),
             "edge height = {}",
             edge_metrics.height
+        );
+    }
+
+    #[cfg(feature = "math")]
+    #[test]
+    fn single_dollar_guards_newline_splitting_entity_decoding_and_multi_formula_metrics() {
+        let renderer = RatexMathRenderer;
+        let config = MermaidConfig::default();
+        let style = TextStyle::default();
+        let measurer = crate::text::DeterministicTextMeasurer::default();
+
+        for non_math in [
+            "$5 - $10",
+            "$100 and $200",
+            "echo $HOME/$PATH",
+            r"\$x\$",
+            "foo$x$",
+            "($5-$10)",
+            "$ $",
+        ] {
+            assert!(
+                !contains_delimited_math(non_math),
+                "should not match non-math: {non_math}"
+            );
+        }
+
+        for math in [
+            "$c_{\\text{page}}$ / $c_{\\text{state}}$ / 编译成本",
+            "时间$O(n)$算法",
+            "$a < b$\n$c > d$",
+            "$a &lt; b$",
+        ] {
+            assert!(contains_delimited_math(math), "should match math: {math}");
+            let html = renderer
+                .render_html_label(math, &config)
+                .unwrap_or_else(|| panic!("expected render for {math}"));
+            assert!(html.contains("<svg"), "{math}: {html}");
+        }
+
+        let display_html = renderer.render_html_label(r"$$\sum_{i=1}^n x_i$$", &config).unwrap();
+        let text_html = renderer.render_html_label(r"$\sum_{i=1}^n x_i$", &config).unwrap();
+        let display_m = renderer
+            .measure_html_label(r"$$\sum_{i=1}^n x_i$$", &config, &style, None, WrapMode::HtmlLike)
+            .unwrap();
+        let text_m = renderer
+            .measure_html_label(r"$\sum_{i=1}^n x_i$", &config, &style, None, WrapMode::HtmlLike)
+            .unwrap();
+        assert!(display_html.contains("merman-native-math-svg"));
+        assert!(text_html.contains("merman-native-math-svg"));
+        assert!(
+            display_m.height > text_m.height,
+            "display style ({}) should be taller than inline text style ({})",
+            display_m.height,
+            text_m.height
+        );
+
+        let mixed = "$c_{\\text{page}}$ / $c_{\\text{state}}$ / 编译成本";
+        let mixed_m = math_label_metrics_for_layout(MathLabelMetricsRequest {
+            measurer: &measurer,
+            raw_label: mixed,
+            style: &style,
+            max_width_px: None,
+            wrap_mode: WrapMode::HtmlLike,
+            config: &config,
+            math_renderer: Some(&renderer),
+        })
+        .expect("mixed multi-formula label should measure");
+        let first_m = renderer
+            .measure_html_label("$c_{\\text{page}}$", &config, &style, None, WrapMode::HtmlLike)
+            .unwrap();
+        let second_m = renderer
+            .measure_html_label("$c_{\\text{state}}$", &config, &style, None, WrapMode::HtmlLike)
+            .unwrap();
+        assert!(
+            mixed_m.width > first_m.width + second_m.width,
+            "mixed width {} should include both formulas ({} + {}) plus prose",
+            mixed_m.width,
+            first_m.width,
+            second_m.width
         );
     }
 }

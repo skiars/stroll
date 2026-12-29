@@ -202,7 +202,7 @@ fn render_flowchart_node_label_with_wrapper(
         });
         let span_style_attr = OptionalStyleXmlAttr(compiled_styles.label_style.as_str());
         let is_math_html_label = ctx.node_wrap_mode == crate::text::WrapMode::HtmlLike
-            && label.text.contains("$$")
+            && crate::math::contains_delimited_math(label.text)
             && ctx.math_renderer.is_some();
 
         let mut label_below_minimum = false;

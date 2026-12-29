@@ -169,6 +169,7 @@ fn set_extras_i32(extras: &mut std::collections::BTreeMap<String, Value>, key: &
     extras.insert(key.to_string(), Value::Number(value.into()));
 }
 
+#[cfg(test)]
 pub(super) fn edge_label_metrics(
     label: &str,
     measurer: &dyn TextMeasurer,
@@ -176,16 +177,28 @@ pub(super) fn edge_label_metrics(
     wrap_mode: WrapMode,
     reader_wrap: Option<f64>,
 ) -> (f64, f64) {
+    edge_label_metrics_with_math(label, measurer, text_style, wrap_mode, reader_wrap, None)
+}
+
+pub(super) fn edge_label_metrics_with_math(
+    label: &str,
+    measurer: &dyn TextMeasurer,
+    text_style: &TextStyle,
+    wrap_mode: WrapMode,
+    reader_wrap: Option<f64>,
+    math: Option<super::label::StateMathContext<'_>>,
+) -> (f64, f64) {
     if label.trim().is_empty() {
         return (0.0, 0.0);
     }
     let wrapping_width = reader_wrap.unwrap_or(crate::text::MERMAID_CREATE_TEXT_DEFAULT_WIDTH_PX);
-    let mut metrics = super::measure_state_markdown_label(
+    let mut metrics = super::label::measure_state_markdown_label_with_math(
         label,
         measurer,
         text_style,
         Some(wrapping_width),
         wrap_mode,
+        math,
     )
     .metrics;
     if reader_wrap.is_some() {
@@ -208,6 +221,7 @@ pub(super) fn edge_label_metrics(
     (metrics.width.max(0.0), metrics.height.max(0.0))
 }
 
+#[cfg(test)]
 fn node_label_metrics(
     label: &str,
     wrapping_width: f64,
@@ -216,6 +230,29 @@ fn node_label_metrics(
     measurer: &dyn TextMeasurer,
     text_style: &TextStyle,
     wrap_mode: WrapMode,
+) -> (f64, f64) {
+    node_label_metrics_with_math(
+        label,
+        wrapping_width,
+        node_css_compiled_styles,
+        node_css_styles,
+        measurer,
+        text_style,
+        wrap_mode,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn node_label_metrics_with_math(
+    label: &str,
+    wrapping_width: f64,
+    node_css_compiled_styles: &[String],
+    node_css_styles: &[String],
+    measurer: &dyn TextMeasurer,
+    text_style: &TextStyle,
+    wrap_mode: WrapMode,
+    math: Option<super::label::StateMathContext<'_>>,
 ) -> (f64, f64) {
     fn parse_css_px_f64(v: &str) -> Option<f64> {
         let t = v.trim();
@@ -294,26 +331,53 @@ fn node_label_metrics(
         style.font_style = Some(font_style);
     }
 
-    let metrics = super::measure_state_markdown_label(
+    let metrics = super::label::measure_state_markdown_label_with_math(
         label,
         measurer,
         &style,
         Some(wrapping_width),
         wrap_mode,
+        math,
     )
     .metrics;
 
     (metrics.width.max(0.0), metrics.height.max(0.0))
 }
 
+#[cfg(test)]
 pub(super) fn title_label_metrics(
     label: &str,
     measurer: &dyn TextMeasurer,
     text_style: &TextStyle,
     wrap_mode: WrapMode,
 ) -> (f64, f64) {
+    title_label_metrics_with_math(label, measurer, text_style, wrap_mode, None)
+}
+
+pub(super) fn title_label_metrics_with_math(
+    label: &str,
+    measurer: &dyn TextMeasurer,
+    text_style: &TextStyle,
+    wrap_mode: WrapMode,
+    math: Option<super::label::StateMathContext<'_>>,
+) -> (f64, f64) {
     // Mermaid state diagram cluster titles use `createLabel(...)` (nowrap) rather than
     // `createText(...)` (width constrained).
+    if wrap_mode == WrapMode::HtmlLike
+        && let Some(math) = math
+        && let Some(metrics) =
+            crate::math::math_label_metrics_for_layout(crate::math::MathLabelMetricsRequest {
+                measurer,
+                raw_label: label,
+                style: text_style,
+                max_width_px: None,
+                wrap_mode,
+                config: math.config,
+                math_renderer: Some(math.renderer),
+            })
+    {
+        return (metrics.width.max(0.0), metrics.height.max(0.0));
+    }
     let metrics = if wrap_mode == WrapMode::HtmlLike {
         let decoded = decode_html_entities_once(label);
         measurer.measure_wrapped(decoded.as_ref(), text_style, None, wrap_mode)
@@ -1418,6 +1482,13 @@ pub(crate) fn layout_state_diagram_typed_with_work_meter(
     let mut work_control = OperationLayoutWorkControl::new(execution.work_meter());
     let adapter_work = state_layout_adapter_work(model, &work_control)?;
     work_control.charge_adapter(adapter_work)?;
+    let mermaid_config = merman_core::MermaidConfig::from_value(effective_config.clone());
+    let math = execution
+        .math_renderer()
+        .map(|renderer| super::label::StateMathContext {
+            config: &mermaid_config,
+            renderer,
+        });
     crate::layout_backend::resolve_graph_layout(effective_config).validate_rootless_graph()?;
     #[cfg(feature = "layout-elk")]
     if crate::layout_backend::resolve_graph_layout(effective_config).backend
@@ -1427,6 +1498,7 @@ pub(crate) fn layout_state_diagram_typed_with_work_meter(
             model,
             effective_config,
             execution.text_measurer(),
+            math,
             execution.elk_operation_seed(),
             &mut work_control,
         );
@@ -1435,6 +1507,7 @@ pub(crate) fn layout_state_diagram_typed_with_work_meter(
         model,
         effective_config,
         execution.text_measurer(),
+        math,
         &mut work_control,
     )
 }
@@ -1476,10 +1549,11 @@ pub(super) fn state_fork_join_painted_dimensions(rankdir: RankDir) -> (f64, f64)
     }
 }
 
-pub(super) fn state_node_dimensions(
+pub(super) fn state_node_dimensions_with_math(
     n: &StateNode,
     settings: &StateLayoutSettings,
     measurer: &dyn TextMeasurer,
+    math: Option<super::label::StateMathContext<'_>>,
 ) -> Result<(f64, f64)> {
     let padding = n.padding.unwrap_or(settings.state_padding).max(0.0);
     let label_text = n
@@ -1500,7 +1574,7 @@ pub(super) fn state_node_dimensions(
             (width, height)
         }
         "note" => {
-            let (tw, th) = node_label_metrics(
+            let (tw, th) = node_label_metrics_with_math(
                 &label_text,
                 settings.wrapping_width,
                 &n.css_compiled_styles,
@@ -1508,6 +1582,7 @@ pub(super) fn state_node_dimensions(
                 measurer,
                 &settings.text_style,
                 settings.wrap_mode,
+                math,
             );
             let tw = crate::text::TextMetrics {
                 width: tw,
@@ -1529,10 +1604,20 @@ pub(super) fn state_node_dimensions(
             } else {
                 WrapMode::SvgLikeSingleRun
             };
-            let (title_w, title_h) =
-                title_label_metrics(&label_text, measurer, &settings.text_style, title_wrap_mode);
-            let (desc_w, desc_h) =
-                title_label_metrics(&desc, measurer, &settings.text_style, title_wrap_mode);
+            let (title_w, title_h) = title_label_metrics_with_math(
+                &label_text,
+                measurer,
+                &settings.text_style,
+                title_wrap_mode,
+                math,
+            );
+            let (desc_w, desc_h) = title_label_metrics_with_math(
+                &desc,
+                measurer,
+                &settings.text_style,
+                title_wrap_mode,
+                math,
+            );
 
             let geometry = super::RectWithTitleGeometry::from_metrics(
                 title_w, title_h, desc_w, desc_h, padding,
@@ -1540,7 +1625,7 @@ pub(super) fn state_node_dimensions(
             (geometry.width, geometry.height)
         }
         "rect" => {
-            let (tw, th) = node_label_metrics(
+            let (tw, th) = node_label_metrics_with_math(
                 &label_text,
                 settings.wrapping_width,
                 &n.css_compiled_styles,
@@ -1548,6 +1633,7 @@ pub(super) fn state_node_dimensions(
                 measurer,
                 &settings.text_style,
                 settings.wrap_mode,
+                math,
             );
             let tw = crate::text::TextMetrics {
                 width: tw,
@@ -1575,6 +1661,7 @@ fn build_state_diagram_dagre_input(
     model: &StateDiagramModel,
     effective_config: &Value,
     measurer: &dyn TextMeasurer,
+    math: Option<super::label::StateMathContext<'_>>,
 ) -> Result<StateDagreInput> {
     // Mermaid accepts some historical "floating note" syntaxes in the parser but does not render them.
     // Keep them in the semantic model/snapshots, but exclude them from layout so they do not shift
@@ -1656,7 +1743,7 @@ fn build_state_diagram_dagre_input(
                 ..Default::default()
             }
         } else {
-            let (w, h) = state_node_dimensions(n, &settings, measurer)?;
+            let (w, h) = state_node_dimensions_with_math(n, &settings, measurer, math)?;
 
             NodeLabel {
                 width: w.max(1.0),
@@ -1688,12 +1775,13 @@ fn build_state_diagram_dagre_input(
         {
             continue;
         }
-        let (lw, lh) = edge_label_metrics(
+        let (lw, lh) = edge_label_metrics_with_math(
             &e.label,
             measurer,
             &text_style,
             wrap_mode,
             settings.edge_label_wrap,
+            math,
         );
         let mut base = EdgeLabel {
             width: lw,
@@ -1818,6 +1906,7 @@ fn layout_state_diagram_inner(
     model: &StateDiagramModel,
     effective_config: &Value,
     measurer: &dyn TextMeasurer,
+    math: Option<super::label::StateMathContext<'_>>,
     work_control: &mut OperationLayoutWorkControl,
 ) -> Result<StateDiagramLayout> {
     validate_state_parent_cycles(model)?;
@@ -1832,7 +1921,7 @@ fn layout_state_diagram_inner(
         wrap_mode,
         wrapping_width,
         html_labels,
-    } = build_state_diagram_dagre_input(model, effective_config, measurer)?;
+    } = build_state_diagram_dagre_input(model, effective_config, measurer, math)?;
 
     let cluster_dir =
         |id: &str| -> Option<String> { dir_by_dagre_id.get(id).and_then(|v| v.clone()) };
@@ -1948,16 +2037,17 @@ fn layout_state_diagram_inner(
         let (tw, th) = if title.trim().is_empty() {
             (0.0, 0.0)
         } else if n.shape == "noteGroup" {
-            let measurement = super::measure_state_markdown_label(
+            let measurement = super::label::measure_state_markdown_label_with_math(
                 &title,
                 measurer,
                 &text_style,
                 Some(wrapping_width),
                 wrap_mode,
+                math,
             );
             (measurement.metrics.width, measurement.metrics.height)
         } else {
-            title_label_metrics(&title, measurer, &text_style, wrap_mode)
+            title_label_metrics_with_math(&title, measurer, &text_style, wrap_mode, math)
         };
 
         // Mermaid expands cluster width to ensure the title fits, but does not re-run Dagre after
@@ -2169,7 +2259,7 @@ pub fn debug_build_state_diagram_dagre_graph(
     effective_config: &Value,
     measurer: &dyn TextMeasurer,
 ) -> Result<Graph<NodeLabel, EdgeLabel, GraphLabel>> {
-    Ok(build_state_diagram_dagre_input(model, effective_config, measurer)?.graph)
+    Ok(build_state_diagram_dagre_input(model, effective_config, measurer, None)?.graph)
 }
 
 #[cfg(test)]
@@ -2209,6 +2299,7 @@ mod tests {
             model,
             parsed.metadata().effective_config.as_value(),
             &DeterministicTextMeasurer::default(),
+            None,
         )
         .expect("build State Dagre input");
 

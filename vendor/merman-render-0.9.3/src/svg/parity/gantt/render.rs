@@ -109,12 +109,47 @@ fn render_gantt_axis_group(
     out.push_str("</g>");
 }
 
+fn gantt_task_text_color<'a>(class: &str, theme: &'a crate::svg::render_theme::GanttTheme) -> &'a str {
+    let classes: Vec<&str> = class.split_ascii_whitespace().collect();
+    if classes.contains(&"vertText") {
+        return &theme.vert_line_color;
+    }
+    if classes.contains(&"clickable") {
+        return &theme.task_text_clickable_color;
+    }
+    let outside = classes
+        .iter()
+        .any(|c| *c == "taskTextOutsideLeft" || *c == "taskTextOutsideRight");
+    if outside {
+        if classes
+            .iter()
+            .any(|c| c.starts_with("doneText") || c.starts_with("doneCritText"))
+        {
+            return &theme.task_text_outside_color;
+        }
+        return &theme.task_text_outside_color;
+    }
+    if classes.iter().any(|c| {
+        c.starts_with("activeText")
+            || c.starts_with("doneText")
+            || c.starts_with("doneCritText")
+            || c.starts_with("activeCritText")
+    }) {
+        return &theme.task_text_dark_color;
+    }
+    &theme.task_text_color
+}
+
 pub(crate) fn render_gantt_diagram_svg_model(
     layout: &crate::model::GanttDiagramLayout,
     model: &GanttDiagramRenderModel,
     effective_config: &serde_json::Value,
     options: &SvgExecution<'_>,
 ) -> Result<root_svg::RootedSvg> {
+    let mermaid_config = merman_core::MermaidConfig::from_value(effective_config.clone());
+    let gantt_theme = PresentationTheme::new(effective_config).gantt();
+    let math_renderer = options.math_renderer();
+    let text_measurer = options.text_measurer();
     let diagram_id = options.diagram_id_or("merman");
 
     let w = layout.width.max(1.0);
@@ -365,24 +400,74 @@ pub(crate) fn render_gantt_diagram_svg_model(
             }
 
             let class = gantt_insert_before_width(base_class, &task_type_class);
-            let _ = write!(
-                &mut out,
-                r#"<text id="{id}" font-size="{fs}" x="{x}" y="{y}""#,
-                id = escape_attr(&gantt_dom_id(diagram_id, &t.label.id)),
-                fs = fmt(t.label.font_size),
-                x = fmt(t.label.x),
-                y = fmt(t.label.y),
-            );
-            options.checkpoint_emit()?;
-            if preserve_task_text_height {
-                let _ = write!(&mut out, r#" text-height="{}""#, fmt(layout.bar_height));
+            let task_style = crate::text::TextStyle {
+                font_family: Some(gantt_theme.font_family.clone()),
+                font_size: t.label.font_size,
+                font_weight: None,
+                font_style: None,
+            };
+            if let Some(math_html) =
+                crate::math::render_math_html_label(&t.label.text, &mermaid_config, math_renderer)
+                && let Some(metrics) = crate::math::math_label_metrics_for_layout(
+                    crate::math::MathLabelMetricsRequest {
+                        measurer: text_measurer,
+                        raw_label: &t.label.text,
+                        style: &task_style,
+                        max_width_px: None,
+                        wrap_mode: crate::text::WrapMode::HtmlLike,
+                        config: &mermaid_config,
+                        math_renderer,
+                    },
+                )
+            {
+                let w = metrics.width.max(0.0);
+                let h = metrics.height.max(0.0);
+                let classes: Vec<&str> = class.split_ascii_whitespace().collect();
+                let (x, anchor, text_align) = if classes.contains(&"taskTextOutsideRight") {
+                    (t.label.x, "start", "start")
+                } else if classes.contains(&"taskTextOutsideLeft") {
+                    (t.label.x - w, "end", "end")
+                } else {
+                    (t.label.x - w / 2.0, "middle", "center")
+                };
+                let y = if classes.contains(&"vertText") {
+                    t.label.y - t.label.font_size * 0.35 - h / 2.0
+                } else {
+                    t.bar.y + t.bar.height / 2.0 - h / 2.0
+                };
+                let color = gantt_task_text_color(&class, &gantt_theme);
+                options.checkpoint_emit()?;
+                let _ = write!(
+                    &mut out,
+                    r#"<foreignObject x="{x}" y="{y}" width="{w}" height="{h}" text-anchor="{anchor}"><div xmlns="http://www.w3.org/1999/xhtml" style="font-size: {fs}px; font-family: {ff}; color: {color}; text-align: {text_align}; white-space: nowrap;">{math_html}</div></foreignObject>"#,
+                    x = fmt(x),
+                    y = fmt(y),
+                    w = fmt(w),
+                    h = fmt(h),
+                    fs = fmt(t.label.font_size),
+                    ff = escape_attr(&gantt_theme.font_family),
+                    color = escape_attr(color),
+                );
+            } else {
+                let _ = write!(
+                    &mut out,
+                    r#"<text id="{id}" font-size="{fs}" x="{x}" y="{y}""#,
+                    id = escape_attr(&gantt_dom_id(diagram_id, &t.label.id)),
+                    fs = fmt(t.label.font_size),
+                    x = fmt(t.label.x),
+                    y = fmt(t.label.y),
+                );
+                options.checkpoint_emit()?;
+                if preserve_task_text_height {
+                    let _ = write!(&mut out, r#" text-height="{}""#, fmt(layout.bar_height));
+                }
+                let _ = write!(
+                    &mut out,
+                    r#" class="{cls}">{txt}</text>"#,
+                    cls = escape_attr(&class),
+                    txt = escape_xml(&t.label.text),
+                );
             }
-            let _ = write!(
-                &mut out,
-                r#" class="{cls}">{txt}</text>"#,
-                cls = escape_attr(&class),
-                txt = escape_xml(&t.label.text),
-            );
         }
 
         out.push_str("</g>");
@@ -393,6 +478,45 @@ pub(crate) fn render_gantt_diagram_svg_model(
     } else {
         out.push_str("<g>");
         for st in &layout.section_titles {
+            let joined = st.lines.join("<br/>");
+            let section_style = crate::text::TextStyle {
+                font_family: Some(gantt_theme.font_family.clone()),
+                font_size: layout.section_font_size,
+                font_weight: None,
+                font_style: None,
+            };
+            if let Some(math_html) =
+                crate::math::render_math_html_label(&joined, &mermaid_config, math_renderer)
+                && let Some(metrics) = crate::math::math_label_metrics_for_layout(
+                    crate::math::MathLabelMetricsRequest {
+                        measurer: text_measurer,
+                        raw_label: &joined,
+                        style: &section_style,
+                        max_width_px: None,
+                        wrap_mode: crate::text::WrapMode::HtmlLike,
+                        config: &mermaid_config,
+                        math_renderer,
+                    },
+                )
+            {
+                let w = metrics.width.max(0.0);
+                let h = metrics.height.max(0.0);
+                let center_y = st.y
+                    + (st.dy_em + 0.5 * (st.lines.len().saturating_sub(1) as f64))
+                        * layout.section_font_size;
+                let _ = write!(
+                    &mut out,
+                    r#"<foreignObject x="{x}" y="{y}" width="{w}" height="{h}" text-anchor="start"><div xmlns="http://www.w3.org/1999/xhtml" style="font-size: {fs}px; font-family: {ff}; color: {color}; text-align: start; white-space: nowrap;">{math_html}</div></foreignObject>"#,
+                    x = fmt(st.x),
+                    y = fmt(center_y - h / 2.0),
+                    w = fmt(w),
+                    h = fmt(h),
+                    fs = fmt(layout.section_font_size),
+                    ff = escape_attr(&gantt_theme.font_family),
+                    color = escape_attr(&gantt_theme.title_color),
+                );
+                continue;
+            }
             let _ = write!(
                 &mut out,
                 r#"<text dy="{dy}em" x="{x}" y="{y}" font-size="{fs}" class="{cls}">"#,
@@ -457,13 +581,47 @@ pub(crate) fn render_gantt_diagram_svg_model(
     }
 
     let title = layout.title.as_deref().unwrap_or_default();
-    let _ = write!(
-        &mut out,
-        r#"<text x="{x}" y="{y}" class="titleText">{txt}</text>"#,
-        x = fmt(layout.title_x),
-        y = fmt(layout.title_y),
-        txt = escape_xml(title),
-    );
+    let title_style = crate::text::TextStyle {
+        font_family: Some(gantt_theme.font_family.clone()),
+        font_size: 18.0,
+        font_weight: None,
+        font_style: None,
+    };
+    if let Some(math_html) =
+        crate::math::render_math_html_label(title, &mermaid_config, math_renderer)
+        && let Some(metrics) = crate::math::math_label_metrics_for_layout(
+            crate::math::MathLabelMetricsRequest {
+                measurer: text_measurer,
+                raw_label: title,
+                style: &title_style,
+                max_width_px: None,
+                wrap_mode: crate::text::WrapMode::HtmlLike,
+                config: &mermaid_config,
+                math_renderer,
+            },
+        )
+    {
+        let w = metrics.width.max(0.0);
+        let h = metrics.height.max(0.0);
+        let _ = write!(
+            &mut out,
+            r#"<foreignObject x="{x}" y="{y}" width="{w}" height="{h}" text-anchor="middle"><div xmlns="http://www.w3.org/1999/xhtml" style="font-size: 18px; font-family: {ff}; color: {color}; text-align: center; white-space: nowrap;">{math_html}</div></foreignObject>"#,
+            x = fmt(layout.title_x - w / 2.0),
+            y = fmt(layout.title_y - h * 0.78),
+            w = fmt(w),
+            h = fmt(h),
+            ff = escape_attr(&gantt_theme.font_family),
+            color = escape_attr(&gantt_theme.title_text_color),
+        );
+    } else {
+        let _ = write!(
+            &mut out,
+            r#"<text x="{x}" y="{y}" class="titleText">{txt}</text>"#,
+            x = fmt(layout.title_x),
+            y = fmt(layout.title_y),
+            txt = escape_xml(title),
+        );
+    }
 
     out.push_str("</svg>\n");
     options.checkpoint_emit()?;

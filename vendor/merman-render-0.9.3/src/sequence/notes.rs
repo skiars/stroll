@@ -84,7 +84,7 @@ pub(super) fn sequence_note_horizontal_model(
     };
     let text = msg.message_text();
     let should_wrap = msg.wrap && !text.is_empty();
-    let is_math_note = text.contains("$$");
+    let is_math_note = crate::math::contains_delimited_math(text);
     let placement = msg.placement.unwrap_or(2);
     let mut text_width = if is_math_note {
         measure_sequence_label_for_layout(
@@ -271,7 +271,7 @@ pub(super) fn layout_sequence_note(
     else {
         return Ok(None);
     };
-    let is_math_note = horizontal.effective_text.contains("$$");
+    let is_math_note = crate::math::contains_delimited_math(&horizontal.effective_text);
     let (_, height) = if is_math_note {
         measure_sequence_label_for_layout(
             ctx.measurer,

@@ -23,6 +23,7 @@ pub(super) struct NativeMathRequest<'a> {
     pub(super) width: f64,
     pub(super) height: f64,
     pub(super) layout: NativeMathLayout,
+    pub(super) align: NativeMathAlign,
     pub(super) text_measurer: &'a dyn TextMeasurer,
 }
 
@@ -30,6 +31,14 @@ pub(super) struct NativeMathRequest<'a> {
 pub(super) enum NativeMathLayout {
     CenteredLabel,
     SequenceFitContent,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) enum NativeMathAlign {
+    Start,
+    #[default]
+    Center,
+    End,
 }
 
 enum Run<'a> {
@@ -108,7 +117,10 @@ fn primitive_attribute(element: &str, key: &str, value: &str) -> bool {
         ("path", "fill-rule") => value == "nonzero",
         ("path", "stroke-linecap" | "stroke-linejoin") => value == "round",
         ("path" | "rect" | "text", "fill") | ("path" | "line", "stroke") => {
-            value == "none" || value.starts_with("rgba(") || value.starts_with("rgb(")
+            value == "none"
+                || value == "currentColor"
+                || value.starts_with("rgba(")
+                || value.starts_with("rgb(")
         }
         ("path" | "rect" | "text", "fill-opacity")
         | ("path" | "line", "stroke-opacity" | "stroke-width")
@@ -492,6 +504,7 @@ pub(super) fn project_native_math<E>(
         width,
         height,
         layout,
+        align,
         text_measurer,
     } = request;
     checkpoint()?;
@@ -595,7 +608,14 @@ pub(super) fn project_native_math<E>(
         checkpoint()?;
         let mut x = match (layout, row.layout) {
             (NativeMathLayout::SequenceFitContent, RowLayout::PlainText) => 0.0,
-            _ => (row_container_width - row.width) / 2.0,
+            (NativeMathLayout::SequenceFitContent, RowLayout::CenteredFormula) => {
+                (row_container_width - row.width) / 2.0
+            }
+            (NativeMathLayout::CenteredLabel, _) => match align {
+                NativeMathAlign::Start => 0.0,
+                NativeMathAlign::Center => (row_container_width - row.width) / 2.0,
+                NativeMathAlign::End => row_container_width - row.width,
+            },
         };
         for run in row.runs {
             checkpoint()?;
@@ -636,7 +656,7 @@ pub(super) fn project_native_math<E>(
                     super::push_generated_fmt(
                         &mut output,
                         format_args!(
-                            r#"<svg class="merman-native-math-svg" x="{x}" y="{top}" width="{run_width}" height="{run_height}" viewBox="{view_box}" overflow="hidden">{body}</svg>"#
+                            r#"<svg class="merman-native-math-svg" x="{x}" y="{top}" width="{run_width}" height="{run_height}" viewBox="{view_box}" overflow="hidden" color="{fill}" style="color: {fill};">{body}</svg>"#
                         ),
                         svg_elements,
                         0,
@@ -732,6 +752,7 @@ mod tests {
                 width: 100.0,
                 height: 60.0,
                 layout,
+                align: NativeMathAlign::Center,
                 text_measurer: &Measurer,
             },
             &mut || Ok(()),
@@ -757,6 +778,7 @@ mod tests {
                 width: f64::NAN,
                 height: -1.0,
                 layout: NativeMathLayout::CenteredLabel,
+                align: NativeMathAlign::Center,
                 text_measurer: &Measurer,
             },
             &mut || Ok::<_, ()>(()),
@@ -1140,6 +1162,7 @@ mod tests {
                 width: 100.0,
                 height: 60.0,
                 layout: NativeMathLayout::CenteredLabel,
+                align: NativeMathAlign::Center,
                 text_measurer: &Measurer,
             },
             &mut || Ok(()),
@@ -1265,6 +1288,7 @@ mod tests {
                 width: 100.0,
                 height: 60.0,
                 layout: NativeMathLayout::CenteredLabel,
+                align: NativeMathAlign::Center,
                 text_measurer: &Measurer,
             },
             &mut || Err::<(), _>("cancelled"),
@@ -1279,6 +1303,7 @@ mod tests {
                 width: -1.0,
                 height: 60.0,
                 layout: NativeMathLayout::CenteredLabel,
+                align: NativeMathAlign::Center,
                 text_measurer: &Measurer,
             },
             &mut || Ok::<_, ()>(()),
@@ -1304,6 +1329,7 @@ mod tests {
                 width: 100.0,
                 height: 60.0,
                 layout: NativeMathLayout::CenteredLabel,
+                align: NativeMathAlign::Center,
                 text_measurer: &Measurer,
             },
             &mut || Ok(()),
@@ -1318,5 +1344,39 @@ mod tests {
         assert_eq!(checked[0].1, 1);
         assert_eq!(checked[1].1, 2);
         assert!(checked[1].0 > 4096);
+    }
+
+    #[test]
+    fn centered_label_respects_start_center_and_end_alignment() {
+        let inner = format!("<div class='{ROW_CLASS}'>{}</div>", formula());
+        let run = |align| {
+            let output = project_native_math(
+                NativeMathRequest {
+                    inner: &inner,
+                    typography: &typography(),
+                    width: 100.0,
+                    height: 60.0,
+                    layout: NativeMathLayout::CenteredLabel,
+                    align,
+                    text_measurer: &Measurer,
+                },
+                &mut || Ok(()),
+                &mut |_, _, _| Ok(()),
+                &mut |_| Err("invalid"),
+            )
+            .unwrap()
+            .unwrap();
+            let doc = roxmltree::Document::parse(&output.svg).unwrap();
+            doc.descendants()
+                .find(|node| node.attribute("class") == Some(SVG_CLASS))
+                .unwrap()
+                .attribute("x")
+                .unwrap()
+                .parse::<f64>()
+                .unwrap()
+        };
+        assert_eq!(run(NativeMathAlign::Start), 0.0);
+        assert_eq!(run(NativeMathAlign::Center), 40.0);
+        assert_eq!(run(NativeMathAlign::End), 80.0);
     }
 }

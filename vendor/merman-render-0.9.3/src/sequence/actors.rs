@@ -257,7 +257,7 @@ fn actor_message_widths(
             continue;
         }
 
-        let is_math = text.contains("$$");
+        let is_math = crate::math::contains_delimited_math(text);
         let (w0, h0) = if is_math {
             measure_sequence_label_for_layout(
                 ctx.measurer,

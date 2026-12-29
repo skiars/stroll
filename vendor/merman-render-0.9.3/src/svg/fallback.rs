@@ -263,6 +263,11 @@ fn foreign_object_label_fallback_svg_text_with_checkpoints<E>(
                         } else {
                             native_math::NativeMathLayout::CenteredLabel
                         },
+                        align: match anchor {
+                            "start" => native_math::NativeMathAlign::Start,
+                            "end" => native_math::NativeMathAlign::End,
+                            _ => native_math::NativeMathAlign::Center,
+                        },
                         text_measurer,
                     },
                     checkpoint,

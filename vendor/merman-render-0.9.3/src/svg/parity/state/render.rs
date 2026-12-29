@@ -128,6 +128,8 @@ pub(in crate::svg::parity) fn render_state_diagram_svg_model(
         include_edges: options.debug.include_edges,
         include_nodes: options.debug.include_nodes,
         measurer,
+        mermaid_config: merman_core::MermaidConfig::from_value(effective_config.clone()),
+        math_renderer: options.math_renderer(),
         text_style,
         theme_defaults: StateThemeDefaults::from_config(effective_config),
         rough_cache,
@@ -966,7 +968,12 @@ fn render_state_cluster(
             fmt(y + 1.0),
             fmt(cluster.title_label.width.max(0.0)),
             fmt(title_height),
-            state_node_label_plain_html(&title),
+            ctx.math_renderer
+                .and_then(|renderer| {
+                    crate::math::render_math_html_label(&title, &ctx.mermaid_config, Some(renderer))
+                        .map(|math| format!(r#"<span class="nodeLabel">{math}</span>"#))
+                })
+                .unwrap_or_else(|| state_node_label_plain_html(&title)),
             fmt(x),
             fmt(inner_y),
             fmt(cluster.width.max(1.0)),

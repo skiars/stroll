@@ -804,6 +804,22 @@ impl PieCss {
         }
     }
 
+    pub(super) fn title_text_color(&self) -> &str {
+        &self.pie_title_text_color
+    }
+
+    pub(super) fn legend_text_color(&self) -> &str {
+        &self.pie_legend_text_color
+    }
+
+    pub(super) fn font_family(&self) -> &str {
+        &self.info.font_family
+    }
+
+    pub(super) fn typography(&self) -> &crate::pie::PieTypography {
+        &self.typography
+    }
+
     pub(super) fn write_for_normalized_id<I>(
         &self,
         out: &mut dyn std::fmt::Write,

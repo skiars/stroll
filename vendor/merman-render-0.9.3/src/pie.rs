@@ -97,11 +97,22 @@ fn fmt_number(v: f64) -> String {
     if s == "-0" { "0".to_string() } else { s }
 }
 
+#[cfg(test)]
 pub(crate) fn layout_pie_diagram_typed(
     model: &PieDiagramRenderModel,
     diagram_title: Option<&str>,
     effective_config: &serde_json::Value,
     measurer: &dyn TextMeasurer,
+) -> Result<PieDiagramLayout> {
+    layout_pie_diagram_typed_with_math(model, diagram_title, effective_config, measurer, None)
+}
+
+pub(crate) fn layout_pie_diagram_typed_with_math(
+    model: &PieDiagramRenderModel,
+    diagram_title: Option<&str>,
+    effective_config: &serde_json::Value,
+    measurer: &dyn TextMeasurer,
+    math_renderer: Option<&(dyn crate::math::MathRenderer + Send + Sync)>,
 ) -> Result<PieDiagramLayout> {
     let _ = (
         model.title.as_deref(),
@@ -221,6 +232,7 @@ pub(crate) fn layout_pie_diagram_typed(
     let typography = PieTypography::new(effective_config);
     let legend_style = typography.legend_measurement_style();
     let title_style = typography.title_measurement_style();
+    let mermaid_config = merman_core::MermaidConfig::from_value(effective_config.clone());
     let mut max_legend_width: f64 = 0.0;
     for sec in &model.sections {
         let label = if model.show_data {
@@ -233,26 +245,46 @@ pub(crate) fn layout_pie_diagram_typed(
         // `getBoundingClientRect().width`.
         let w = if trimmed.is_empty() {
             0.0
+        } else if legend_style.font_size == 0.0 {
+            0.0
+        } else if let Some(metrics) =
+            crate::math::math_label_metrics_for_layout(crate::math::MathLabelMetricsRequest {
+                measurer,
+                raw_label: trimmed,
+                style: &legend_style,
+                max_width_px: None,
+                wrap_mode: crate::text::WrapMode::HtmlLike,
+                config: &mermaid_config,
+                math_renderer,
+            })
+        {
+            metrics.width.max(0.0)
         } else {
-            let width =
-                measurer.measure_svg_text_bounding_client_rect_width_px(trimmed, &legend_style);
-            if legend_style.font_size == 0.0 {
-                0.0
-            } else {
-                width
-            }
+            measurer.measure_svg_text_bounding_client_rect_width_px(trimmed, &legend_style)
         };
         max_legend_width = max_legend_width.max(w);
     }
 
+    let mut title_math_height = None;
     let title_width = title
         .map(|title| {
-            let width =
-                measurer.measure_svg_text_bounding_client_rect_width_px(title, &title_style);
             if title_style.font_size == 0.0 {
                 0.0
+            } else if let Some(metrics) =
+                crate::math::math_label_metrics_for_layout(crate::math::MathLabelMetricsRequest {
+                    measurer,
+                    raw_label: title,
+                    style: &title_style,
+                    max_width_px: None,
+                    wrap_mode: crate::text::WrapMode::HtmlLike,
+                    config: &mermaid_config,
+                    math_renderer,
+                })
+            {
+                title_math_height = Some(metrics.height.max(0.0));
+                metrics.width.max(0.0)
             } else {
-                width
+                measurer.measure_svg_text_bounding_client_rect_width_px(title, &title_style)
             }
         })
         .unwrap_or(0.0);
@@ -302,10 +334,12 @@ pub(crate) fn layout_pie_diagram_typed(
         max_x
     };
 
+    let min_y = title_math_height.map_or(0.0, |h| (center - 200.0 - h * 0.78 - 2.0).min(0.0));
+
     Ok(PieDiagramLayout {
         bounds: Some(Bounds {
             min_x,
-            min_y: 0.0,
+            min_y,
             max_x,
             max_y: height,
         }),

@@ -6,8 +6,8 @@
 use super::StateDiagramModel;
 use super::config::*;
 use super::layout::{
-    edge_label_metrics, note_group_owner_id, state_fork_join_painted_dimensions,
-    state_hidden_prefixes, state_node_dimensions, title_label_metrics,
+    edge_label_metrics_with_math, note_group_owner_id, state_fork_join_painted_dimensions,
+    state_hidden_prefixes, state_node_dimensions_with_math, title_label_metrics_with_math,
     validate_state_parent_cycles,
 };
 use crate::layout_work::OperationLayoutWorkControl;
@@ -46,6 +46,7 @@ pub(super) fn layout(
     model: &StateDiagramModel,
     config: &Value,
     measurer: &dyn TextMeasurer,
+    math: Option<super::label::StateMathContext<'_>>,
     operation_seed: elk::ElkOperationSeed,
     work: &mut OperationLayoutWorkControl,
 ) -> Result<StateDiagramLayout> {
@@ -114,13 +115,19 @@ pub(super) fn layout(
             };
             state_fork_join_painted_dimensions(rankdir)
         } else {
-            state_node_dimensions(node, &settings, measurer)?
+            state_node_dimensions_with_math(node, &settings, measurer, math)?
         };
         let label = if group {
             let (width, height) = if title.is_empty() {
                 (0.0, 0.0)
             } else {
-                title_label_metrics(&title, measurer, &settings.text_style, settings.wrap_mode)
+                title_label_metrics_with_math(
+                    &title,
+                    measurer,
+                    &settings.text_style,
+                    settings.wrap_mode,
+                    math,
+                )
             };
             painted_group_labels.insert(node.id.as_str(), elk::Label { width, height });
             // Mermaid ELK's getMeasuredLabelData removes the 2px labelBBox adjustment
@@ -173,12 +180,13 @@ pub(super) fn layout(
             continue;
         }
         let label = crate::text::mermaid_html_breaks_to_newlines(&edge.label);
-        let (width, height) = edge_label_metrics(
+        let (width, height) = edge_label_metrics_with_math(
             &label,
             measurer,
             &settings.text_style,
             settings.wrap_mode,
             settings.edge_label_wrap,
+            math,
         );
         edges.push(elk::Edge {
             id: edge.id.clone(),

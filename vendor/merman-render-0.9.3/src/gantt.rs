@@ -944,6 +944,7 @@ pub(crate) fn gantt_section_class_suffix(
     ((index as i64) % number_section_styles).to_string()
 }
 
+#[cfg(test)]
 pub(crate) fn layout_gantt_diagram_typed(
     model: &GanttDiagramRenderModel,
     diagram_title: Option<&str>,
@@ -952,6 +953,27 @@ pub(crate) fn layout_gantt_diagram_typed(
     container_width: f64,
     local_time_zone: &merman_core::time::LocalTimeZone,
 ) -> Result<GanttDiagramLayout> {
+    layout_gantt_diagram_typed_with_math(
+        model,
+        diagram_title,
+        config,
+        text_measurer,
+        None,
+        container_width,
+        local_time_zone,
+    )
+}
+
+pub(crate) fn layout_gantt_diagram_typed_with_math(
+    model: &GanttDiagramRenderModel,
+    diagram_title: Option<&str>,
+    config: &serde_json::Value,
+    text_measurer: &dyn TextMeasurer,
+    math_renderer: Option<&(dyn crate::math::MathRenderer + Send + Sync)>,
+    container_width: f64,
+    local_time_zone: &merman_core::time::LocalTimeZone,
+) -> Result<GanttDiagramLayout> {
+    let mermaid_config = merman_core::MermaidConfig::from_value(config.clone());
     let mut m = model.clone();
     let title = m.title.as_deref().or(diagram_title).map(str::to_owned);
 
@@ -1251,9 +1273,25 @@ pub(crate) fn layout_gantt_diagram_typed(
 
         // Mermaid measures `textWidth` via `this.getBBox().width`, which does not include trailing
         // whitespace. Preserve the original task text for rendering, but trim it for measurement.
-        let text_width = text_measurer
-            .measure_svg_raw_text_bbox_width_px(t.task.trim_end(), &text_style)
-            .max(0.0);
+        let text_width = crate::math::math_label_metrics_for_layout(
+            crate::math::MathLabelMetricsRequest {
+                measurer: text_measurer,
+                raw_label: t.task.trim_end(),
+                style: &text_style,
+                max_width_px: None,
+                wrap_mode: crate::text::WrapMode::HtmlLike,
+                config: &mermaid_config,
+                math_renderer,
+            },
+        )
+        .map_or_else(
+            || {
+                text_measurer
+                    .measure_svg_raw_text_bbox_width_px(t.task.trim_end(), &text_style)
+                    .max(0.0)
+            },
+            |m| m.width.max(0.0),
+        );
 
         // Mermaid uses `renderEndTime` for the X-position calculation but `endTime` for the class
         // overflow check. Mirror this quirk for DOM parity.

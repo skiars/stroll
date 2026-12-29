@@ -737,4 +737,133 @@ mod tests {
         }));
         assert!(svg.contains("stroke:#a9b3cb"));
     }
+
+    #[test]
+    fn mermaid_renders_single_and_double_dollar_math_in_all_diagram_families() -> Result<()> {
+        let user_case_single = "flowchart LR\nA([\"MIR 与 LLVM 管线<br/>修补\"]) --> B[\"$c_{\\text{page}}$ / $c_{\\text{state}}$ / 编译成本\"]";
+        let user_case_double = "flowchart LR\nA([\"MIR 与 LLVM 管线<br/>修补\"]) --> B[\"$$c_{\\text{page}}$$ / $$c_{\\text{state}}$$ / 编译成本\"]";
+
+        let cases: &[(&str, &str)] = &[
+            ("flowchart-single", user_case_single),
+            ("flowchart-double", user_case_double),
+            (
+                "flowchart-elk",
+                "---\nconfig:\n  layout: elk\n---\nflowchart LR\nA([\"Start\"]) --> B[\"$c_{\\text{page}}$ / $$x^2$$ / 成本\"]",
+            ),
+            (
+                "sequence-single",
+                "sequenceDiagram\nA->>B: send $c_{\\text{page}}$ / $c_{\\text{state}}$\nNote over A,B: cost $O(n)$",
+            ),
+            (
+                "sequence-double",
+                "sequenceDiagram\nA->>B: send $$x^2 + y^2$$\nNote over A,B: $$\\frac{a}{b}$$",
+            ),
+            (
+                "class-single",
+                "classDiagram\nclass Node {\n  +$c_{\\text{page}}$ cost\n  +eval($x$) $$y^2$$ res\n}",
+            ),
+            (
+                "state-single",
+                "stateDiagram-v2\n[*] --> S1\nS1 : State $c_{\\text{state}}$\nS1 --> S2 : step $$\\Delta t$$\nS2 --> [*]",
+            ),
+            (
+                "state-elk",
+                "---\nconfig:\n  layout: elk\n---\nstateDiagram-v2\n[*] --> S1\nS1 : $c_{\\text{state}}$\nS1 --> S2 : $$\\alpha + \\beta$$\nS2 --> [*]",
+            ),
+            (
+                "er-single",
+                "erDiagram\nORDER ||--o{ LINE : \"$c_{\\\\text{page}}$\"\nORDER {\n  float x \"cost $$c_0$$\"\n}",
+            ),
+            (
+                "gantt-single",
+                "gantt\n  title Plan $T_{\\text{total}}$\n  dateFormat YYYY-MM-DD\n  section Phase $k$\n  Build $c_{\\text{state}}$ :a1, 2026-01-01, 5d\n  Verify $$\\Delta t$$ :after a1, 3d",
+            ),
+            (
+                "pie-single",
+                "pie title Cost $C_{\\text{total}}$\n  \"$c_{\\\\text{page}}$\" : 40\n  \"$$c_{\\\\text{state}}$$\" : 60",
+            ),
+        ];
+
+        for &(name, source) in cases {
+            for dark in [false, true] {
+                let picture = diagram(source, dark, false)
+                    .map_err(|err| anyhow::anyhow!("{name} (dark={dark}): {err}"))?;
+                let svg = std::str::from_utf8(picture.image.bytes())?;
+                assert!(
+                    svg.contains(r#"merman-native-math-svg"#),
+                    "{name} (dark={dark}): missing native math SVG:\n{svg}"
+                );
+                assert!(
+                    svg.contains("<path"),
+                    "{name} (dark={dark}): missing glyph path"
+                );
+                assert!(
+                    !svg.contains("<foreignObject"),
+                    "{name} (dark={dark}): foreignObject should be flattened"
+                );
+                assert!(
+                    !svg.contains(r#"$c_{\text{page}}$"#)
+                        && !svg.contains(r#"$c_{\text{state}}$"#)
+                        && !svg.contains(r#"$$c_{\text{page}}$$"#),
+                    "{name} (dark={dark}): raw LaTeX leaked into SVG:\n{svg}"
+                );
+                if dark {
+                    let xml = roxmltree::Document::parse(svg)?;
+                    for math_svg in xml.descendants().filter(|node| {
+                        node.has_tag_name("svg")
+                            && node.attribute("class").is_some_and(|c| {
+                                c.split_ascii_whitespace()
+                                    .any(|t| t == "merman-native-math-svg")
+                            })
+                    }) {
+                        let color = math_svg.attribute("color").unwrap_or_default();
+                        assert!(
+                            color != "rgb(0,0,0)"
+                                && color != "#000"
+                                && color != "#000000"
+                                && color != "black",
+                            "{name} (dark=true): math SVG color should adapt to dark theme, got {color:?}"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mermaid_math_with_document_fonts_parses_in_svg_renderer() -> Result<()> {
+        let text = Arc::new(TextSystem::new(
+            gpui_platform::current_platform(true).text_system(),
+        ));
+        let fonts = DocumentFonts {
+            body: gpui::font("DejaVu Sans"),
+            mono: "DejaVu Sans Mono".into(),
+        };
+        let source = "flowchart LR\nA([\"MIR 与 LLVM 管线<br/>修补\"]) --> B[\"$c_{\\text{page}}$ / $c_{\\text{state}}$ / 编译成本\"]";
+        let renderer = gpui::SvgRenderer::new(Arc::new(gpui_kit_assets::AllAssets));
+        for dark in [false, true] {
+            let picture =
+                diagram_with_fonts(source, dark, false, Some((fonts.clone(), text.clone())))?;
+            let svg = std::str::from_utf8(picture.image.bytes())?;
+            assert!(svg.contains("merman-native-math-svg"), "{svg}");
+            renderer.parse_svg(picture.image.bytes())?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mermaid_math_preserves_currency_shell_escaped_and_invalid_formulas() -> Result<()> {
+        let source = "flowchart TD\nA[\"$5 - $10\"] --> B[\"echo $HOME/$PATH\"]\nB --> C[\"\\$x\\$\"]\nC --> D[\"$\\frac{1}{$\"]\nD --> E[\"price $100 and $200\"]";
+        let picture = diagram(source, false, false)?;
+        let svg = std::str::from_utf8(picture.image.bytes())?;
+        assert!(
+            !svg.contains("merman-native-math-svg"),
+            "non-math and invalid LaTeX should not emit math SVG:\n{svg}"
+        );
+        assert!(svg.contains("$5 - $10"), "{svg}");
+        assert!(svg.contains("$HOME/$PATH"), "{svg}");
+        Ok(())
+    }
 }

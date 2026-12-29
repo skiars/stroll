@@ -18,7 +18,7 @@ pub(super) fn sequence_katex_label(
     checkpoints: SequenceEmitCheckpoints<'_>,
 ) -> Result<Option<SequenceKatexLabel>> {
     checkpoints.checkpoint()?;
-    if !text.contains("$$") {
+    if !crate::math::contains_delimited_math(text) {
         return Ok(None);
     }
     let Some(renderer) = math_renderer else {

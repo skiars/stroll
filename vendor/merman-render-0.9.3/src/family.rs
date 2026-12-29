@@ -1324,6 +1324,89 @@ fn mindmap_requires_math(model: &diagrams::mindmap::MindmapDiagramRenderModel) -
         .any(crate::math::contains_delimited_math)
 }
 
+#[cfg(feature = "diagram-state")]
+fn state_requires_math(model: &diagrams::state::StateDiagramRenderModel) -> bool {
+    model
+        .nodes
+        .iter()
+        .filter_map(|node| node.label.as_ref().and_then(|v| v.as_str()))
+        .chain(
+            model
+                .nodes
+                .iter()
+                .filter_map(|node| node.description.as_ref())
+                .flatten()
+                .map(String::as_str),
+        )
+        .chain(model.edges.iter().map(|edge| edge.label.as_str()))
+        .chain(
+            model
+                .states
+                .values()
+                .flat_map(|state| state.descriptions.iter().map(String::as_str)),
+        )
+        .chain(
+            model
+                .states
+                .values()
+                .filter_map(|state| state.note.as_ref().map(|note| note.text.as_str())),
+        )
+        .any(crate::math::contains_delimited_math)
+}
+
+#[cfg(feature = "diagram-er")]
+fn er_requires_math(model: &diagrams::er::ErDiagramRenderModel) -> bool {
+    model
+        .entities
+        .values()
+        .flat_map(|entity| {
+            [entity.label.as_str(), entity.alias.as_str()].into_iter().chain(
+                entity.attributes.iter().flat_map(|attr| {
+                    [
+                        attr.ty.as_str(),
+                        attr.name.as_str(),
+                        attr.comment.as_str(),
+                    ]
+                    .into_iter()
+                    .chain(attr.keys.iter().map(String::as_str))
+                }),
+            )
+        })
+        .chain(model.relationships.iter().map(|rel| rel.role_a.as_str()))
+        .chain(model.subgraphs.iter().map(|sg| sg.title.as_str()))
+        .any(crate::math::contains_delimited_math)
+}
+
+#[cfg(feature = "diagram-gantt")]
+fn gantt_requires_math(
+    model: &diagrams::gantt::GanttDiagramRenderModel,
+    title: Option<&str>,
+) -> bool {
+    model
+        .title
+        .as_deref()
+        .into_iter()
+        .chain(title)
+        .chain(model.tasks.iter().flat_map(|task| {
+            [task.task.as_str(), task.section.as_str()]
+        }))
+        .any(crate::math::contains_delimited_math)
+}
+
+#[cfg(feature = "diagram-pie")]
+fn pie_requires_math(
+    model: &diagrams::pie::PieDiagramRenderModel,
+    title: Option<&str>,
+) -> bool {
+    model
+        .title
+        .as_deref()
+        .into_iter()
+        .chain(title)
+        .chain(model.sections.iter().map(|sec| sec.label.as_str()))
+        .any(crate::math::contains_delimited_math)
+}
+
 fn parsed_render_requires_math(parsed: &ParsedDiagramRender) -> bool {
     match parsed.model() {
         #[cfg(feature = "diagram-usecase")]
@@ -1363,6 +1446,18 @@ fn parsed_render_requires_math(parsed: &ParsedDiagramRender) -> bool {
         RenderSemanticModel::Mindmap(model) => mindmap_requires_math(model),
         #[cfg(feature = "diagram-sequence")]
         RenderSemanticModel::Sequence(model) => sequence_requires_math(model),
+        #[cfg(feature = "diagram-state")]
+        RenderSemanticModel::State(model) => state_requires_math(model),
+        #[cfg(feature = "diagram-er")]
+        RenderSemanticModel::Er(model) => er_requires_math(model),
+        #[cfg(feature = "diagram-gantt")]
+        RenderSemanticModel::Gantt(model) => {
+            gantt_requires_math(model, parsed.metadata().title.as_deref())
+        }
+        #[cfg(feature = "diagram-pie")]
+        RenderSemanticModel::Pie(model) => {
+            pie_requires_math(model, parsed.metadata().title.as_deref())
+        }
         _ => false,
     }
 }
@@ -1908,11 +2003,12 @@ fn prepare_non_class_render(
         #[cfg(feature = "diagram-gantt")]
         RenderSemanticModel::Gantt(model) => {
             BuiltinFamilyArtifact::Gantt(prepare_pair(model, |model| {
-                crate::gantt::layout_gantt_diagram_typed(
+                crate::gantt::layout_gantt_diagram_typed_with_math(
                     model,
                     title,
                     effective_config,
                     execution.text_measurer(),
+                    execution.math_renderer(),
                     execution.container_width,
                     execution.local_time_zone(),
                 )
@@ -1921,11 +2017,12 @@ fn prepare_non_class_render(
         #[cfg(feature = "diagram-pie")]
         RenderSemanticModel::Pie(model) => {
             BuiltinFamilyArtifact::Pie(prepare_pair(model, |model| {
-                crate::pie::layout_pie_diagram_typed(
+                crate::pie::layout_pie_diagram_typed_with_math(
                     model,
                     title,
                     effective_config,
                     execution.text_measurer(),
+                    execution.math_renderer(),
                 )
             })?)
         }
@@ -2034,10 +2131,11 @@ fn prepare_non_class_render(
             #[cfg(feature = "layout-elk")]
             {
                 BuiltinFamilyArtifact::Er(prepare_pair(model, |model| {
-                    crate::er::layout_er_diagram_typed_with_elk_operation_seed(
+                    crate::er::layout_er_diagram_typed_with_elk_operation_seed_and_math(
                         model,
                         effective_config,
                         execution.text_measurer(),
+                        execution.math_renderer(),
                         execution.elk_operation_seed(),
                         execution.work_meter(),
                     )
@@ -2045,10 +2143,11 @@ fn prepare_non_class_render(
             }
             #[cfg(not(feature = "layout-elk"))]
             BuiltinFamilyArtifact::Er(prepare_pair(model, |model| {
-                crate::er::layout_er_diagram_typed(
+                crate::er::layout_er_diagram_typed_with_math(
                     model,
                     effective_config,
                     execution.text_measurer(),
+                    execution.math_renderer(),
                     execution.work_meter(),
                 )
             })?)
@@ -4138,5 +4237,94 @@ Second: second,after first,2ms
             .render_svg(&SvgRenderOptions::default(), &SvgDebugOptions::default())
             .unwrap();
         assert!(rendered.svg().contains("Syntax error in text"));
+    }
+
+    #[cfg(all(
+        feature = "diagram-state",
+        feature = "diagram-er",
+        feature = "diagram-gantt",
+        feature = "diagram-pie"
+    ))]
+    #[test]
+    fn state_er_gantt_and_pie_math_labels_require_and_use_math_capability() {
+        struct StubMathRenderer;
+        impl crate::math::MathRenderer for StubMathRenderer {
+            fn render_html_label(
+                &self,
+                text: &str,
+                _config: &merman_core::MermaidConfig,
+            ) -> Option<String> {
+                crate::math::contains_delimited_math(text)
+                    .then(|| "<div>stub-math</div>".to_string())
+            }
+            fn measure_html_label(
+                &self,
+                text: &str,
+                _config: &merman_core::MermaidConfig,
+                _style: &crate::text::TextStyle,
+                _max_width_px: Option<f64>,
+                _wrap_mode: crate::text::WrapMode,
+            ) -> Option<crate::text::TextMetrics> {
+                crate::math::contains_delimited_math(text).then_some(crate::text::TextMetrics {
+                    width: 48.0,
+                    height: 20.0,
+                    line_count: 1,
+                })
+            }
+        }
+
+        let sources = [
+            "stateDiagram-v2\n[*] --> S1\nS1 : $x$\nS1 --> [*] : $$y$$",
+            "erDiagram\nA ||--o{ B : \"$x$\"\nA {\n  int id \"$$y$$\"\n}",
+            "gantt\n  title Plan $T$\n  dateFormat YYYY-MM-DD\n  section S $k$\n  Task $x$ :t1, 2026-01-01, 2d",
+            "pie title Ratio $R$\n  \"$x$\" : 40\n  \"$$y$$\" : 60",
+        ];
+
+        for source in sources {
+            let parsed = Engine::new()
+                .parse_diagram_for_render_model_sync(source, ParseOptions::strict())
+                .unwrap()
+                .unwrap();
+            let err = match prepare(
+                parsed,
+                &LayoutOptions::default().without_math_renderer(),
+                session(),
+            ) {
+                Err(err) => err,
+                Ok(_) => panic!("expected missing math capability for:\n{source}"),
+            };
+            assert!(
+                matches!(
+                    err,
+                    Error::MissingCapability {
+                        capability: RenderCapability::Math,
+                        ..
+                    }
+                ),
+                "unexpected error for {source}: {err:?}"
+            );
+
+            let parsed = Engine::new()
+                .parse_diagram_for_render_model_sync(source, ParseOptions::strict())
+                .unwrap()
+                .unwrap();
+            let artifact = prepare(
+                parsed,
+                &LayoutOptions::default()
+                    .with_math_renderer(std::sync::Arc::new(StubMathRenderer)),
+                session(),
+            )
+            .unwrap();
+            let options = SvgRenderOptions::default()
+                .with_math_renderer(std::sync::Arc::new(StubMathRenderer));
+            let rendered = artifact
+                .render_svg(&options, &SvgDebugOptions::default())
+                .unwrap();
+            assert!(
+                rendered.svg().contains("stub-math"),
+                "expected math renderer output in:\n{}",
+                rendered.svg()
+            );
+        }
     }
 }

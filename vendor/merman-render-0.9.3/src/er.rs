@@ -93,11 +93,28 @@ impl ErBoxLabel {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ErMathContext<'a> {
+    pub(crate) config: &'a merman_core::MermaidConfig,
+    pub(crate) renderer: &'a (dyn crate::math::MathRenderer + Send + Sync),
+}
+
+#[cfg(test)]
 pub(crate) fn er_box_label_metrics(
     label: &ErBoxLabel,
     measurer: &dyn TextMeasurer,
     style: &TextStyle,
     wrap_mode: WrapMode,
+) -> TextMetrics {
+    er_box_label_metrics_with_math(label, measurer, style, wrap_mode, None)
+}
+
+pub(crate) fn er_box_label_metrics_with_math(
+    label: &ErBoxLabel,
+    measurer: &dyn TextMeasurer,
+    style: &TextStyle,
+    wrap_mode: WrapMode,
+    math: Option<ErMathContext<'_>>,
 ) -> TextMetrics {
     if label.rendered_text().is_empty() {
         return TextMetrics {
@@ -105,6 +122,22 @@ pub(crate) fn er_box_label_metrics(
             height: 0.0,
             line_count: 0,
         };
+    }
+
+    if wrap_mode == WrapMode::HtmlLike
+        && let Some(math) = math
+        && let Some(metrics) =
+            crate::math::math_label_metrics_for_layout(crate::math::MathLabelMetricsRequest {
+                measurer,
+                raw_label: label.rendered_text(),
+                style,
+                max_width_px: None,
+                wrap_mode,
+                config: math.config,
+                math_renderer: Some(math.renderer),
+            })
+    {
+        return metrics;
     }
 
     if label.uses_generic_workaround() {
@@ -156,20 +189,37 @@ fn er_subgraph_title_metrics(
     measurer: &dyn TextMeasurer,
     style: &TextStyle,
     html_labels: bool,
+    math: Option<ErMathContext<'_>>,
 ) -> TextMetrics {
     let wrap_mode = if html_labels {
         WrapMode::HtmlLike
     } else {
         WrapMode::SvgLike
     };
+    if html_labels
+        && let Some(math) = math
+        && let Some(metrics) =
+            crate::math::math_label_metrics_for_layout(crate::math::MathLabelMetricsRequest {
+                measurer,
+                raw_label: &subgraph.title,
+                style,
+                max_width_px: None,
+                wrap_mode,
+                config: math.config,
+                math_renderer: Some(math.renderer),
+            })
+    {
+        return metrics;
+    }
     if subgraph.label_type == "string" || subgraph.label_type == "text" {
         measurer.measure_wrapped(&subgraph.title, style, None, wrap_mode)
     } else {
-        er_box_label_metrics(
+        er_box_label_metrics_with_math(
             &ErBoxLabel::from_source(&subgraph.title),
             measurer,
             style,
             wrap_mode,
+            math,
         )
     }
 }
@@ -212,12 +262,24 @@ pub(crate) struct ErEntityMeasure {
     pub rows: Vec<ErEntityMeasureRow>,
 }
 
+#[cfg(test)]
 pub(crate) fn measure_entity_box(
     entity: &ErEntity,
     measurer: &dyn TextMeasurer,
     label_style: &TextStyle,
     attr_style: &TextStyle,
     settings: ErEntityMeasurementSettings,
+) -> ErEntityMeasure {
+    measure_entity_box_with_math(entity, measurer, label_style, attr_style, settings, None)
+}
+
+pub(crate) fn measure_entity_box_with_math(
+    entity: &ErEntity,
+    measurer: &dyn TextMeasurer,
+    label_style: &TextStyle,
+    attr_style: &TextStyle,
+    settings: ErEntityMeasurementSettings,
+    math: Option<ErMathContext<'_>>,
 ) -> ErEntityMeasure {
     // Measure through the same HTML/SVG branch used by Mermaid erBox.ts and the painter.
     // The operation-owned measurer supplies browser metrics or the deterministic fallback.
@@ -250,7 +312,8 @@ pub(crate) fn measure_entity_box(
     // parseGenericTypes workaround.
     let label =
         ErBoxLabel::from_source_with_generic_types(label_source, !entity.attributes.is_empty());
-    let label_metrics = er_box_label_metrics(&label, measurer, label_style, settings.wrap_mode);
+    let label_metrics =
+        er_box_label_metrics_with_math(&label, measurer, label_style, settings.wrap_mode, math);
     let label_html_width = label_metrics.width.max(0.0);
 
     // No attributes: use `drawRect`-like padding rules from Mermaid erBox.ts.
@@ -317,8 +380,20 @@ pub(crate) fn measure_entity_box(
     for a in &entity.attributes {
         let type_label = ErBoxLabel::from_source(&a.ty);
         let name_label = ErBoxLabel::from_source(&a.name);
-        let type_m = er_box_label_metrics(&type_label, measurer, attr_style, settings.wrap_mode);
-        let name_m = er_box_label_metrics(&name_label, measurer, attr_style, settings.wrap_mode);
+        let type_m = er_box_label_metrics_with_math(
+            &type_label,
+            measurer,
+            attr_style,
+            settings.wrap_mode,
+            math,
+        );
+        let name_m = er_box_label_metrics_with_math(
+            &name_label,
+            measurer,
+            attr_style,
+            settings.wrap_mode,
+            math,
+        );
 
         let type_w = type_m.width;
         let name_w = name_m.width;
@@ -328,14 +403,25 @@ pub(crate) fn measure_entity_box(
         max_name_col_w = max_name_col_w.max(name_w + padding);
 
         let key_label = ErBoxLabel::from_source(&a.keys.join(","));
-        let keys_m = er_box_label_metrics(&key_label, measurer, attr_style, settings.wrap_mode);
+        let keys_m = er_box_label_metrics_with_math(
+            &key_label,
+            measurer,
+            attr_style,
+            settings.wrap_mode,
+            math,
+        );
         let keys_w = keys_m.width;
         max_keys_raw_w = max_keys_raw_w.max(keys_w);
         max_keys_col_w = max_keys_col_w.max(keys_w + padding);
 
         let comment_label = ErBoxLabel::from_source(&a.comment);
-        let comment_m =
-            er_box_label_metrics(&comment_label, measurer, attr_style, settings.wrap_mode);
+        let comment_m = er_box_label_metrics_with_math(
+            &comment_label,
+            measurer,
+            attr_style,
+            settings.wrap_mode,
+            math,
+        );
         let comment_w = comment_m.width;
         max_comment_raw_w = max_comment_raw_w.max(comment_w);
         max_comment_col_w = max_comment_col_w.max(comment_w + padding);
@@ -433,11 +519,22 @@ pub(crate) fn measure_entity_box(
     }
 }
 
+#[cfg(test)]
 fn edge_label_metrics(
     text: &str,
     measurer: &dyn TextMeasurer,
     style: &TextStyle,
     html_labels: bool,
+) -> (f64, f64) {
+    edge_label_metrics_with_math(text, measurer, style, html_labels, None)
+}
+
+fn edge_label_metrics_with_math(
+    text: &str,
+    measurer: &dyn TextMeasurer,
+    style: &TextStyle,
+    html_labels: bool,
+    math: Option<ErMathContext<'_>>,
 ) -> (f64, f64) {
     let text = text.trim();
     if text.is_empty() {
@@ -449,6 +546,22 @@ fn edge_label_metrics(
     } else {
         WrapMode::SvgLike
     };
+
+    if html_labels
+        && let Some(math) = math
+        && let Some(m) =
+            crate::math::math_label_metrics_for_layout(crate::math::MathLabelMetricsRequest {
+                measurer,
+                raw_label: text,
+                style,
+                max_width_px: None,
+                wrap_mode,
+                config: math.config,
+                math_renderer: Some(math.renderer),
+            })
+    {
+        return (m.width.max(0.0), m.height.max(0.0));
+    }
 
     // Mermaid ER relationship labels follow Mermaid's effective HTML-label resolution:
     // root `htmlLabels` first, then `flowchart.htmlLabels`, then default `true`.
@@ -878,17 +991,34 @@ pub(crate) fn layout_er_diagram_typed(
     measurer: &dyn TextMeasurer,
     work_meter: Arc<crate::resources::OperationWorkMeter>,
 ) -> Result<ErDiagramLayout> {
+    layout_er_diagram_typed_with_math(model, effective_config, measurer, None, work_meter)
+}
+
+#[cfg(not(feature = "layout-elk"))]
+pub(crate) fn layout_er_diagram_typed_with_math(
+    model: &merman_core::diagrams::er::ErDiagramRenderModel,
+    effective_config: &Value,
+    measurer: &dyn TextMeasurer,
+    math_renderer: Option<&(dyn crate::math::MathRenderer + Send + Sync)>,
+    work_meter: Arc<crate::resources::OperationWorkMeter>,
+) -> Result<ErDiagramLayout> {
     let mut work_control = OperationLayoutWorkControl::new(work_meter);
+    let mermaid_config = merman_core::MermaidConfig::from_value(effective_config.clone());
+    let math = math_renderer.map(|renderer| ErMathContext {
+        config: &mermaid_config,
+        renderer,
+    });
     layout_er_diagram_typed_with_elk_authority(
         model,
         effective_config,
         measurer,
+        math,
         ErElkAuthority::Raw,
         &mut work_control,
     )
 }
 
-#[cfg(feature = "layout-elk")]
+#[cfg(all(test, feature = "layout-elk"))]
 /// Lays out an ER diagram through ELK using the render operation's captured seed.
 ///
 /// This remains crate-private so the public typed API stays fail-closed for ELK's unseeded
@@ -900,11 +1030,36 @@ pub(crate) fn layout_er_diagram_typed_with_elk_operation_seed(
     operation_seed: elk::ElkOperationSeed,
     work_meter: Arc<crate::resources::OperationWorkMeter>,
 ) -> Result<ErDiagramLayout> {
+    layout_er_diagram_typed_with_elk_operation_seed_and_math(
+        model,
+        effective_config,
+        measurer,
+        None,
+        operation_seed,
+        work_meter,
+    )
+}
+
+#[cfg(feature = "layout-elk")]
+pub(crate) fn layout_er_diagram_typed_with_elk_operation_seed_and_math(
+    model: &merman_core::diagrams::er::ErDiagramRenderModel,
+    effective_config: &Value,
+    measurer: &dyn TextMeasurer,
+    math_renderer: Option<&(dyn crate::math::MathRenderer + Send + Sync)>,
+    operation_seed: elk::ElkOperationSeed,
+    work_meter: Arc<crate::resources::OperationWorkMeter>,
+) -> Result<ErDiagramLayout> {
     let mut work_control = OperationLayoutWorkControl::new(work_meter);
+    let mermaid_config = merman_core::MermaidConfig::from_value(effective_config.clone());
+    let math = math_renderer.map(|renderer| ErMathContext {
+        config: &mermaid_config,
+        renderer,
+    });
     layout_er_diagram_typed_with_elk_authority(
         model,
         effective_config,
         measurer,
+        math,
         ErElkAuthority::Operation(operation_seed),
         &mut work_control,
     )
@@ -922,6 +1077,7 @@ fn layout_er_diagram_typed_with_elk_authority(
     model: &merman_core::diagrams::er::ErDiagramRenderModel,
     effective_config: &Value,
     measurer: &dyn TextMeasurer,
+    math: Option<ErMathContext<'_>>,
     elk_authority: ErElkAuthority,
     work_control: &mut OperationLayoutWorkControl,
 ) -> Result<ErDiagramLayout> {
@@ -942,13 +1098,14 @@ fn layout_er_diagram_typed_with_elk_authority(
             model,
             effective_config,
             measurer,
+            math,
             settings,
             Some(operation_seed),
             work_control,
         );
     }
 
-    layout_er_diagram_dagre_typed(model, measurer, settings, work_control)
+    layout_er_diagram_dagre_typed(model, measurer, math, settings, work_control)
 }
 
 fn validate_er_relationship_endpoints(
@@ -1009,6 +1166,7 @@ fn er_layout_adapter_work(
 fn layout_er_diagram_dagre_typed(
     model: &merman_core::diagrams::er::ErDiagramRenderModel,
     measurer: &dyn TextMeasurer,
+    math: Option<ErMathContext<'_>>,
     settings: ErLayoutSettings,
     work_control: &mut OperationLayoutWorkControl,
 ) -> Result<ErDiagramLayout> {
@@ -1058,8 +1216,13 @@ fn layout_er_diagram_dagre_typed(
     // Insert groups in reverse declaration order, matching Mermaid's `getData()` projection and
     // keeping nested group order deterministic for Dagre's compound ranking.
     for subgraph in model.subgraphs.iter().rev() {
-        let metrics =
-            er_subgraph_title_metrics(subgraph, measurer, &label_style, relationship_html_labels);
+        let metrics = er_subgraph_title_metrics(
+            subgraph,
+            measurer,
+            &label_style,
+            relationship_html_labels,
+            math,
+        );
         let has_children = subgraph.nodes.iter().any(|member| {
             subgraph_ids.contains(member.as_str())
                 || entity_id_by_name.contains_key(member.as_str())
@@ -1097,8 +1260,14 @@ fn layout_er_diagram_dagre_typed(
         {
             continue;
         }
-        let measure =
-            measure_entity_box(e, measurer, &label_style, &attr_style, entity_measurement);
+        let measure = measure_entity_box_with_math(
+            e,
+            measurer,
+            &label_style,
+            &attr_style,
+            entity_measurement,
+            math,
+        );
         g.set_node(
             e.id.clone(),
             NodeLabel {
@@ -1180,11 +1349,12 @@ fn layout_er_diagram_dagre_typed(
             let (label_w, label_h) = if r.role_a.trim().is_empty() {
                 (0.0, 0.0)
             } else {
-                edge_label_metrics(
+                edge_label_metrics_with_math(
                     &r.role_a,
                     measurer,
                     &relationship_label_style,
                     relationship_html_labels,
+                    math,
                 )
             };
 
@@ -1243,11 +1413,12 @@ fn layout_er_diagram_dagre_typed(
         let (label_w, label_h) = if r.role_a.trim().is_empty() {
             (0.0, 0.0)
         } else {
-            edge_label_metrics(
+            edge_label_metrics_with_math(
                 &r.role_a,
                 measurer,
                 &relationship_label_style,
                 relationship_html_labels,
+                math,
             )
         };
         g.set_edge_named(
@@ -1405,11 +1576,12 @@ fn layout_er_diagram_dagre_typed(
             if role.trim().is_empty() || id.ends_with("-cyclic-0") || id.ends_with("-cyclic-2") {
                 None
             } else {
-                let (w, h) = edge_label_metrics(
+                let (w, h) = edge_label_metrics_with_math(
                     &role,
                     measurer,
                     &relationship_label_style,
                     relationship_html_labels,
+                    math,
                 );
                 // Mermaid uses Dagre's computed edge label center (`edge.x/edge.y`) rather than a
                 // polyline midpoint. Prefer those coordinates when present.
@@ -1582,6 +1754,7 @@ fn layout_er_diagram_elk_typed(
     model: &merman_core::diagrams::er::ErDiagramRenderModel,
     effective_config: &Value,
     measurer: &dyn TextMeasurer,
+    math: Option<ErMathContext<'_>>,
     settings: ErLayoutSettings,
     operation_seed: Option<elk::ElkOperationSeed>,
     work_control: &mut OperationLayoutWorkControl,
@@ -1590,6 +1763,7 @@ fn layout_er_diagram_elk_typed(
         model,
         effective_config,
         measurer,
+        math,
         &settings,
         &mut Some(&mut *work_control),
     )?;
@@ -1606,6 +1780,7 @@ fn layout_er_diagram_elk_typed(
             measurer,
             &settings.label_style,
             settings.relationship_html_labels,
+            math,
         );
         subgraph_title_metrics.insert(
             subgraph.id.as_str(),
@@ -1784,6 +1959,7 @@ fn er_elk_graph(
     model: &merman_core::diagrams::er::ErDiagramRenderModel,
     effective_config: &Value,
     measurer: &dyn TextMeasurer,
+    math: Option<ErMathContext<'_>>,
     settings: &ErLayoutSettings,
     work_control: &mut Option<&mut OperationLayoutWorkControl>,
 ) -> Result<(elk::Graph, HashMap<String, ErEntityMeasure>)> {
@@ -1822,8 +1998,13 @@ fn er_elk_graph(
 
     let mut nodes = Vec::with_capacity(model.subgraphs.len() + model.entities.len());
     for subgraph in model.subgraphs.iter().rev() {
-        let metrics =
-            er_subgraph_title_metrics(subgraph, measurer, label_style, *relationship_html_labels);
+        let metrics = er_subgraph_title_metrics(
+            subgraph,
+            measurer,
+            label_style,
+            *relationship_html_labels,
+            math,
+        );
         let has_children = subgraph.nodes.iter().any(|member| {
             subgraph_ids.contains(member.as_str())
                 || entity_id_by_name.contains_key(member.as_str())
@@ -1866,12 +2047,13 @@ fn er_elk_graph(
 
     let mut prepared_entities = HashMap::with_capacity(entities.len());
     for entity in entities {
-        let measure = measure_entity_box(
+        let measure = measure_entity_box_with_math(
             entity,
             measurer,
             label_style,
             attr_style,
             *entity_measurement,
+            math,
         );
         nodes.push(elk::Node {
             id: entity.id.clone(),
@@ -1922,11 +2104,12 @@ fn er_elk_graph(
                 ),
             });
         }
-        let (label_width, label_height) = edge_label_metrics(
+        let (label_width, label_height) = edge_label_metrics_with_math(
             &relationship.role_a,
             measurer,
             relationship_label_style,
             *relationship_html_labels,
+            math,
         );
         edges.push(elk::Edge {
             id: format!("er-rel-{index}"),

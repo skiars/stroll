@@ -60,6 +60,8 @@ struct StateRenderCtx<'a> {
     include_edges: bool,
     include_nodes: bool,
     measurer: &'a dyn TextMeasurer,
+    mermaid_config: merman_core::MermaidConfig,
+    math_renderer: Option<&'a (dyn crate::math::MathRenderer + Send + Sync)>,
     text_style: crate::text::TextStyle,
     theme_defaults: StateThemeDefaults,
     rough_cache: StateRoughCache,

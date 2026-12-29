@@ -264,15 +264,50 @@ pub(crate) fn render_pie_diagram_svg_model(
 
     out.push_str("</g>");
 
+    let mermaid_config = merman_core::MermaidConfig::from_value(effective_config.clone());
+    let math_renderer = options.math_renderer();
+    let text_measurer = options.text_measurer();
+    let title_style = css_plan.typography().title_measurement_style();
+    let legend_style = css_plan.typography().legend_measurement_style();
+
     match layout.title.as_deref() {
         Some(t) => {
             options.checkpoint_emit()?;
-            let _ = write!(
-                &mut out,
-                r#"<text x="0" y="{y}" class="pieTitleText">{text}</text>"#,
-                y = fmt(-200.0),
-                text = escape_xml(t)
-            );
+            if let Some(math_html) =
+                crate::math::render_math_html_label(t, &mermaid_config, math_renderer)
+                && let Some(metrics) = crate::math::math_label_metrics_for_layout(
+                    crate::math::MathLabelMetricsRequest {
+                        measurer: text_measurer,
+                        raw_label: t,
+                        style: &title_style,
+                        max_width_px: None,
+                        wrap_mode: crate::text::WrapMode::HtmlLike,
+                        config: &mermaid_config,
+                        math_renderer,
+                    },
+                )
+            {
+                let w = metrics.width.max(0.0);
+                let h = metrics.height.max(0.0);
+                let _ = write!(
+                    &mut out,
+                    r#"<foreignObject x="{x}" y="{y}" width="{w}" height="{h}" text-anchor="middle"><div xmlns="http://www.w3.org/1999/xhtml" style="font-size: {fs}px; font-family: {ff}; color: {color}; text-align: center; white-space: nowrap;">{math_html}</div></foreignObject>"#,
+                    x = fmt(-w / 2.0),
+                    y = fmt(-200.0 - h * 0.78),
+                    w = fmt(w),
+                    h = fmt(h),
+                    fs = fmt(title_style.font_size),
+                    ff = escape_attr(css_plan.font_family()),
+                    color = escape_attr(css_plan.title_text_color()),
+                );
+            } else {
+                let _ = write!(
+                    &mut out,
+                    r#"<text x="0" y="{y}" class="pieTitleText">{text}</text>"#,
+                    y = fmt(-200.0),
+                    text = escape_xml(t)
+                );
+            }
         }
         None => {
             options.checkpoint_emit()?;
@@ -307,13 +342,42 @@ pub(crate) fn render_pie_diagram_svg_model(
         } else {
             item.label.clone()
         };
-        let _ = write!(
-            &mut out,
-            r#"<text x="{x}" y="{y}">{text}</text>"#,
-            x = fmt(legend_text_x),
-            y = fmt(14.0),
-            text = escape_xml(&text)
-        );
+        if let Some(math_html) =
+            crate::math::render_math_html_label(&text, &mermaid_config, math_renderer)
+            && let Some(metrics) = crate::math::math_label_metrics_for_layout(
+                crate::math::MathLabelMetricsRequest {
+                    measurer: text_measurer,
+                    raw_label: &text,
+                    style: &legend_style,
+                    max_width_px: None,
+                    wrap_mode: crate::text::WrapMode::HtmlLike,
+                    config: &mermaid_config,
+                    math_renderer,
+                },
+            )
+        {
+            let w = metrics.width.max(0.0);
+            let h = metrics.height.max(0.0);
+            let _ = write!(
+                &mut out,
+                r#"<foreignObject x="{x}" y="{y}" width="{w}" height="{h}" text-anchor="start"><div xmlns="http://www.w3.org/1999/xhtml" style="font-size: {fs}px; font-family: {ff}; color: {color}; text-align: start; white-space: nowrap;">{math_html}</div></foreignObject>"#,
+                x = fmt(legend_text_x),
+                y = fmt(9.0 - h / 2.0),
+                w = fmt(w),
+                h = fmt(h),
+                fs = fmt(legend_style.font_size),
+                ff = escape_attr(css_plan.font_family()),
+                color = escape_attr(css_plan.legend_text_color()),
+            );
+        } else {
+            let _ = write!(
+                &mut out,
+                r#"<text x="{x}" y="{y}">{text}</text>"#,
+                x = fmt(legend_text_x),
+                y = fmt(14.0),
+                text = escape_xml(&text)
+            );
+        }
         out.push_str("</g>");
     }
 

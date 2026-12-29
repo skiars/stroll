@@ -49,6 +49,7 @@ fn valid_property(name: &str, value: &str) -> bool {
     match name {
         "fill" | "stroke" => {
             value == "none"
+                || value == "currentColor"
                 || ((value.starts_with("rgb(") || value.starts_with("rgba("))
                     && merman_core::theme_color::ThemeColor::parse(value).is_ok())
         }
@@ -125,6 +126,101 @@ pub(crate) fn primitive_paint_style(element: &BytesStart<'_>) -> Option<String> 
 }
 
 #[cfg(feature = "math")]
+pub(super) const INHERIT_COLOR: ratex_types::Color = ratex_types::Color::new(-1.0, -1.0, -1.0, 1.0);
+
+#[cfg(feature = "math")]
+fn is_inherit_color(color: &ratex_types::Color) -> bool {
+    color.r < 0.0 && color.g < 0.0 && color.b < 0.0
+}
+
+#[cfg(feature = "math")]
+fn display_item_color(item: &ratex_types::DisplayItem) -> &ratex_types::Color {
+    match item {
+        ratex_types::DisplayItem::GlyphPath { color, .. }
+        | ratex_types::DisplayItem::Line { color, .. }
+        | ratex_types::DisplayItem::Rect { color, .. }
+        | ratex_types::DisplayItem::Path { color, .. } => color,
+    }
+}
+
+#[cfg(feature = "math")]
+fn display_item_color_mut(item: &mut ratex_types::DisplayItem) -> &mut ratex_types::Color {
+    match item {
+        ratex_types::DisplayItem::GlyphPath { color, .. }
+        | ratex_types::DisplayItem::Line { color, .. }
+        | ratex_types::DisplayItem::Rect { color, .. }
+        | ratex_types::DisplayItem::Path { color, .. } => color,
+    }
+}
+
+#[cfg(feature = "math")]
+fn color_to_rgb_bytes(color: &ratex_types::Color) -> (u8, u8, u8) {
+    let to_u8 = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
+    (to_u8(color.r), to_u8(color.g), to_u8(color.b))
+}
+
+#[cfg(feature = "math")]
+fn prepare_inherit_colors(
+    display_list: &ratex_types::DisplayList,
+) -> (Option<ratex_types::DisplayList>, Option<String>) {
+    let mut has_inherit = false;
+    let mut has_explicit = false;
+    for item in &display_list.items {
+        if is_inherit_color(display_item_color(item)) {
+            has_inherit = true;
+        } else {
+            has_explicit = true;
+        }
+    }
+    if !has_inherit {
+        return (None, None);
+    }
+    let (sentinel_rgb, sentinel_color) = if !has_explicit {
+        (
+            "rgb(0,0,0)".to_string(),
+            ratex_types::Color::BLACK,
+        )
+    } else {
+        let mut used = std::collections::HashSet::new();
+        for item in &display_list.items {
+            let color = display_item_color(item);
+            if !is_inherit_color(color) {
+                used.insert(color_to_rgb_bytes(color));
+            }
+        }
+        let mut candidate = (1u8, 2u8, 3u8);
+        while used.contains(&candidate) {
+            if candidate.2 < 254 {
+                candidate.2 += 1;
+            } else if candidate.1 < 254 {
+                candidate.1 += 1;
+                candidate.2 = 0;
+            } else {
+                candidate.0 = candidate.0.wrapping_add(1);
+                candidate.1 = 0;
+                candidate.2 = 0;
+            }
+        }
+        (
+            format!("rgb({},{},{})", candidate.0, candidate.1, candidate.2),
+            ratex_types::Color::rgb(
+                f32::from(candidate.0) / 255.0,
+                f32::from(candidate.1) / 255.0,
+                f32::from(candidate.2) / 255.0,
+            ),
+        )
+    };
+    let mut cloned = display_list.clone();
+    for item in &mut cloned.items {
+        let color = display_item_color_mut(item);
+        if is_inherit_color(color) {
+            *color = sentinel_color;
+        }
+    }
+    (Some(cloned), Some(sentinel_rgb))
+}
+
+#[cfg(feature = "math")]
 pub(super) struct RenderedFormula {
     pub(super) svg: String,
     pub(super) width_em: f64,
@@ -143,7 +239,14 @@ pub(super) fn render(
         embed_glyphs: true,
         font_dir: String::new(),
     };
-    let svg = own_primitive_paint(&ratex_svg::render_to_svg(display_list, &options))?;
+    let (substituted, sentinel_rgb) = prepare_inherit_colors(display_list);
+    let render_list = substituted.as_ref().unwrap_or(display_list);
+    let raw_svg = ratex_svg::render_to_svg_with_color_syntax(
+        render_list,
+        &options,
+        ratex_svg::SvgColorSyntax::Rgb,
+    );
+    let svg = own_primitive_paint(&raw_svg, sentinel_rgb.as_deref())?;
     let recover_horizontal = root_width < 0.01;
     let mut logical_bounds = kurbo::Rect::new(
         0.0,
@@ -284,7 +387,7 @@ fn fit_resolved_ink(
 }
 
 #[cfg(feature = "math")]
-fn own_primitive_paint(svg: &str) -> Option<String> {
+fn own_primitive_paint(svg: &str, sentinel_rgb: Option<&str>) -> Option<String> {
     let mut reader = Reader::from_str(svg);
     reader.config_mut().check_end_names = true;
     let mut writer = Writer::new(Vec::with_capacity(svg.len()));
@@ -303,6 +406,33 @@ fn own_primitive_paint(svg: &str) -> Option<String> {
                 } else {
                     if depth != 1 || tag.try_get_attribute("style").ok()?.is_some() {
                         return None;
+                    }
+                    if let Some(marker) = sentinel_rgb {
+                        let name = tag.name();
+                        let name_str = name.as_ref().to_owned();
+                        let mut attrs = Vec::new();
+                        let mut changed = false;
+                        for attribute in tag.attributes().with_checks(true) {
+                            let attribute = attribute.ok()?;
+                            let key = attribute.key.as_ref().to_owned();
+                            let value = attribute
+                                .normalized_value(XmlVersion::Implicit1_0)
+                                .ok()?
+                                .into_owned();
+                            if matches!(key.as_str(), "fill" | "stroke") && value == marker {
+                                attrs.push((key, "currentColor".to_owned()));
+                                changed = true;
+                            } else {
+                                attrs.push((key, value));
+                            }
+                        }
+                        if changed {
+                            let mut rebuilt = BytesStart::new(name_str);
+                            for (key, value) in &attrs {
+                                rebuilt.push_attribute((key.as_str(), value.as_str()));
+                            }
+                            tag = rebuilt;
+                        }
                     }
                     let style = primitive_paint_style(&tag)?;
                     tag.push_attribute(("style", style.as_str()));
@@ -499,7 +629,7 @@ mod tests {
             r#"<image href="data:image/png;base64,AAAA" width="1" height="1" opacity="0.5"/>"#,
             "</svg>",
         );
-        let owned = own_primitive_paint(input).expect("fixed backend vocabulary");
+        let owned = own_primitive_paint(input, None).expect("fixed backend vocabulary");
         let before = roxmltree::Document::parse(input).unwrap();
         let after = roxmltree::Document::parse(&owned).unwrap();
         let children: Vec<_> = after
@@ -669,10 +799,36 @@ mod tests {
             r#"<path fill="rgb(0,0,0)" fill="rgb(255,0,0)"/>"#,
         ] {
             assert!(
-                own_primitive_paint(&format!("<svg>{body}</svg>")).is_none(),
+                own_primitive_paint(&format!("<svg>{body}</svg>"), None).is_none(),
                 "{body}"
             );
         }
-        assert!(own_primitive_paint("<svg></svg><svg></svg>").is_none());
+        assert!(own_primitive_paint("<svg></svg><svg></svg>", None).is_none());
+    }
+
+    #[test]
+    fn inherit_color_emits_current_color_and_preserves_explicit_latex_color() {
+        let ast = ratex_parser::parse(r"x + \color{red}{y}").unwrap();
+        let options = ratex_layout::LayoutOptions::default()
+            .with_style(ratex_types::MathStyle::Text)
+            .with_color(INHERIT_COLOR);
+        let layout = ratex_layout::layout(&ast, &options);
+        let rendered = render(&ratex_layout::to_display_list(&layout), layout.width).unwrap();
+        assert!(
+            rendered.svg.contains(r#"fill="currentColor""#)
+                && rendered.svg.contains("fill:currentColor!important"),
+            "default ink should inherit currentColor: {}",
+            rendered.svg
+        );
+        assert!(
+            rendered.svg.contains("rgb(255,0,0)"),
+            "explicit \\color{{red}} should be preserved as rgb(): {}",
+            rendered.svg
+        );
+        assert!(
+            !rendered.svg.contains("rgba("),
+            "should serialize rgb() syntax for resvg compatibility: {}",
+            rendered.svg
+        );
     }
 }

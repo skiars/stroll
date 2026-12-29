@@ -7,7 +7,8 @@ type StateNode = merman_core::diagrams::state::StateDiagramRenderNode;
 
 mod label;
 pub(crate) use label::{
-    measure_state_markdown_label, state_edge_label_xhtml, state_node_label_xhtml,
+    StateMathContext, measure_state_markdown_label, measure_state_markdown_label_with_math,
+    state_edge_label_xhtml, state_node_label_xhtml,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq)]

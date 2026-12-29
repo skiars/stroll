@@ -223,17 +223,14 @@ fn sequence_math_chunks<'text>(
     checkpoints: SequenceTextCheckpoints<'_>,
 ) -> Result<Vec<&'text str>> {
     let mut chunks = Vec::new();
-    let mut search_from = 0usize;
-    while let Some(start_rel) = text[search_from..].find("$$") {
+    for line in crate::math::split_math_lines(text) {
         checkpoints.checkpoint()?;
-        let start = search_from + start_rel;
-        let content_start = start + 2;
-        let Some(end_rel) = text[content_start..].find("$$") else {
-            break;
-        };
-        let end = content_start + end_rel + 2;
-        chunks.push(&text[start..end]);
-        search_from = end;
+        if let Some(parsed) = parse_delimited_math_line(line) {
+            for fragment in parsed.fragments {
+                checkpoints.checkpoint()?;
+                chunks.push(fragment.delimited);
+            }
+        }
     }
     checkpoints.checkpoint()?;
     Ok(chunks)
@@ -321,7 +318,7 @@ fn measure_sequence_mixed_math_label(
     let mut height = 0.0_f64;
     let mut line_count = 0usize;
 
-    for line in split_html_br_lines(text) {
+    for line in crate::math::split_math_lines(text) {
         checkpoints.checkpoint()?;
         line_count += 1;
         let (line_width, line_height) = if let Some(parsed) = parse_delimited_math_line(line) {
@@ -399,7 +396,7 @@ pub(crate) fn measure_sequence_math_label(
     checkpoints: SequenceTextCheckpoints<'_>,
 ) -> Result<Option<(f64, f64)>> {
     checkpoints.checkpoint()?;
-    if !text.contains("$$") {
+    if !crate::math::contains_delimited_math(text) {
         return Ok(None);
     }
     let Some(renderer) = math_renderer else {

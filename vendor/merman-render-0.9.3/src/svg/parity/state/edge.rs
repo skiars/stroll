@@ -840,7 +840,11 @@ pub(super) fn render_state_edge_label(
     let h = lbl.height.max(0.0);
 
     let label_dom = if ctx.html_labels {
-        state_edge_label_html(label_text)
+        ctx.math_renderer
+            .and_then(|renderer| {
+                crate::math::render_math_html_label(label_text, &ctx.mermaid_config, Some(renderer))
+            })
+            .unwrap_or_else(|| state_edge_label_html(label_text))
     } else {
         let measurement = crate::state::measure_state_markdown_label(
             label_text,
