@@ -6,19 +6,21 @@ use std::{
 
 use gpui::{
     AnyElement, App, ClickEvent, FocusHandle, InteractiveElement as _, IntoElement, KeyBinding,
-    MouseButton, ParentElement, Pixels, RenderOnce, Role, SharedString,
+    KeyDownEvent, MouseButton, ParentElement, Pixels, RenderOnce, Role, SharedString,
     StatefulInteractiveElement as _, StyleRefinement, Styled, Window, anchored, deferred, div,
     point, prelude::FluentBuilder as _, px,
 };
 use smallvec::SmallVec;
 
-use crate::actions::{Cancel, Confirm};
+use crate::actions::{Cancel, Confirm, SelectLeft, SelectRight};
 use crate::{FocusTrapElement as _, StyledExt as _};
 
 const CONTEXT: &str = "Dialog";
+pub const DIALOG_NAV_CONTEXT: &str = "Dialog && !Input && !Select && !Combobox && !PopupMenu && !List && !Tree && !DatePicker && !TimeField && !ColorPicker && !NumberInput && !PopoverContent";
 type Decision = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App) -> bool>;
 type Closed = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 type CloseRequest = Rc<dyn Fn(bool, &mut Window, &mut App)>;
+type KeyDownHandler = Rc<dyn Fn(&KeyDownEvent, &mut Window, &mut App)>;
 type OpenRequest = Rc<dyn Fn(&mut Window, &mut App)>;
 type OpenChange = Rc<dyn Fn(bool, DialogChangeReason, &mut Window, &mut App)>;
 
@@ -90,6 +92,8 @@ pub fn init(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("escape", Cancel, Some(CONTEXT)),
         KeyBinding::new("enter", Confirm { secondary: false }, Some(CONTEXT)),
+        KeyBinding::new("left", SelectLeft, Some(DIALOG_NAV_CONTEXT)),
+        KeyBinding::new("right", SelectRight, Some(DIALOG_NAV_CONTEXT)),
     ]);
 }
 
@@ -137,6 +141,7 @@ pub struct Dialog {
     on_ok: Decision,
     on_cancel: Decision,
     on_close: Closed,
+    on_key_down: Option<KeyDownHandler>,
     request_close: CloseRequest,
     handle: Option<DialogHandle>,
     open: bool,
@@ -406,12 +411,18 @@ impl RenderOnce for DialogClose {
             .clone();
         *self.anchor.borrow_mut() = Some(anchor.clone());
         let cell = self.anchor;
+        let confirm_cell = cell.clone();
         div()
             .id("dialog-close")
             // A zero-size, out-of-flow node that tracks the anchor: it is never
             // hovered, so it takes no focus on its own and does not enter the
             // Tab order, but it sits inside this dialog's dispatch path.
             .child(div().absolute().size_0().track_focus(&anchor))
+            .on_action(move |_: &Confirm, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+                Self::activate(&confirm_cell, window, cx);
+            })
             .when(self.trigger.is_none(), |this| {
                 this.on_click(move |_, window, cx| Self::activate(&cell, window, cx))
             })
@@ -439,6 +450,7 @@ impl Dialog {
             on_ok: Rc::new(|_, _, _| true),
             on_cancel: Rc::new(|_, _, _| true),
             on_close: Rc::new(|_, _, _| {}),
+            on_key_down: None,
             request_close: Rc::new(|_, _, _| {}),
             handle: None,
             open: true,
@@ -506,6 +518,13 @@ impl Dialog {
     #[doc(hidden)]
     pub fn focus_handle(mut self, value: FocusHandle) -> Self {
         self.focus = value;
+        self
+    }
+    pub fn on_key_down(
+        mut self,
+        handler: impl Fn(&KeyDownEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_key_down = Some(Rc::new(handler));
         self
     }
     #[doc(hidden)]
@@ -608,6 +627,15 @@ impl RenderOnce for Dialog {
                                 closed(&event, window, cx);
                             }
                         })
+                        .on_action(|_: &SelectLeft, window, cx| {
+                            crate::root::advance_focus(window, cx, Window::focus_prev);
+                        })
+                        .on_action(|_: &SelectRight, window, cx| {
+                            crate::root::advance_focus(window, cx, Window::focus_next);
+                        })
+                    })
+                    .when_some(self.on_key_down, |this, handler| {
+                        this.on_key_down(move |event, window, cx| handler(event, window, cx))
                     })
                     .when_some(self.backdrop, |this, backdrop| {
                         let cancel = self.on_cancel.clone();
@@ -940,5 +968,187 @@ mod tests {
             bounds.get().center(),
             point(viewport.width / 2., viewport.height / 2.)
         );
+    }
+
+    #[gpui::test]
+    fn left_and_right_arrows_cycle_focus_within_dialog_trap(cx: &mut gpui::TestAppContext) {
+        struct Harness {
+            dialog_focus: FocusHandle,
+            background: FocusHandle,
+            buttons: [FocusHandle; 3],
+        }
+        impl Render for Harness {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .child(
+                        div()
+                            .id("bg")
+                            .track_focus(&self.background)
+                            .tab_index(0)
+                            .tab_stop(true)
+                            .size(px(10.)),
+                    )
+                    .child(
+                        Dialog::new(cx)
+                            .focus_handle(self.dialog_focus.clone())
+                            .popup(
+                                div().flex().children(
+                                    self.buttons.iter().enumerate().map(|(ix, handle)| {
+                                        div()
+                                            .id(("btn", ix))
+                                            .track_focus(handle)
+                                            .tab_index(0)
+                                            .tab_stop(true)
+                                            .size(px(20.))
+                                    }),
+                                ),
+                            ),
+                    )
+            }
+        }
+
+        cx.update(crate::init);
+        let (view, cx) = cx.add_window_view(|_, cx| Harness {
+            dialog_focus: cx.focus_handle(),
+            background: cx.focus_handle().tab_stop(true),
+            buttons: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+        });
+        cx.update(|window, cx| {
+            view.read(cx).buttons[0].clone().focus(window, cx);
+            window.draw(cx).clear(cx);
+        });
+
+        cx.simulate_keystrokes("right");
+        cx.update(|window, cx| {
+            assert_eq!(window.focused(cx).as_ref(), Some(&view.read(cx).buttons[1]));
+            window.draw(cx).clear(cx);
+        });
+        cx.simulate_keystrokes("right");
+        cx.update(|window, cx| {
+            assert_eq!(window.focused(cx).as_ref(), Some(&view.read(cx).buttons[2]));
+            window.draw(cx).clear(cx);
+        });
+        cx.simulate_keystrokes("right");
+        cx.update(|window, cx| {
+            assert_eq!(window.focused(cx).as_ref(), Some(&view.read(cx).buttons[0]));
+            window.draw(cx).clear(cx);
+        });
+        cx.simulate_keystrokes("left");
+        cx.update(|window, cx| {
+            assert_eq!(window.focused(cx).as_ref(), Some(&view.read(cx).buttons[2]));
+            assert_ne!(window.focused(cx).as_ref(), Some(&view.read(cx).background));
+        });
+    }
+
+    #[gpui::test]
+    fn enter_on_dialog_close_dispatches_cancel_not_ok(cx: &mut gpui::TestAppContext) {
+        struct Harness {
+            focus: FocusHandle,
+            close_focus: FocusHandle,
+            handle: DialogHandle,
+            ok_calls: Rc<Cell<usize>>,
+            cancel_calls: Rc<Cell<usize>>,
+        }
+        impl Render for Harness {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let ok_calls = self.ok_calls.clone();
+                let cancel_calls = self.cancel_calls.clone();
+                let close_focus = self.close_focus.clone();
+                Dialog::new(cx)
+                    .handle(self.handle.clone())
+                    .focus_handle(self.focus.clone())
+                    .on_ok(move |_, _, _| {
+                        ok_calls.set(ok_calls.get() + 1);
+                        true
+                    })
+                    .on_cancel(move |_, _, _| {
+                        cancel_calls.set(cancel_calls.get() + 1);
+                        true
+                    })
+                    .popup(
+                        DialogClose::new().trigger(move |button| {
+                            button.size(px(100.)).track_focus(&close_focus)
+                        }),
+                    )
+            }
+        }
+
+        cx.update(crate::init);
+        let handle = DialogHandle::new(true);
+        let ok_calls = Rc::new(Cell::new(0));
+        let cancel_calls = Rc::new(Cell::new(0));
+        let (view, cx) = cx.add_window_view({
+            let handle = handle.clone();
+            let ok_calls = ok_calls.clone();
+            let cancel_calls = cancel_calls.clone();
+            move |_, cx| Harness {
+                focus: cx.focus_handle(),
+                close_focus: cx.focus_handle(),
+                handle,
+                ok_calls,
+                cancel_calls,
+            }
+        });
+        cx.update(|window, cx| {
+            view.read(cx).close_focus.clone().focus(window, cx);
+            window.draw(cx).clear(cx);
+        });
+
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(ok_calls.get(), 0, "Enter on DialogClose must not call on_ok");
+        assert_eq!(cancel_calls.get(), 1);
+        assert!(!handle.is_open());
+    }
+
+    #[gpui::test]
+    fn dialog_on_key_down_receives_keys_from_host_and_focused_button(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct Harness {
+            dialog_focus: FocusHandle,
+            button_focus: FocusHandle,
+            seen: Rc<RefCell<Vec<String>>>,
+        }
+        impl Render for Harness {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let seen = self.seen.clone();
+                Dialog::new(cx)
+                    .focus_handle(self.dialog_focus.clone())
+                    .on_key_down(move |event, _, _| seen.borrow_mut().push(event.keystroke.key.clone()))
+                    .popup(
+                        div()
+                            .id("action")
+                            .track_focus(&self.button_focus)
+                            .tab_index(0)
+                            .tab_stop(true)
+                            .size(px(40.)),
+                    )
+            }
+        }
+
+        cx.update(crate::init);
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let (view, cx) = cx.add_window_view({
+            let seen = seen.clone();
+            move |_, cx| Harness {
+                dialog_focus: cx.focus_handle(),
+                button_focus: cx.focus_handle(),
+                seen,
+            }
+        });
+        cx.update(|window, cx| {
+            view.read(cx).dialog_focus.clone().focus(window, cx);
+            window.draw(cx).clear(cx);
+        });
+        cx.simulate_keystrokes("y");
+        cx.update(|window, cx| {
+            view.read(cx).button_focus.clone().focus(window, cx);
+            window.draw(cx).clear(cx);
+        });
+        cx.simulate_keystrokes("n");
+
+        assert_eq!(&*seen.borrow(), &["y", "n"]);
     }
 }

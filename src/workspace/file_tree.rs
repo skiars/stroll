@@ -1876,16 +1876,19 @@ impl Workspace {
                             false,
                             |window, cx| window.close_dialog(cx),
                         ))
-                        .child(dialog_action_button(
-                            action_button("confirm-file-delete")
-                                .danger()
-                                .label(t!("workspace.tree_delete")),
-                            false,
-                            move |window, cx| {
-                                window.close_dialog(cx);
-                                confirm(window, cx);
-                            },
-                        )),
+                        .child(
+                            dialog_action_button(
+                                action_button("confirm-file-delete")
+                                    .danger()
+                                    .label(t!("workspace.tree_delete")),
+                                false,
+                                move |window, cx| {
+                                    window.close_dialog(cx);
+                                    confirm(window, cx);
+                                },
+                            )
+                            .initial_focus(true),
+                        ),
                 )
         });
     }
@@ -2103,16 +2106,19 @@ impl Workspace {
                             false,
                             |window, cx| window.close_dialog(cx),
                         ))
-                        .child(dialog_action_button(
-                            action_button("confirm-file-delete")
-                                .danger()
-                                .label(t!("workspace.tree_delete")),
-                            false,
-                            move |window, cx| {
-                                window.close_dialog(cx);
-                                confirm(window, cx);
-                            },
-                        )),
+                        .child(
+                            dialog_action_button(
+                                action_button("confirm-file-delete")
+                                    .danger()
+                                    .label(t!("workspace.tree_delete")),
+                                false,
+                                move |window, cx| {
+                                    window.close_dialog(cx);
+                                    confirm(window, cx);
+                                },
+                            )
+                            .initial_focus(true),
+                        ),
                 )
         });
     }
@@ -2652,16 +2658,19 @@ impl Workspace {
                                                 window.close_dialog(cx);
                                             },
                                         ))
-                                        .child(dialog_action_button(
-                                            action_button("confirm-save-replace")
-                                                .danger()
-                                                .label(t!("workspace.tree_replace")),
-                                            false,
-                                            move |window, cx| {
-                                                let _ = click_replace.try_send(true);
-                                                window.close_dialog(cx);
-                                            },
-                                        )),
+                                        .child(
+                                            dialog_action_button(
+                                                action_button("confirm-save-replace")
+                                                    .danger()
+                                                    .label(t!("workspace.tree_replace")),
+                                                false,
+                                                move |window, cx| {
+                                                    let _ = click_replace.try_send(true);
+                                                    window.close_dialog(cx);
+                                                },
+                                            )
+                                            .initial_focus(true),
+                                        ),
                                 )
                         });
                     })?;

@@ -2,7 +2,8 @@ use std::{cell::Cell, rc::Rc, time::Duration};
 
 use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, ThemeMode,
+    ActiveTheme as _, Disableable as _, FocusableExt as _, Icon, Selectable as _, Sizable as _,
+    ThemeMode,
     button::{Button, ButtonCustomVariant, ButtonVariants},
     h_flex,
     input::{EditorState, Input, InputState},
@@ -655,26 +656,98 @@ pub(crate) fn action_button(id: impl Into<ElementId>) -> Button {
     Button::new(id).rounded(px(5.))
 }
 
-pub(crate) fn dialog_action_button(
+#[derive(IntoElement)]
+pub(crate) struct DialogActionButton {
     button: Button,
     disabled: bool,
-    on_activate: impl Fn(&mut Window, &mut App) + 'static,
-) -> Div {
-    let activate = Rc::new(on_activate);
-    let click = activate.clone();
-    div()
-        .on_action(move |_: &gpui_base::actions::Confirm, window, cx| {
+    initial_focus: bool,
+    debug_selector: Option<Rc<dyn Fn() -> String>>,
+    on_activate: Rc<dyn Fn(&mut Window, &mut App)>,
+}
+
+impl DialogActionButton {
+    pub(crate) fn initial_focus(mut self, initial_focus: bool) -> Self {
+        self.initial_focus = initial_focus;
+        self
+    }
+
+    pub(crate) fn debug_selector(mut self, f: impl Fn() -> String + 'static) -> Self {
+        self.debug_selector = Some(Rc::new(f));
+        self
+    }
+}
+
+impl RenderOnce for DialogActionButton {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let id = self.button.element_id().clone();
+        let focus_handle = window
+            .use_keyed_state((id.clone(), "dialog-action-focus"), cx, |_, cx| {
+                cx.focus_handle()
+            })
+            .read(cx)
+            .clone();
+        if self.initial_focus && !self.disabled {
+            let requested =
+                window.use_keyed_state((id, "dialog-action-initial-focus"), cx, |_, _| false);
+            if !*requested.read(cx) {
+                requested.update(cx, |value, _| *value = true);
+                let focus = focus_handle.clone();
+                window.defer(cx, move |window, cx| focus.focus(window, cx));
+            }
+        }
+        let is_focused = !self.disabled && focus_handle.is_focused(window);
+        let disabled = self.disabled;
+        let activate = self.on_activate;
+        let click = activate.clone();
+        let mut root = div().relative();
+        if let Some(selector) = self.debug_selector {
+            root = root.debug_selector(move || selector());
+        }
+        root.on_action(move |_: &gpui_base::actions::Confirm, window, cx| {
             window.prevent_default();
             cx.stop_propagation();
             if !disabled {
                 activate(window, cx);
             }
         })
+        .when(is_focused, |this| {
+            this.child(
+                div()
+                    .when(cfg!(test), |this| {
+                        this.debug_selector(|| "dialog-button-focus-ring".into())
+                    })
+                    .absolute()
+                    .top(px(-2.))
+                    .left(px(-2.))
+                    .right(px(-2.))
+                    .bottom(px(-2.))
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(cx.theme().ring),
+            )
+        })
         .child(
-            button
+            self.button
+                .track_focus(&focus_handle)
+                .focus_ring(false)
                 .disabled(disabled)
                 .on_click(move |_, window, cx| click(window, cx)),
         )
+    }
+}
+
+pub(crate) fn dialog_action_button(
+    button: Button,
+    disabled: bool,
+    on_activate: impl Fn(&mut Window, &mut App) + 'static,
+) -> DialogActionButton {
+    DialogActionButton {
+        button,
+        disabled,
+        initial_focus: false,
+        debug_selector: None,
+        on_activate: Rc::new(on_activate),
+    }
 }
 
 pub(super) fn quiet_button(id: impl Into<ElementId>) -> Button {

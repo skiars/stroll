@@ -3624,19 +3624,23 @@ impl GitPanel {
                 .child(comparison.clone())
                 .footer(
                     h_flex().justify_end().child(
-                        action_button("git-browse-upstream")
-                            .secondary()
-                            .label(t!("git.browse_upstream"))
-                            .on_click({
+                        crate::workspace::dialog_action_button(
+                            action_button("git-browse-upstream")
+                                .secondary()
+                                .label(t!("git.browse_upstream")),
+                            false,
+                            {
                                 let (owner, reference) =
                                     (owner.clone(), tracking.reference.clone());
-                                move |_, window, cx| {
+                                move |window, cx| {
                                     window.close_dialog(cx);
                                     _ = owner.update(cx, |panel, cx| {
                                         panel.select_branch(reference.clone(), window, cx)
                                     });
                                 }
-                            }),
+                            },
+                        )
+                        .initial_focus(true),
                     ),
                 )
                 .on_ok(|_, _, _| false)

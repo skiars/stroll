@@ -2060,6 +2060,8 @@ struct AcpSessionSlot {
     is_compacting: bool,
     pending_list_sessions: bool,
     list_sessions_in_flight: bool,
+    new_session_in_flight: bool,
+    fresh_session_created_at: Option<(String, u64)>,
     session_id: Option<String>,
     session_name: Option<String>,
     model_config_id: Option<String>,
@@ -2115,6 +2117,8 @@ impl AcpSessionSlot {
             is_compacting: false,
             pending_list_sessions: false,
             list_sessions_in_flight: false,
+            new_session_in_flight: false,
+            fresh_session_created_at: None,
             session_id: None,
             session_name: None,
             model_config_id: None,
@@ -2192,6 +2196,7 @@ impl AcpSessionSlot {
     }
 
     fn send_new_session(&mut self, rpc: &mut RpcMessenger) {
+        self.new_session_in_flight = true;
         self.replay_buffer = None;
         rpc.send_rpc_request(
             Some(self.slot_id),
@@ -2648,7 +2653,7 @@ impl AcpSessionSlot {
                 self.handle_interaction_response(response, rpc);
             }
             AgentCommand::ListSessions => {
-                if !initialized {
+                if !initialized || self.new_session_in_flight {
                     self.pending_list_sessions = true;
                     return;
                 }
@@ -2661,6 +2666,7 @@ impl AcpSessionSlot {
                     return;
                 }
                 if self.list_sessions_in_flight {
+                    self.pending_list_sessions = true;
                     return;
                 }
                 self.list_sessions_in_flight = true;
@@ -3054,6 +3060,7 @@ impl AcpSessionSlot {
         self.available_commands.clear();
         self.active_compaction_summaries.clear();
         self.read_only_session_id = None;
+        self.fresh_session_created_at = None;
         self.session_name = None;
         self.replay_buffer = None;
         self.latest_cursor_id = None;
@@ -3442,12 +3449,17 @@ impl AcpSessionSlot {
             | PendingRpc::CloseSession
             | PendingRpc::CloseBeforeCliDelete { .. } => {}
             PendingRpc::NewSession => {
+                self.new_session_in_flight = false;
                 if let Some(err) = error {
                     let msg = format_session_start_error("session/new", &err);
                     self.emit(AgentEvent::RunStateChanged(AgentRunState::Failed(
                         msg.clone(),
                     )));
                     self.emit(AgentEvent::Error(msg));
+                    if self.pending_list_sessions {
+                        self.pending_list_sessions = false;
+                        self.handle_command(AgentCommand::ListSessions, rpc, caps, true);
+                    }
                     return;
                 }
                 let result = result.unwrap_or(&Value::Null);
@@ -3462,12 +3474,17 @@ impl AcpSessionSlot {
                         msg.clone(),
                     )));
                     self.emit(AgentEvent::Error(msg));
+                    if self.pending_list_sessions {
+                        self.pending_list_sessions = false;
+                        self.handle_command(AgentCommand::ListSessions, rpc, caps, true);
+                    }
                     return;
                 }
                 self.user_turns.clear();
                 self.latest_cursor_id = None;
                 self.last_assistant_message_id = None;
                 self.active_prompt_turn_idx = None;
+                self.fresh_session_created_at = Some((session_id.clone(), current_unix_ms()));
                 self.finish_session_start(session_id, result, Vec::new(), None, None, rpc, caps);
             }
             PendingRpc::LoadSession {
@@ -4191,10 +4208,35 @@ impl AcpSessionSlot {
                         next_cursor: None,
                         append,
                     });
+                    if !append && self.pending_list_sessions && !self.new_session_in_flight {
+                        self.pending_list_sessions = false;
+                        self.handle_command(AgentCommand::ListSessions, rpc, caps, true);
+                    }
                     return;
                 }
                 let mut sessions = result.map(parse_session_list).unwrap_or_default();
                 sessions.retain(|s| !deleted_session_ids.contains(&s.id));
+                if !append
+                    && let Some((fresh_id, created_at_ms)) = self.fresh_session_created_at.as_ref()
+                {
+                    let max_existing_ts =
+                        sessions.iter().map(|s| s.updated_at_ms).max().unwrap_or(0);
+                    if let Some(pos) = sessions.iter().position(|s| s.id == *fresh_id) {
+                        if sessions[pos].cwd.as_os_str().is_empty() && !self.cwd.is_empty() {
+                            sessions[pos].cwd = PathBuf::from(&self.cwd);
+                        }
+                        if sessions[pos].updated_at_ms == 0 {
+                            if max_existing_ts > 0 {
+                                sessions[pos].updated_at_ms =
+                                    (*created_at_ms).max(max_existing_ts.saturating_add(1));
+                                sessions.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
+                            } else if pos > 0 {
+                                let fresh = sessions.remove(pos);
+                                sessions.insert(0, fresh);
+                            }
+                        }
+                    }
+                }
                 let mut next_cursor = result
                     .and_then(|r| r.get("nextCursor"))
                     .and_then(Value::as_str)
@@ -4236,6 +4278,10 @@ impl AcpSessionSlot {
                     next_cursor,
                     append,
                 });
+                if !append && self.pending_list_sessions && !self.new_session_in_flight {
+                    self.pending_list_sessions = false;
+                    self.handle_command(AgentCommand::ListSessions, rpc, caps, true);
+                }
             }
             PendingRpc::ReadSession { requested_id } => {
                 let replay = self.replay_buffer.take();
@@ -8440,6 +8486,18 @@ pub(super) fn parse_acp_usage(value: &Value) -> Option<AgentUsage> {
     })
 }
 
+fn parse_session_timestamp_ms(value: Option<&Value>) -> Option<u64> {
+    let value = value?;
+    if let Some(ms) = value.as_u64() {
+        return (ms > 0).then_some(ms);
+    }
+    value
+        .as_str()
+        .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+        .map(|dt| dt.timestamp_millis().max(0) as u64)
+        .filter(|ms| *ms > 0)
+}
+
 fn parse_session_list(result: &Value) -> Vec<AgentSessionSummary> {
     let Some(sessions) = result.get("sessions").and_then(Value::as_array) else {
         return Vec::new();
@@ -8468,11 +8526,9 @@ fn parse_session_list(result: &Value) -> Vec<AgentSessionSummary> {
             .filter(|s| !s.is_empty())
             .unwrap_or("Untitled session")
             .to_owned();
-        let updated_at_ms = entry
-            .get("updatedAt")
-            .and_then(Value::as_str)
-            .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
-            .map_or(0, |dt| dt.timestamp_millis().max(0) as u64);
+        let updated_at_ms = parse_session_timestamp_ms(entry.get("updatedAt"))
+            .or_else(|| parse_session_timestamp_ms(entry.get("createdAt")))
+            .unwrap_or(0);
         summaries.push(AgentSessionSummary {
             id: session_id.to_owned(),
             path: PathBuf::from(session_id),
@@ -8484,11 +8540,9 @@ fn parse_session_list(result: &Value) -> Vec<AgentSessionSummary> {
             is_main_worktree: true,
         });
     }
-    summaries.sort_by(|a, b| {
-        b.updated_at_ms
-            .cmp(&a.updated_at_ms)
-            .then_with(|| a.id.cmp(&b.id))
-    });
+    if summaries.iter().any(|s| s.updated_at_ms > 0) {
+        summaries.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
+    }
     summaries
 }
 

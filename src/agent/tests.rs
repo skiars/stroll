@@ -12624,4 +12624,213 @@ for line in sys.stdin:
             "expected Pi assistant duration_ms >= 15ms, got {asst_dur:?}"
         );
     }
+
+    #[test]
+    fn acp_list_sessions_preserves_order_pins_fresh_session_and_serializes_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let log_path = dir.path().join("acp-list-order.jsonl");
+        let script_path = write_python_script(
+            dir.path(),
+            "mock_acp_list_order.py",
+            r#"#!/usr/bin/env python3
+import json
+import os
+import sys
+import time
+
+repo_root = os.environ["MOCK_ACP_ROOT"]
+log_path = os.environ["MOCK_ACP_LOG"]
+new_seq = 0
+list_seq = 0
+
+def record(entry):
+    with open(log_path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry) + "\n")
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin.buffer:
+    line = raw.decode("utf-8").rstrip("\r\n")
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {
+                    "loadSession": True,
+                    "sessionCapabilities": {"list": {}},
+                },
+                "authMethods": [],
+            },
+        })
+    elif method == "session/close":
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {}})
+    elif method == "session/new":
+        new_seq += 1
+        sid = f"fresh-{new_seq}"
+        if new_seq == 3:
+            time.sleep(0.08)
+        record({"event": "new_done", "sid": sid})
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": sid}})
+    elif method == "session/list":
+        list_seq += 1
+        record({"event": "list", "seq": list_seq})
+        if list_seq == 1:
+            emit({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "sessions": [
+                        {"sessionId": "z-newest", "cwd": repo_root, "title": "Z"},
+                        {"sessionId": "a-middle", "cwd": repo_root, "title": "A"},
+                        {"sessionId": "fresh-1", "title": "Fresh 1"},
+                        {"sessionId": "m-oldest", "cwd": repo_root, "title": "M"},
+                    ],
+                },
+            })
+        elif list_seq == 2:
+            emit({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "sessions": [
+                        {"sessionId": "old-2", "cwd": repo_root, "title": "Old 2", "updatedAt": "2026-01-02T00:00:00Z"},
+                        {"sessionId": "fresh-2", "title": "Fresh 2"},
+                        {"sessionId": "old-1", "cwd": repo_root, "title": "Old 1", "updatedAt": "2026-01-01T00:00:00Z"},
+                    ],
+                },
+            })
+        elif list_seq == 3:
+            time.sleep(0.08)
+            emit({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "sessions": [
+                        {"sessionId": "fresh-3", "title": "Fresh 3"},
+                    ],
+                },
+            })
+        else:
+            emit({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "sessions": [
+                        {"sessionId": "fresh-3", "title": "Fresh 3 Refreshed"},
+                    ],
+                },
+            })
+"#,
+        );
+
+        let mut env = BTreeMap::new();
+        env.insert("MOCK_ACP_ROOT".into(), repo.to_string_lossy().into_owned());
+        env.insert(
+            "MOCK_ACP_LOG".into(),
+            log_path.to_string_lossy().into_owned(),
+        );
+
+        let driver = AgentEndpoint::Local
+            .start_driver(AgentLaunch {
+                repository: repo.clone(),
+                cwd: repo.clone(),
+                profile: AgentProfile {
+                    id: "acp-order".into(),
+                    label: "ACP Order".into(),
+                    protocol: AgentProtocol::Acp,
+                    command: script_path.to_string_lossy().into_owned(),
+                    args: Vec::new(),
+                    env,
+                },
+                session_path: None,
+            })
+            .unwrap();
+        let events = driver.events();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready { state, .. } if state.session_id.as_deref() == Some("fresh-1") => {
+                Some(())
+            }
+            _ => None,
+        });
+
+        // 1. All-zero timestamps preserve server order (no UUID scramble) and pin fresh-1 at index 0 with cwd filled.
+        driver.send(AgentCommand::ListSessions).unwrap();
+        let list1 = recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::SessionsListed { sessions, .. } => Some(sessions.clone()),
+            _ => None,
+        });
+        let ids1: Vec<&str> = list1.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids1, vec!["fresh-1", "z-newest", "a-middle", "m-oldest"]);
+        assert_eq!(list1[0].cwd, repo);
+        assert_eq!(list1[0].updated_at_ms, 0);
+
+        // 2. With timestamps present, fresh-2 missing updatedAt/cwd is promoted above existing sessions with cwd filled.
+        driver.send(AgentCommand::NewSession).unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready { state, .. } if state.session_id.as_deref() == Some("fresh-2") => {
+                Some(())
+            }
+            _ => None,
+        });
+        driver.send(AgentCommand::ListSessions).unwrap();
+        let list2 = recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::SessionsListed { sessions, .. } => Some(sessions.clone()),
+            _ => None,
+        });
+        let ids2: Vec<&str> = list2.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids2, vec!["fresh-2", "old-2", "old-1"]);
+        assert_eq!(list2[0].cwd, repo);
+        assert!(list2[0].updated_at_ms > list2[1].updated_at_ms);
+
+        // 3. ListSessions sent immediately after NewSession waits for fresh-3, and overlapping ListSessions queues instead of dropping.
+        driver.send(AgentCommand::NewSession).unwrap();
+        driver.send(AgentCommand::ListSessions).unwrap();
+        recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::Ready { state, .. } if state.session_id.as_deref() == Some("fresh-3") => {
+                Some(())
+            }
+            _ => None,
+        });
+        // `finish_session_start` has now dispatched list 3 (sleeping 80ms); queue list 4 while it is in flight.
+        driver.send(AgentCommand::ListSessions).unwrap();
+        let list3 = recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::SessionsListed { sessions, .. } => Some(sessions.clone()),
+            _ => None,
+        });
+        assert_eq!(list3[0].title, "Fresh 3");
+        let list4 = recv_until(&events, Duration::from_secs(5), |ev| match ev {
+            AgentEvent::SessionsListed { sessions, .. } => Some(sessions.clone()),
+            _ => None,
+        });
+        assert_eq!(list4[0].title, "Fresh 3 Refreshed");
+
+        let log_entries: Vec<Value> = fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let fresh3_idx = log_entries
+            .iter()
+            .position(|e| e["event"] == "new_done" && e["sid"] == "fresh-3")
+            .expect("fresh-3 recorded");
+        let list3_idx = log_entries
+            .iter()
+            .position(|e| e["event"] == "list" && e["seq"] == 3)
+            .expect("list 3 recorded");
+        assert!(
+            fresh3_idx < list3_idx,
+            "list 3 should wait for fresh-3 NewSession completion: {log_entries:?}"
+        );
+    }
 }

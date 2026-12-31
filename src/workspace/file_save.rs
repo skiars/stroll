@@ -1111,13 +1111,16 @@ impl Workspace {
                     h_flex()
                         .justify_end()
                         .gap_2()
-                        .child(dialog_action_button(
-                            action_button("keep-draft")
-                                .primary()
-                                .label(t!("workspace.keep_draft")),
-                            false,
-                            |window, cx| window.close_dialog(cx),
-                        ))
+                        .child(
+                            dialog_action_button(
+                                action_button("keep-draft")
+                                    .primary()
+                                    .label(t!("workspace.keep_draft")),
+                                false,
+                                |window, cx| window.close_dialog(cx),
+                            )
+                            .initial_focus(true),
+                        )
                         .child(dialog_action_button(
                             action_button("reload-from-disk")
                                 .secondary()
@@ -1949,11 +1952,13 @@ impl Workspace {
             let confirm_path = path.clone();
             let discard = workspace.clone();
             let save = workspace.clone();
+            let key_workspace = workspace.clone();
+            let key_path = path.clone();
             let discard_path = path.clone();
             let save_path = path.clone();
             dialog
                 .centered()
-                .width(px(480.))
+                .width(px(500.))
                 .close_button(false)
                 .title(t!("workspace.unsaved_changes"))
                 .on_ok(move |_, window, cx| {
@@ -1967,6 +1972,43 @@ impl Workspace {
                 .on_cancel(move |_, window, cx| {
                     _ = cancel.update(cx, |this, cx| this.cancel_tab_close(window, cx));
                     true
+                })
+                .on_key_down(move |event, window, cx| {
+                    let modifiers = event.keystroke.modifiers;
+                    if event.is_held
+                        || modifiers.control
+                        || modifiers.alt
+                        || modifiers.platform
+                        || modifiers.function
+                    {
+                        return;
+                    }
+                    match event.keystroke.key.to_ascii_lowercase().as_str() {
+                        "y" => {
+                            if !locked {
+                                _ = key_workspace.update(cx, |this, cx| {
+                                    this.resolve_tab_close(&key_path, true, window, cx)
+                                });
+                            }
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        }
+                        "n" => {
+                            _ = key_workspace.update(cx, |this, cx| {
+                                this.resolve_tab_close(&key_path, false, window, cx)
+                            });
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        }
+                        "c" => {
+                            _ = key_workspace
+                                .update(cx, |this, cx| this.cancel_tab_close(window, cx));
+                            window.close_dialog(cx);
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        }
+                        _ => {}
+                    }
                 })
                 .child(
                     div().child(
@@ -1982,7 +2024,7 @@ impl Workspace {
                         .child(dialog_action_button(
                             action_button("cancel-tab-close")
                                 .secondary()
-                                .label(t!("common.cancel")),
+                                .label(format!("{} (Esc)", t!("common.cancel"))),
                             false,
                             {
                                 let workspace = workspace.clone();
@@ -1996,7 +2038,7 @@ impl Workspace {
                         .child(dialog_action_button(
                             action_button("discard-tab")
                                 .danger()
-                                .label(t!("workspace.discard_changes")),
+                                .label(format!("{} (N)", t!("workspace.discard_changes"))),
                             false,
                             move |window, cx| {
                                 _ = discard.update(cx, |this, cx| {
@@ -2004,17 +2046,20 @@ impl Workspace {
                                 });
                             },
                         ))
-                        .child(dialog_action_button(
-                            action_button("save-and-close-tab")
-                                .primary()
-                                .label(t!("workspace.save_and_close")),
-                            locked,
-                            move |window, cx| {
-                                _ = save.update(cx, |this, cx| {
-                                    this.resolve_tab_close(&save_path, true, window, cx)
-                                });
-                            },
-                        )),
+                        .child(
+                            dialog_action_button(
+                                action_button("save-and-close-tab")
+                                    .primary()
+                                    .label(format!("{} (Y)", t!("workspace.save_and_close"))),
+                                locked,
+                                move |window, cx| {
+                                    _ = save.update(cx, |this, cx| {
+                                        this.resolve_tab_close(&save_path, true, window, cx)
+                                    });
+                                },
+                            )
+                            .initial_focus(!locked),
+                        ),
                 )
         });
     }

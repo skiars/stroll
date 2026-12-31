@@ -5,8 +5,8 @@ use std::{rc::Rc, sync::LazyLock, time::Duration};
 
 use gpui::{
     Action, Anchor, AnyElement, App, ClickEvent, Edges, FocusHandle, Hsla, InteractiveElement,
-    IntoElement, ParentElement, Pixels, RenderOnce, SharedString, StyleRefinement, Styled, Window,
-    WindowControlArea, anchored, div, hsla, point, prelude::FluentBuilder, px,
+    IntoElement, KeyDownEvent, ParentElement, Pixels, RenderOnce, SharedString, StyleRefinement,
+    Styled, Window, WindowControlArea, anchored, div, hsla, point, prelude::FluentBuilder, px,
 };
 use gpui_base::{ElementExt as _, TextSelectionScopeId, motion::Transition};
 use rust_i18n::t;
@@ -26,6 +26,7 @@ pub use gpui_base::actions::{Cancel, Confirm};
 type OkHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App) -> bool + 'static>;
 type CancelHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App) -> bool + 'static>;
 type CloseHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
+type KeyDownHandler = Rc<dyn Fn(&KeyDownEvent, &mut Window, &mut App) + 'static>;
 
 /// Overwrite `slot` only when `value` was explicitly set.
 fn merge_field<T>(slot: &mut Option<T>, value: Option<T>) {
@@ -191,9 +192,22 @@ struct DialogButton {
 impl RenderOnce for DialogButton {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let anchor = DialogDispatchAnchor::new(self.anchor_key, window, cx);
-        self.button
+        let confirm_anchor = anchor.clone();
+        let confirm_action = self.action.clone();
+        div()
             .child(anchor.element())
-            .on_click(move |_, window, cx| anchor.dispatch(&*self.action, window, cx))
+            .child(
+                div()
+                    .on_action(move |_: &Confirm, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        confirm_anchor.dispatch(&*confirm_action, window, cx);
+                    })
+                    .child(
+                        self.button
+                            .on_click(move |_, window, cx| anchor.dispatch(&*self.action, window, cx)),
+                    ),
+            )
     }
 }
 
@@ -284,6 +298,12 @@ impl BaseDialogRoot {
     fn on_close(self, handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
         map_base_root!(self, on_close(handler))
     }
+    fn on_key_down(
+        self,
+        handler: impl Fn(&KeyDownEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        map_base_root!(self, on_key_down(handler))
+    }
     fn request_close(self, handler: impl Fn(bool, &mut Window, &mut App) + 'static) -> Self {
         map_base_root!(self, request_close(handler))
     }
@@ -322,6 +342,7 @@ pub struct Dialog {
     pub(crate) props: DialogProps,
 
     pub(super) button_props: DialogButtonProps,
+    on_key_down: Option<KeyDownHandler>,
 
     /// This will be change when open the dialog, the focus handle is create when open the dialog.
     pub(crate) focus_handle: FocusHandle,
@@ -356,6 +377,7 @@ impl Dialog {
             layer_ix: 0,
             selection_scope: TextSelectionScopeId::default(),
             button_props: DialogButtonProps::default(),
+            on_key_down: None,
             motion: None,
             id: 0,
         }
@@ -455,6 +477,15 @@ impl Dialog {
         on_cancel: impl Fn(&ClickEvent, &mut Window, &mut App) -> bool + 'static,
     ) -> Self {
         self.button_props = self.button_props.on_cancel(on_cancel);
+        self
+    }
+
+    /// Sets a key-down handler for keys not consumed by controls inside the dialog.
+    pub fn on_key_down(
+        mut self,
+        on_key_down: impl Fn(&KeyDownEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_key_down = Some(Rc::new(on_key_down));
         self
     }
 
@@ -593,6 +624,7 @@ impl Dialog {
         let style = self.style.clone();
         let props = self.props.clone();
         let button_props = self.button_props.clone();
+        let on_key_down = self.on_key_down.clone();
 
         gpui_base::DialogTrigger::new(trigger)
             .on_open(move |window, cx| {
@@ -600,8 +632,9 @@ impl Dialog {
                 let style = style.clone();
                 let props = props.clone();
                 let button_props = button_props.clone();
+                let on_key_down = on_key_down.clone();
                 window.open_dialog(cx, move |dialog, _, _| {
-                    dialog
+                    let dialog = dialog
                         .refine_style(&style)
                         .button_props(button_props.clone())
                         .with_props(props.clone())
@@ -614,7 +647,14 @@ impl Dialog {
                                     content
                                 }
                             }
+                        });
+                    if let Some(on_key_down) = on_key_down.clone() {
+                        dialog.on_key_down(move |event, window, cx| {
+                            on_key_down(event, window, cx)
                         })
+                    } else {
+                        dialog
+                    }
                 });
             })
             .into_any_element()
@@ -747,6 +787,13 @@ impl RenderOnce for Dialog {
                                 !closing && on_cancel(event, window, cx)
                             })
                             .on_close(move |event, window, cx| on_close(event, window, cx))
+                            .when_some(self.on_key_down, |this, handler| {
+                                this.on_key_down(move |event, window, cx| {
+                                    if !closing {
+                                        handler(event, window, cx);
+                                    }
+                                })
+                            })
                             .request_close(move |deferred, window, cx| {
                                 // A dialog already leaving must not close
                                 // whatever sits below it.
@@ -1531,5 +1578,43 @@ pub(crate) mod tests {
                 .filter_map(|quad| quad.background.as_solid().map(|color| color.a))
                 .fold(0.0_f32, f32::max)
         })
+    }
+
+    #[gpui::test]
+    fn alert_dialog_cancel_button_activates_cancel_on_enter_and_supports_arrow_navigation(
+        cx: &mut TestAppContext,
+    ) {
+        let cx = window(cx, size(px(1000.), px(800.)));
+        let ok_calls = Rc::new(Cell::new(0));
+        let cancel_calls = Rc::new(Cell::new(0));
+        let ok = ok_calls.clone();
+        let cancel = cancel_calls.clone();
+        cx.update(|window, cx| {
+            window.open_alert_dialog(cx, move |alert, _, _| {
+                let ok = ok.clone();
+                let cancel = cancel.clone();
+                alert
+                    .confirm()
+                    .title("Confirm")
+                    .description("Proceed?")
+                    .on_ok(move |_, _, _| {
+                        ok.set(ok.get() + 1);
+                        true
+                    })
+                    .on_cancel(move |_, _, _| {
+                        cancel.set(cancel.get() + 1);
+                        true
+                    })
+            });
+        });
+        frame(cx);
+
+        // First Tab/Right enters the dialog's buttons (Cancel, then OK).
+        cx.simulate_keystrokes("right");
+        frame(cx);
+        cx.simulate_keystrokes("enter");
+        frame(cx);
+        assert_eq!(ok_calls.get(), 0, "Enter on AlertDialog Cancel must not call on_ok");
+        assert_eq!(cancel_calls.get(), 1);
     }
 }

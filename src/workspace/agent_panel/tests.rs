@@ -24919,3 +24919,361 @@ fn acp_replay_hydrates_persisted_turn_timings_from_session_index() -> Result<()>
 
     Ok(())
 }
+
+#[test]
+fn agent_panel_new_session_keeps_session_lists_at_top_and_reconciles_refresh() -> Result<()> {
+    use crate::agent::{
+        AgentEndpoint, AgentProfile, AgentProtocol, AgentSessionSummary, ProjectAgentHub,
+        protocol::{AgentCapabilities, AgentSessionSnapshot},
+        session_index::IndexedSessionRecord,
+    };
+
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(&root)?;
+    init_git_repo(&root)?;
+
+    let (app, workspace, handle) = setup_workspace(
+        &root,
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"acp\"\n[agent.profiles.acp]\nlabel = \"ACP\"\nprotocol = \"acp\"\ncommand = \"acp\"\n",
+        None,
+    )?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    let project_key = visual.update(|_, cx| {
+        workspace
+            .read(cx)
+            .repository
+            .as_deref()
+            .map(ProjectAgentHub::project_key)
+            .unwrap()
+    });
+    let profile = AgentProfile {
+        id: "acp".into(),
+        label: "ACP".into(),
+        protocol: AgentProtocol::Acp,
+        command: "acp".into(),
+        args: Vec::new(),
+        env: Default::default(),
+    };
+    let driver = MockBatch2Driver::new(AgentCapabilities {
+        supports_session_switching: true,
+        ..Default::default()
+    });
+
+    let make_sessions = || -> Vec<AgentSessionSummary> {
+        (0..15)
+            .map(|idx| AgentSessionSummary {
+                id: format!("sess-{idx}"),
+                path: PathBuf::from(format!("sess-{idx}")),
+                cwd: root.clone(),
+                title: format!("Session {idx}"),
+                updated_at_ms: 1_700_000_000_000 + ((15 - idx) as u64 * 1_000),
+                message_count: 1,
+                worktree_name: None,
+                is_main_worktree: true,
+            })
+            .collect()
+    };
+
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.session.agent_open = Some(true);
+            let h = this.agent_panel.hub.insert(
+                project_key,
+                root.clone(),
+                profile,
+                AgentEndpoint::Local,
+                driver.clone(),
+            );
+            this.attach_agent_handle(h, window, cx);
+            this.agent_panel.sessions = make_sessions();
+        });
+    });
+
+    // Activate oldest session (index 14) so opening picker & manager scrolls down.
+    driver.emit(AgentEvent::Ready {
+        state: AgentSessionSnapshot {
+            session_id: Some("sess-14".into()),
+            ..Default::default()
+        },
+        models: Vec::new(),
+        thinking_levels: Vec::new(),
+        messages: Vec::new(),
+    });
+    wait(visual, "sess-14 ready", |visual| {
+        visual.update(|_, cx| {
+            workspace
+                .read(cx)
+                .agent_panel
+                .snapshot
+                .session_id
+                .as_deref()
+                == Some("sess-14")
+        })
+    })?;
+
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.set_agent_session_picker_open(true, window, cx);
+            this.agent_panel.sessions_loading = false;
+        });
+    });
+    wait(visual, "picker scrolled to bottom session", |visual| {
+        frame(visual);
+        visual.update(|_, cx| {
+            workspace
+                .read(cx)
+                .agent_panel
+                .session_picker_scroll
+                .offset()
+                .y
+                < px(-10.)
+        })
+    })?;
+
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.open_agent_session_manager(window, cx);
+            this.agent_panel.sessions_loading = false;
+        });
+    });
+    wait(visual, "manager scrolled to bottom session", |visual| {
+        frame(visual);
+        visual.update(|_, cx| {
+            workspace
+                .read(cx)
+                .agent_panel
+                .session_manager_scroll
+                .offset()
+                .y
+                < px(-10.)
+        })
+    })?;
+
+    // Start a new session (even with a stale pending scroll_to_item queued on both handles).
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.close_agent_session_manager(window, cx);
+            this.agent_panel.session_picker_scroll.scroll_to_item(14);
+            this.agent_panel.session_manager_scroll.scroll_to_item(14);
+            this.start_new_agent_session(window, cx);
+            assert_eq!(this.agent_panel.session_picker_scroll.offset().y, px(0.));
+            assert_eq!(this.agent_panel.session_manager_scroll.offset().y, px(0.));
+        });
+    });
+
+    driver.emit(AgentEvent::Ready {
+        state: AgentSessionSnapshot {
+            session_id: Some("sess-new".into()),
+            ..Default::default()
+        },
+        models: Vec::new(),
+        thinking_levels: Vec::new(),
+        messages: Vec::new(),
+    });
+    wait(visual, "sess-new ready", |visual| {
+        visual.update(|_, cx| {
+            workspace
+                .read(cx)
+                .agent_panel
+                .snapshot
+                .session_id
+                .as_deref()
+                == Some("sess-new")
+        })
+    })?;
+
+    // 1. New session not yet listed (selected == None): picker and manager stay at top.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.set_agent_session_picker_open(true, window, cx);
+            assert_eq!(this.agent_panel.session_picker_selected, None);
+        });
+    });
+    frame(visual);
+    frame(visual);
+    let picker_y = visual.update(|_, cx| {
+        workspace
+            .read(cx)
+            .agent_panel
+            .session_picker_scroll
+            .offset()
+            .y
+    });
+    assert_eq!(picker_y, px(0.));
+
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.open_agent_session_manager(window, cx);
+            assert_eq!(this.agent_panel.session_manager_highlighted, None);
+        });
+    });
+    frame(visual);
+    frame(visual);
+    let manager_y = visual.update(|_, cx| {
+        workspace
+            .read(cx)
+            .agent_panel
+            .session_manager_scroll
+            .offset()
+            .y
+    });
+    assert_eq!(manager_y, px(0.));
+
+    // 2. New session indexed before sessions refreshes: merged chronologically at index 0.
+    let new_summary = AgentSessionSummary {
+        id: "sess-new".into(),
+        path: PathBuf::from("sess-new"),
+        cwd: root.clone(),
+        title: "New Session".into(),
+        updated_at_ms: 1_700_000_999_000,
+        message_count: 1,
+        worktree_name: None,
+        is_main_worktree: true,
+    };
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.close_agent_session_manager(window, cx);
+            let rec = IndexedSessionRecord {
+                summary: new_summary.clone(),
+                content_indexed: true,
+                tail_messages: Vec::new(),
+                edited_files: Vec::new(),
+                match_snippet: None,
+            };
+            this.agent_panel
+                .indexed_sessions
+                .insert("sess-new".into(), rec.clone());
+            this.agent_panel.indexed_catalog.insert(0, rec);
+            let (current, _) = this.partitioned_sessions_for_query("");
+            assert_eq!(current[0].summary.id, "sess-new");
+            this.set_agent_session_picker_open(true, window, cx);
+            assert_eq!(this.agent_panel.session_picker_selected, Some(0));
+            this.open_agent_session_manager(window, cx);
+            assert_eq!(this.agent_panel.session_manager_highlighted, Some(0));
+        });
+    });
+    frame(visual);
+    frame(visual);
+    let manager_y_indexed = visual.update(|_, cx| {
+        workspace
+            .read(cx)
+            .agent_panel
+            .session_manager_scroll
+            .offset()
+            .y
+    });
+    assert_eq!(manager_y_indexed, px(0.));
+
+    // 3. Stale bottom placement reconciles back to top on initial SessionsListed { append: false }.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.close_agent_session_manager(window, cx);
+            this.agent_panel.indexed_catalog.clear();
+            this.agent_panel.indexed_sessions.clear();
+            let mut stale = make_sessions();
+            stale.push(AgentSessionSummary {
+                id: "sess-new".into(),
+                path: PathBuf::from("sess-new"),
+                cwd: root.clone(),
+                title: "New Session".into(),
+                updated_at_ms: 0,
+                message_count: 0,
+                worktree_name: None,
+                is_main_worktree: true,
+            });
+            this.agent_panel.sessions = stale;
+            this.set_agent_session_picker_open(true, window, cx);
+        });
+    });
+    wait(
+        visual,
+        "picker initially scrolled to stale bottom row",
+        |visual| {
+            frame(visual);
+            visual.update(|_, cx| {
+                let ws = workspace.read(cx);
+                ws.agent_panel.session_picker_scroll.offset().y < px(-10.)
+                    && ws.agent_panel.session_picker_pending_scroll_sync
+            })
+        },
+    )?;
+
+    let mut refreshed = vec![new_summary.clone()];
+    refreshed.extend(make_sessions());
+    driver.emit(AgentEvent::SessionsListed {
+        sessions: refreshed.clone(),
+        next_cursor: None,
+        append: false,
+    });
+    wait(visual, "refresh reconciles picker back to top", |visual| {
+        frame(visual);
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            ws.agent_panel.session_picker_selected == Some(0)
+                && ws.agent_panel.session_picker_scroll.offset().y == px(0.)
+                && !ws.agent_panel.session_picker_pending_scroll_sync
+        })
+    })?;
+
+    // 4. Manual user scroll cancels pending_scroll_sync so arriving SessionsListed preserves scroll offset.
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.agent_panel.sessions = refreshed.clone();
+            this.set_agent_session_picker_open(true, window, cx);
+        });
+    });
+    wait(visual, "picker ready for manual scroll", |visual| {
+        frame(visual);
+        visual.debug_bounds("agent-session-picker").is_some()
+            && visual.update(|_, cx| {
+                workspace
+                    .read(cx)
+                    .agent_panel
+                    .session_picker_pending_scroll_sync
+            })
+    })?;
+    let picker_bounds = visual
+        .debug_bounds("agent-session-picker")
+        .expect("picker bounds");
+    let list_point = point(picker_bounds.center().x, picker_bounds.bottom() - px(40.));
+    visual.simulate_event(ScrollEvent {
+        position: list_point,
+        delta: ScrollDelta::Lines(point(0., -3.)),
+        ..ScrollEvent::default()
+    });
+    // Let the smooth-scroll animation settle before capturing the user's final offset.
+    for _ in 0..20 {
+        visual.executor().advance_clock(Duration::from_millis(25));
+        frame(visual);
+    }
+    let user_offset_y = visual.update(|_, cx| {
+        let ws = workspace.read(cx);
+        assert!(
+            !ws.agent_panel.session_picker_pending_scroll_sync,
+            "manual ScrollEvent must cancel pending_scroll_sync"
+        );
+        ws.agent_panel.session_picker_scroll.offset().y
+    });
+    assert!(
+        user_offset_y < px(-10.),
+        "expected manual scroll offset < -10px, got {user_offset_y:?}"
+    );
+    driver.emit(AgentEvent::SessionsListed {
+        sessions: refreshed,
+        next_cursor: None,
+        append: false,
+    });
+    wait(visual, "refresh preserves manual scroll offset", |visual| {
+        frame(visual);
+        visual.update(|_, cx| {
+            let ws = workspace.read(cx);
+            !ws.agent_panel.sessions_loading
+                && ws.agent_panel.session_picker_scroll.offset().y == user_offset_y
+        })
+    })?;
+
+    Ok(())
+}

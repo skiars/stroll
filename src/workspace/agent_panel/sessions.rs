@@ -297,10 +297,18 @@ impl Workspace {
             if !matched {
                 continue;
             }
+            let mut summary = summary.clone();
+            if summary.updated_at_ms == 0
+                && let Some(indexed_ts) = indexed
+                    .map(|r| r.summary.updated_at_ms)
+                    .filter(|ts| *ts > 0)
+            {
+                summary.updated_at_ms = indexed_ts;
+            }
             seen_ids.insert(summary.id.clone());
             seen_paths.insert(summary.path.clone());
             candidates.push((
-                summary.clone(),
+                summary,
                 indexed.is_some_and(|r| r.content_indexed),
                 indexed.map(|r| r.tail_messages.clone()).unwrap_or_default(),
                 indexed.map(|r| r.edited_files.clone()).unwrap_or_default(),
@@ -309,19 +317,35 @@ impl Workspace {
         }
 
         if tokens.is_empty() {
+            let sessions_has_timestamps = candidates.iter().any(|(s, ..)| s.updated_at_ms > 0);
             for rec in &self.agent_panel.indexed_catalog {
                 if seen_ids.contains(&rec.summary.id) || seen_paths.contains(&rec.summary.path) {
                     continue;
                 }
                 seen_ids.insert(rec.summary.id.clone());
                 seen_paths.insert(rec.summary.path.clone());
-                candidates.push((
+                let entry = (
                     rec.summary.clone(),
                     rec.content_indexed,
                     rec.tail_messages.clone(),
                     rec.edited_files.clone(),
                     None,
-                ));
+                );
+                if sessions_has_timestamps && rec.summary.updated_at_ms > 0 {
+                    if let Some(pos) = candidates
+                        .iter()
+                        .position(|(s, ..)| s.updated_at_ms < rec.summary.updated_at_ms)
+                    {
+                        candidates.insert(pos, entry);
+                    } else {
+                        candidates.push(entry);
+                    }
+                } else if !sessions_has_timestamps && self.is_current_session_summary(&rec.summary)
+                {
+                    candidates.insert(0, entry);
+                } else {
+                    candidates.push(entry);
+                }
             }
         } else {
             if let Some(results) = self
@@ -529,6 +553,7 @@ impl Workspace {
                 }
             }
         };
+        self.agent_panel.session_picker_pending_scroll_sync = false;
         self.agent_panel.session_picker_selected = Some(next);
         let row_key = displayed
             .get(next)
@@ -603,6 +628,8 @@ impl Workspace {
         let this_proj_ws = workspace.clone();
         let all_proj_ws = workspace.clone();
         let load_more_ws = workspace.clone();
+        let list_scroll_ws = workspace.clone();
+        let list_mouse_ws = workspace.clone();
         let scroll_canvas_ws = workspace.clone();
         let scroll_wheel_ws = workspace.clone();
 
@@ -1153,7 +1180,11 @@ impl Workspace {
                             _ = ws.update(cx, |this, cx| {
                                 this.agent_panel.sessions_show_all_projects = next_show_all;
                                 this.agent_panel.session_picker_pinned_key = None;
+                                this.agent_panel.session_picker_pending_scroll_sync = false;
                                 this.agent_panel.sessions_auto_load_pages = 0;
+                                this.agent_panel
+                                    .session_picker_scroll
+                                    .set_offset(point(px(0.), px(0.)));
                                 this.sync_session_picker_selection(cx);
                                 this.maybe_auto_load_more_agent_sessions(cx);
                                 if next_show_all {
@@ -1248,6 +1279,11 @@ impl Workspace {
                     .flex_1()
                     .min_h_0()
                     .max_h(px(210.))
+                    .capture_any_mouse_down(move |_, _, cx| {
+                        _ = list_mouse_ws.update(cx, |this, _| {
+                            this.agent_panel.session_picker_pending_scroll_sync = false;
+                        });
+                    })
                     .child(
                         v_flex()
                             .id("agent-session-picker-list")
@@ -1256,6 +1292,11 @@ impl Workspace {
                             .w_full()
                             .overflow_y_scroll()
                             .track_scroll(&self.agent_panel.session_picker_scroll)
+                            .capture_scroll(move |_: &ScrollEvent, _, cx| {
+                                _ = list_scroll_ws.update(cx, |this, _| {
+                                    this.agent_panel.session_picker_pending_scroll_sync = false;
+                                });
+                            })
                             .p_1()
                             .gap_0p5()
                             .when(self.agent_panel.sessions_loading && !has_rows, |list| {

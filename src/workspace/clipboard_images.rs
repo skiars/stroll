@@ -1,5 +1,4 @@
 use gpui_base::{Root, RootPlugin, input::Paste};
-use gpui_component::dialog::{DialogAction, DialogClose, DialogFooter};
 
 use super::*;
 use crate::repository::files::valid_name;
@@ -106,7 +105,9 @@ impl Workspace {
 
         window.open_dialog(cx, move |dialog, _, cx| {
             let save = form.clone();
+            let save_button = form.clone();
             let cancel = form.clone();
+            let cancel_button = form.clone();
             let saving = form.read(cx).saving;
             dialog
                 .centered()
@@ -115,18 +116,32 @@ impl Workspace {
                 .overlay_closable(false)
                 .child(form.clone())
                 .footer(
-                    DialogFooter::new()
-                        .child(DialogClose::new().trigger(move |button| {
-                            button.label(t!("common.cancel")).disabled(saving)
-                        }))
+                    h_flex()
+                        .justify_end()
+                        .gap_2()
+                        .child(dialog_action_button(
+                            action_button("cancel-clipboard-image")
+                                .secondary()
+                                .label(t!("common.cancel")),
+                            saving,
+                            move |window, cx| {
+                                if !cancel_button.read(cx).saving {
+                                    window.close_dialog(cx);
+                                }
+                            },
+                        ))
                         .child(
-                            DialogAction::new().child(
+                            dialog_action_button(
                                 action_button("save-clipboard-image")
-                                    .debug_selector(|| "clipboard-image-save".into())
                                     .primary()
                                     .loading(saving)
                                     .label(t!("common.save")),
-                            ),
+                                saving,
+                                move |window, cx| {
+                                    save_button.update(cx, |form, cx| form.save(window, cx));
+                                },
+                            )
+                            .debug_selector(|| "clipboard-image-save".into()),
                         ),
                 )
                 .on_ok(move |_, window, cx| {

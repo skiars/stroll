@@ -529,6 +529,11 @@ impl Button {
         self
     }
 
+    /// Returns the button's element identifier.
+    pub fn element_id(&self) -> &ElementId {
+        &self.id
+    }
+
     /// Use a caller-owned focus handle instead of the one the button keeps for
     /// itself, so the application can focus the button and restore focus to it.
     ///

@@ -634,7 +634,10 @@ fn rules() -> Vec<Rule> {
 }
 
 fn fixed_bindings() -> Vec<KeyBinding> {
+    const DIALOG_VIM_NAV: &str = "Dialog && !Input && !Select && !Combobox && !PopupMenu && !List && !Tree && !DatePicker && !TimeField && !ColorPicker && !NumberInput && !PopoverContent && !GitCommitOrder";
     let mut bindings = vec![
+        KeyBinding::new("h", gpui_base::actions::SelectLeft, Some(DIALOG_VIM_NAV)),
+        KeyBinding::new("l", gpui_base::actions::SelectRight, Some(DIALOG_VIM_NAV)),
         KeyBinding::new("escape", input::Escape, Some("Locator")),
         KeyBinding::new("escape", input::Escape, Some("Locator > Input")),
         KeyBinding::new("escape", CloseSettings, Some("SettingsPage")),

@@ -159,11 +159,19 @@ fn confirm_conflict_action(
 
     window.open_dialog(cx, move |dialog, _, _| {
         let workspace = workspace.clone();
+        let ok_workspace = workspace.clone();
         let action = action.clone();
+        let ok_action = action.clone();
         dialog
             .centered()
             .width(px(440.))
             .title(title.clone())
+            .on_ok(move |_, window, cx| {
+                _ = ok_workspace.update(cx, |this, cx| {
+                    this.run_conflict_operation(ok_action.clone(), window, cx);
+                });
+                true
+            })
             .child(div().text_sm().child(detail.clone()))
             .footer(
                 h_flex()
@@ -176,29 +184,32 @@ fn confirm_conflict_action(
                         false,
                         |window, cx| window.close_dialog(cx),
                     ))
-                    .child(dialog_action_button(
-                        action_button("conflict-confirm-accept")
-                            .icon(if is_abort {
-                                IconName::OctagonX
-                            } else {
-                                IconName::SkipForward
-                            })
-                            .map(|btn| {
-                                if is_abort {
-                                    btn.danger()
+                    .child(
+                        dialog_action_button(
+                            action_button("conflict-confirm-accept")
+                                .icon(if is_abort {
+                                    IconName::OctagonX
                                 } else {
-                                    btn.primary()
-                                }
-                            })
-                            .label(confirm_label.clone()),
-                        false,
-                        move |window, cx| {
-                            window.close_dialog(cx);
-                            _ = workspace.update(cx, |this, cx| {
-                                this.run_conflict_operation(action.clone(), window, cx);
-                            });
-                        },
-                    )),
+                                    IconName::SkipForward
+                                })
+                                .map(|btn| {
+                                    if is_abort {
+                                        btn.danger()
+                                    } else {
+                                        btn.primary()
+                                    }
+                                })
+                                .label(confirm_label.clone()),
+                            false,
+                            move |window, cx| {
+                                window.close_dialog(cx);
+                                _ = workspace.update(cx, |this, cx| {
+                                    this.run_conflict_operation(action.clone(), window, cx);
+                                });
+                            },
+                        )
+                        .initial_focus(true),
+                    ),
             )
     });
 }

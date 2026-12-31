@@ -64,15 +64,8 @@ impl ApplyPatchDialog {
                 .py(px(16.))
                 .width(px(580.))
                 .close_button(false)
-                .keyboard(false)
                 .child(dialog.clone())
-                .on_cancel(move |_, window, cx| {
-                    if cancel_dialog.read(cx).pending {
-                        return false;
-                    }
-                    window.close_dialog(cx);
-                    true
-                })
+                .on_cancel(move |_, _, cx| !cancel_dialog.read(cx).pending)
                 .on_ok(|_, _, _| false)
         });
     }

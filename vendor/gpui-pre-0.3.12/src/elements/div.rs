@@ -397,6 +397,21 @@ impl Interactivity {
             }));
     }
 
+    /// Bind the given callback to scroll events during the capture phase when
+    /// the element's hitbox is eligible to handle scroll.
+    /// The imperative API equivalent to [`InteractiveElement::capture_scroll`].
+    pub fn capture_scroll(
+        &mut self,
+        listener: impl Fn(&ScrollEvent, &mut Window, &mut App) + 'static,
+    ) {
+        self.scroll_listeners
+            .push(Box::new(move |event, phase, hitbox, window, cx| {
+                if phase == DispatchPhase::Capture && hitbox.should_handle_scroll(window) {
+                    (listener)(event, window, cx);
+                }
+            }));
+    }
+
     /// The former name of [`Interactivity::on_scroll`].
     #[deprecated(note = "renamed to `on_scroll`")]
     pub fn on_scroll_wheel(
@@ -1083,6 +1098,17 @@ pub trait InteractiveElement: Sized {
         listener: impl Fn(&ScrollEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.interactivity().on_scroll(listener);
+        self
+    }
+
+    /// Bind the given callback to scroll events during the capture phase when
+    /// the element's hitbox is eligible to handle scroll.
+    /// The fluent API equivalent to [`Interactivity::capture_scroll`].
+    fn capture_scroll(
+        mut self,
+        listener: impl Fn(&ScrollEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.interactivity().capture_scroll(listener);
         self
     }
 
@@ -4593,6 +4619,7 @@ impl ScrollHandle {
             index: ix,
             strategy: ScrollStrategy::default(),
         });
+        state.scroll_to_bottom = false;
     }
 
     /// Update [ScrollHandleState]'s active item for scrolling to in prepaint
@@ -4603,6 +4630,7 @@ impl ScrollHandle {
             index: ix,
             strategy: ScrollStrategy::Top,
         });
+        state.scroll_to_bottom = false;
     }
 
     /// Scrolls the minimal amount to either ensure that the child is
@@ -4659,6 +4687,7 @@ impl ScrollHandle {
     /// Scrolls to the bottom.
     pub fn scroll_to_bottom(&self) {
         let mut state = self.0.borrow_mut();
+        state.active_item = None;
         state.scroll_to_bottom = true;
     }
 
@@ -4666,7 +4695,9 @@ impl ScrollHandle {
     /// parent container to the top left of the first child.
     /// As you scroll further down the offset becomes more negative.
     pub fn set_offset(&self, position: Point<Pixels>) {
-        let state = self.0.borrow();
+        let mut state = self.0.borrow_mut();
+        state.active_item = None;
+        state.scroll_to_bottom = false;
         *state.offset.borrow_mut() = position;
     }
 
@@ -5184,6 +5215,44 @@ mod tests {
         handle.scroll_to_active_item();
 
         assert_eq!(handle.offset().y, px(-25.));
+    }
+
+    #[test]
+    fn scroll_handle_set_offset_clears_pending_active_item_and_scroll_to_bottom() {
+        let handle = ScrollHandle::new();
+
+        handle.scroll_to_item(3);
+        handle.scroll_to_bottom();
+        {
+            let state = handle.0.borrow();
+            assert!(state.active_item.is_none());
+            assert!(state.scroll_to_bottom);
+        }
+
+        handle.scroll_to_item(2);
+        {
+            let state = handle.0.borrow();
+            assert_eq!(state.active_item.map(|item| item.index), Some(2));
+            assert!(!state.scroll_to_bottom);
+        }
+
+        handle.scroll_to_bottom();
+        handle.set_offset(point(px(0.), px(0.)));
+        {
+            let state = handle.0.borrow();
+            assert!(state.active_item.is_none());
+            assert!(!state.scroll_to_bottom);
+            assert_eq!(*state.offset.borrow(), point(px(0.), px(0.)));
+        }
+
+        handle.scroll_to_top_of_item(1);
+        handle.set_offset(point(px(0.), px(-12.)));
+        {
+            let state = handle.0.borrow();
+            assert!(state.active_item.is_none());
+            assert!(!state.scroll_to_bottom);
+            assert_eq!(*state.offset.borrow(), point(px(0.), px(-12.)));
+        }
     }
 
     #[test]

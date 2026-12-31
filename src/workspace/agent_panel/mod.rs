@@ -858,6 +858,7 @@ pub(in crate::workspace) struct AgentPanelState {
     pub(crate) session_picker_open: bool,
     pub(crate) session_picker_selected: Option<usize>,
     pub(crate) session_picker_pinned_key: Option<String>,
+    pub(crate) session_picker_pending_scroll_sync: bool,
     pub(crate) session_picker_scroll: ScrollHandle,
     pub(crate) session_picker_keyboard_preview: sessions::SessionPickerKeyboardPreview,
     pub(crate) session_filter: Entity<InputState>,
@@ -877,6 +878,7 @@ pub(in crate::workspace) struct AgentPanelState {
     pub(crate) session_manager_preview_scroll: ScrollHandle,
     pub(crate) session_manager_highlighted: Option<usize>,
     pub(crate) session_manager_pinned_key: Option<String>,
+    pub(crate) session_manager_pending_scroll_sync: bool,
     pub(crate) session_manager_selected_ids: BTreeSet<String>,
     pub(crate) session_manager_last_checked_idx: Option<usize>,
     pub(crate) session_manager_confirm_batch_delete: bool,
@@ -990,7 +992,11 @@ impl AgentPanelState {
         let filter_sub = cx.subscribe(&session_filter, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 this.agent_panel.session_picker_pinned_key = None;
+                this.agent_panel.session_picker_pending_scroll_sync = false;
                 this.agent_panel.session_picker_keyboard_preview.clear();
+                this.agent_panel
+                    .session_picker_scroll
+                    .set_offset(point(px(0.), px(0.)));
                 let has_query = !this
                     .agent_panel
                     .session_filter
@@ -1011,6 +1017,10 @@ impl AgentPanelState {
             |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.agent_panel.session_manager_pinned_key = None;
+                    this.agent_panel.session_manager_pending_scroll_sync = false;
+                    this.agent_panel
+                        .session_manager_scroll
+                        .set_offset(point(px(0.), px(0.)));
                     let has_query = !this
                         .agent_panel
                         .session_manager_filter
@@ -1169,6 +1179,7 @@ impl AgentPanelState {
             session_picker_open: false,
             session_picker_selected: None,
             session_picker_pinned_key: None,
+            session_picker_pending_scroll_sync: false,
             session_picker_scroll: ScrollHandle::new(),
             session_picker_keyboard_preview: sessions::SessionPickerKeyboardPreview::default(),
             session_filter,
@@ -1186,6 +1197,7 @@ impl AgentPanelState {
             session_manager_preview_scroll: ScrollHandle::new(),
             session_manager_highlighted: None,
             session_manager_pinned_key: None,
+            session_manager_pending_scroll_sync: false,
             session_manager_selected_ids: BTreeSet::new(),
             session_manager_last_checked_idx: None,
             session_manager_confirm_batch_delete: false,
@@ -2922,11 +2934,19 @@ impl Workspace {
         self.agent_panel.session_search_task = Task::ready(());
         self.agent_panel.session_picker_selected = None;
         self.agent_panel.session_picker_pinned_key = None;
+        self.agent_panel.session_picker_pending_scroll_sync = false;
+        self.agent_panel
+            .session_picker_scroll
+            .set_offset(point(px(0.), px(0.)));
         self.agent_panel.session_manager_selected_ids.clear();
         self.agent_panel.session_manager_last_checked_idx = None;
         self.agent_panel.session_manager_confirm_batch_delete = false;
         self.agent_panel.session_manager_highlighted = None;
         self.agent_panel.session_manager_pinned_key = None;
+        self.agent_panel.session_manager_pending_scroll_sync = false;
+        self.agent_panel
+            .session_manager_scroll
+            .set_offset(point(px(0.), px(0.)));
         self.agent_panel.pending_acp_delete_queue.clear();
         self.agent_panel.acp_delete_in_flight = false;
         self.agent_panel.acp_delete_batch_had_work = false;
@@ -3033,6 +3053,7 @@ impl Workspace {
         }
         self.sync_session_picker_selection(cx);
         self.sync_session_manager_selection(cx);
+        self.reconcile_open_session_list_scrolls(cx);
     }
 
     fn refresh_acp_session_index(&mut self, cx: &mut Context<Self>) {
@@ -3568,6 +3589,7 @@ impl Workspace {
                 }
                 this.sync_session_picker_selection(cx);
                 this.sync_session_manager_selection(cx);
+                this.reconcile_open_session_list_scrolls(cx);
                 cx.notify();
             });
         });
@@ -4291,6 +4313,16 @@ impl Workspace {
         self.agent_panel.session_picker_open = false;
         self.agent_panel.session_picker_selected = None;
         self.agent_panel.session_picker_pinned_key = None;
+        self.agent_panel.session_picker_pending_scroll_sync = false;
+        self.agent_panel
+            .session_picker_scroll
+            .set_offset(point(px(0.), px(0.)));
+        self.agent_panel.session_manager_highlighted = None;
+        self.agent_panel.session_manager_pinned_key = None;
+        self.agent_panel.session_manager_pending_scroll_sync = false;
+        self.agent_panel
+            .session_manager_scroll
+            .set_offset(point(px(0.), px(0.)));
         self.sync_active_agent_draft_to_session(cx);
         if self
             .agent_panel
@@ -4377,6 +4409,65 @@ impl Workspace {
         (selected, scroll_idx.unwrap_or(0))
     }
 
+    fn sync_session_list_scroll(handle: &ScrollHandle, selected: Option<usize>, scroll_idx: usize) {
+        handle.set_offset(point(px(0.), px(0.)));
+        if selected.is_some() && scroll_idx > 0 {
+            handle.scroll_to_item(scroll_idx);
+        }
+    }
+
+    fn reconcile_open_session_list_scrolls(&mut self, cx: &App) {
+        if self.agent_panel.session_picker_open
+            && self.agent_panel.session_picker_pending_scroll_sync
+        {
+            if self.agent_panel.session_picker_pinned_key.is_none()
+                && self
+                    .agent_panel
+                    .session_filter
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .is_empty()
+            {
+                let (selected, scroll_idx) =
+                    self.current_session_picker_index(self.agent_panel.sessions_show_all_projects);
+                Self::sync_session_list_scroll(
+                    &self.agent_panel.session_picker_scroll,
+                    selected,
+                    scroll_idx,
+                );
+            }
+            if !self.agent_panel.sessions_loading {
+                self.agent_panel.session_picker_pending_scroll_sync = false;
+            }
+        }
+        if self.agent_panel.session_manager_open
+            && self.agent_panel.session_manager_pending_scroll_sync
+        {
+            if self.agent_panel.session_manager_pinned_key.is_none()
+                && self
+                    .agent_panel
+                    .session_manager_filter
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .is_empty()
+            {
+                let (highlighted, scroll_idx) = self.current_session_picker_index(
+                    self.agent_panel.session_manager_show_all_projects,
+                );
+                Self::sync_session_list_scroll(
+                    &self.agent_panel.session_manager_scroll,
+                    highlighted,
+                    scroll_idx,
+                );
+            }
+            if !self.agent_panel.sessions_loading {
+                self.agent_panel.session_manager_pending_scroll_sync = false;
+            }
+        }
+    }
+
     pub(in crate::workspace) fn set_agent_session_picker_open(
         &mut self,
         open: bool,
@@ -4386,6 +4477,7 @@ impl Workspace {
         self.agent_panel.session_picker_open = open;
         self.agent_panel.session_picker_keyboard_preview.clear();
         if !open {
+            self.agent_panel.session_picker_pending_scroll_sync = false;
             gpui_component::tooltip::hide_managed_tooltip(window, cx);
         }
         self.agent_panel.pending_delete_session = None;
@@ -4403,15 +4495,12 @@ impl Workspace {
             let (selected, scroll_idx) =
                 self.current_session_picker_index(self.agent_panel.sessions_show_all_projects);
             self.agent_panel.session_picker_selected = selected;
-            if selected.is_some() {
-                self.agent_panel
-                    .session_picker_scroll
-                    .scroll_to_item(scroll_idx);
-            } else {
-                self.agent_panel
-                    .session_picker_scroll
-                    .set_offset(point(px(0.), px(0.)));
-            }
+            Self::sync_session_list_scroll(
+                &self.agent_panel.session_picker_scroll,
+                selected,
+                scroll_idx,
+            );
+            self.agent_panel.session_picker_pending_scroll_sync = true;
             self.refresh_agent_sessions(window, cx);
         }
         cx.notify();
@@ -4424,6 +4513,7 @@ impl Workspace {
     ) {
         self.close_locator(false, window, cx);
         self.agent_panel.session_picker_open = false;
+        self.agent_panel.session_picker_pending_scroll_sync = false;
         self.agent_panel.session_picker_keyboard_preview.clear();
         gpui_component::tooltip::hide_managed_tooltip(window, cx);
         self.agent_panel.completion = None;
@@ -4454,15 +4544,12 @@ impl Workspace {
         let (highlighted, scroll_idx) =
             self.current_session_picker_index(self.agent_panel.session_manager_show_all_projects);
         self.agent_panel.session_manager_highlighted = highlighted;
-        if highlighted.is_some() {
-            self.agent_panel
-                .session_manager_scroll
-                .scroll_to_item(scroll_idx);
-        } else {
-            self.agent_panel
-                .session_manager_scroll
-                .set_offset(point(px(0.), px(0.)));
-        }
+        Self::sync_session_list_scroll(
+            &self.agent_panel.session_manager_scroll,
+            highlighted,
+            scroll_idx,
+        );
+        self.agent_panel.session_manager_pending_scroll_sync = true;
         self.refresh_agent_sessions(window, cx);
         cx.notify();
     }
@@ -4476,6 +4563,7 @@ impl Workspace {
             return;
         }
         self.agent_panel.session_manager_open = false;
+        self.agent_panel.session_manager_pending_scroll_sync = false;
         self.agent_panel.session_manager_confirm_batch_delete = false;
         self.agent_panel.pending_delete_session = None;
         self.agent_panel.pending_delete_timer = Task::ready(());
@@ -4560,8 +4648,10 @@ impl Workspace {
         self.agent_panel.session_picker_open = false;
         self.agent_panel.session_picker_selected = None;
         self.agent_panel.session_picker_pinned_key = None;
+        self.agent_panel.session_picker_pending_scroll_sync = false;
         self.agent_panel.session_manager_highlighted = None;
         self.agent_panel.session_manager_pinned_key = None;
+        self.agent_panel.session_manager_pending_scroll_sync = false;
         self.sync_active_agent_draft_to_session(cx);
         if self
             .agent_panel
@@ -8802,6 +8892,9 @@ impl Workspace {
                 self.agent_panel.sessions_last_fetched = Some(Instant::now());
                 self.sync_session_picker_selection(cx);
                 self.sync_session_manager_selection(cx);
+                if !append {
+                    self.reconcile_open_session_list_scrolls(cx);
+                }
                 if !newly_listed.is_empty() {
                     let endpoint_key = self.active_endpoint_key();
                     let profile_id = self.active_agent_profile().id;

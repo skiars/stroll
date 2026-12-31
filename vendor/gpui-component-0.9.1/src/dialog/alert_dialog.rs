@@ -319,6 +319,15 @@ impl AlertDialog {
         self
     }
 
+    /// Sets a key-down handler for keys not consumed by controls inside the dialog.
+    pub fn on_key_down(
+        mut self,
+        on_key_down: impl Fn(&gpui::KeyDownEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.base = self.base.on_key_down(on_key_down);
+        self
+    }
+
     /// Build the styled dialog surface around the Base alert-dialog host.
     pub(crate) fn build_surface(self, window: &mut Window, cx: &mut App) -> Dialog {
         let button_props = self.base.button_props.clone();

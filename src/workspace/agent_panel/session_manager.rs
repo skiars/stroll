@@ -131,6 +131,7 @@ impl Workspace {
                 }
             }
         };
+        self.agent_panel.session_manager_pending_scroll_sync = false;
         self.agent_panel.session_manager_highlighted = Some(next);
         self.agent_panel.session_manager_pinned_key = displayed
             .get(next)
@@ -360,6 +361,8 @@ impl Workspace {
         let highlighted_item = highlighted_idx.and_then(|idx| displayed.get(idx));
 
         let list_scroll_ws = workspace.clone();
+        let list_capture_scroll_ws = workspace.clone();
+        let list_mouse_ws = workspace.clone();
 
         // Build left-pane list rows.
         let mut list_rows: Vec<AnyElement> = Vec::with_capacity(displayed.len() + 1);
@@ -484,6 +487,7 @@ impl Workspace {
                             });
                         } else {
                             _ = row_ws.update(cx, |this, cx| {
+                                this.agent_panel.session_manager_pending_scroll_sync = false;
                                 this.agent_panel.session_manager_highlighted = Some(idx);
                                 this.agent_panel.session_manager_pinned_key =
                                     Some(row_key_for_click.clone());
@@ -1419,7 +1423,13 @@ impl Workspace {
                                                         .session_manager_show_all_projects = false;
                                                     this.agent_panel.session_manager_pinned_key =
                                                         None;
+                                                    this.agent_panel
+                                                        .session_manager_pending_scroll_sync =
+                                                        false;
                                                     this.agent_panel.sessions_auto_load_pages = 0;
+                                                    this.agent_panel
+                                                        .session_manager_scroll
+                                                        .set_offset(point(px(0.), px(0.)));
                                                     this.sync_session_manager_selection(cx);
                                                     this.maybe_auto_load_more_agent_sessions(cx);
                                                     cx.notify();
@@ -1445,7 +1455,13 @@ impl Workspace {
                                                         .session_manager_show_all_projects = true;
                                                     this.agent_panel.session_manager_pinned_key =
                                                         None;
+                                                    this.agent_panel
+                                                        .session_manager_pending_scroll_sync =
+                                                        false;
                                                     this.agent_panel.sessions_auto_load_pages = 0;
+                                                    this.agent_panel
+                                                        .session_manager_scroll
+                                                        .set_offset(point(px(0.), px(0.)));
                                                     this.sync_session_manager_selection(cx);
                                                     this.maybe_auto_load_more_agent_sessions(cx);
                                                     this.trigger_local_pi_all_projects_index(cx);
@@ -1788,6 +1804,12 @@ impl Workspace {
                                     .min_w_0()
                                     .min_h_0()
                                     .overflow_hidden()
+                                    .capture_any_mouse_down(move |_, _, cx| {
+                                        _ = list_mouse_ws.update(cx, |this, _| {
+                                            this.agent_panel.session_manager_pending_scroll_sync =
+                                                false;
+                                        });
+                                    })
                                     .child(
                                         v_flex()
                                             .id("agent-session-manager-list")
@@ -1798,11 +1820,21 @@ impl Workspace {
                                             .min_h_0()
                                             .overflow_y_scroll()
                                             .track_scroll(&self.agent_panel.session_manager_scroll)
+                                            .capture_scroll(move |_: &ScrollEvent, _, cx| {
+                                                _ = list_capture_scroll_ws.update(cx, |this, _| {
+                                                    this.agent_panel
+                                                        .session_manager_pending_scroll_sync =
+                                                        false;
+                                                });
+                                            })
                                             .p_1p5()
                                             .pr_3()
                                             .gap_0p5()
                                             .on_scroll(move |_, _, cx| {
                                                 _ = list_scroll_ws.update(cx, |this, cx| {
+                                                    this.agent_panel
+                                                        .session_manager_pending_scroll_sync =
+                                                        false;
                                                     if this
                                                         .agent_panel
                                                         .sessions_next_cursor

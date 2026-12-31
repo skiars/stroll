@@ -529,26 +529,29 @@ impl GitPanel {
                             false,
                             |window, cx| window.close_dialog(cx),
                         ))
-                        .child(crate::workspace::dialog_action_button(
-                            action_button("git-confirm-revision-restore")
-                                .debug_selector(|| "git-confirm-revision-restore".into())
-                                .danger()
-                                .label_size(GIT_TEXT_SIZE)
-                                .label(t!("git.restore")),
-                            false,
-                            move |window, cx| {
-                                window.close_dialog(cx);
-                                _ = btn_panel.update(cx, |this, cx| {
-                                    this.restore_file_from_revision(
-                                        btn_revision.clone(),
-                                        btn_source.clone(),
-                                        btn_target.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                });
-                            },
-                        )),
+                        .child(
+                            crate::workspace::dialog_action_button(
+                                action_button("git-confirm-revision-restore")
+                                    .debug_selector(|| "git-confirm-revision-restore".into())
+                                    .danger()
+                                    .label_size(GIT_TEXT_SIZE)
+                                    .label(t!("git.restore")),
+                                false,
+                                move |window, cx| {
+                                    window.close_dialog(cx);
+                                    _ = btn_panel.update(cx, |this, cx| {
+                                        this.restore_file_from_revision(
+                                            btn_revision.clone(),
+                                            btn_source.clone(),
+                                            btn_target.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                },
+                            )
+                            .initial_focus(true),
+                        ),
                 )
         });
     }

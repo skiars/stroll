@@ -4110,6 +4110,341 @@ fn unsaved_tab_close_dialog_enter_esc_and_lock_safety() -> Result<()> {
 
 #[cfg(target_os = "linux")]
 #[::core::prelude::v1::test]
+fn unsaved_tab_close_dialog_keyboard_navigation_and_lazyvim_keys() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir(&root)?;
+    let disk_path = root.join("dirty.txt");
+    fs::write(&disk_path, "saved\n")?;
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-qb", "main"])
+            .arg(&root)
+            .status()?
+            .success()
+    );
+    let mut cx = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        crate::test_support::text_system(true),
+    );
+    cx.update(gpui_component::init);
+    let store = Arc::new(Store::new(fixture.path().join("state"))?);
+    let config = ConfigFile::load(Some(fixture.path().join("config.toml")));
+    let mut workspace = None;
+    let (_, visual) = cx.add_window_view(|window, cx| {
+        let view =
+            cx.new(|cx| Workspace::with_config(store, config, WorkspaceView::Editor, window, cx));
+        workspace = Some(view.clone());
+        gpui_component::Root::new(view, window, cx)
+    });
+    let workspace = workspace.unwrap();
+    visual.simulate_resize(size(px(900.), px(560.)));
+    visual.update(|window, cx| {
+        window.activate_window();
+        workspace.update(cx, |this, cx| {
+            this.open_repository(
+                Location {
+                    root: root.clone(),
+                    file: None,
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    settle(visual, &workspace, |this| this.repository_watch_active);
+
+    let open_dirty_confirm = |visual: &mut gpui::VisualTestContext,
+                              workspace: &Entity<Workspace>,
+                              content: &'static str,
+                              locked: bool| {
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.open_file(PathBuf::from("dirty.txt"), false, window, cx);
+            });
+        });
+        settle(visual, workspace, |this| {
+            this.tabs.active() == Some(Path::new("dirty.txt"))
+        });
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                let editor = this.active_file().unwrap().editor.clone();
+                editor.update(cx, |editor, cx| editor.set_value(content, window, cx));
+                this.editor_changed(editor, window, cx);
+                if locked && let Some(file) = this.files.get_mut(Path::new("dirty.txt")) {
+                    file.document.conflict = true;
+                }
+                this.confirm_tab_close(PathBuf::from("dirty.txt"), window, cx);
+            });
+        });
+        settle(visual, workspace, |_| true);
+    };
+
+    // 1. Default focus lands on Save and close (Y) with visible focus ring; Left + Enter discards.
+    open_dirty_confirm(visual, &workspace, "discard-by-left\n", false);
+    assert!(visual.debug_bounds("dialog-button-focus-ring").is_some());
+    visual.simulate_keystrokes("left");
+    settle(visual, &workspace, |_| true);
+    assert!(visual.debug_bounds("dialog-button-focus-ring").is_some());
+    visual.simulate_keystrokes("enter");
+    settle(visual, &workspace, |this| {
+        this.tabs.index(Path::new("dirty.txt")).is_none() && !this.tab_bar.confirming_close
+    });
+    assert_eq!(fs::read_to_string(&disk_path)?, "saved\n");
+
+    // 2. Vim h/l moves between buttons; h twice reaches Cancel (Esc) and Enter keeps tab open.
+    open_dirty_confirm(visual, &workspace, "cancel-by-h\n", false);
+    visual.simulate_keystrokes("h h");
+    settle(visual, &workspace, |_| true);
+    visual.simulate_keystrokes("enter");
+    settle(visual, &workspace, |this| !this.tab_bar.confirming_close);
+    visual.update(|_, cx| {
+        assert!(
+            workspace
+                .read(cx)
+                .tabs
+                .index(Path::new("dirty.txt"))
+                .is_some()
+        );
+    });
+    assert_eq!(fs::read_to_string(&disk_path)?, "saved\n");
+
+    // 3. Space on focused Discard changes (N) activates discard without saving.
+    open_dirty_confirm(visual, &workspace, "discard-by-space\n", false);
+    visual.simulate_keystrokes("h");
+    settle(visual, &workspace, |_| true);
+    let space = visual
+        .update(|_, cx| gpui::Keystroke::parse_with_os("space", cx.platform_info().os).unwrap());
+    visual.simulate_event(gpui::KeyDownEvent {
+        keystroke: space.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    visual.simulate_event(gpui::KeyUpEvent { keystroke: space });
+    settle(visual, &workspace, |this| {
+        this.tabs.index(Path::new("dirty.txt")).is_none() && !this.tab_bar.confirming_close
+    });
+    assert_eq!(fs::read_to_string(&disk_path)?, "saved\n");
+
+    // 4. LazyVim single keys: n discards, c cancels, y saves and closes.
+    open_dirty_confirm(visual, &workspace, "discard-by-n\n", false);
+    visual.simulate_keystrokes("n");
+    settle(visual, &workspace, |this| {
+        this.tabs.index(Path::new("dirty.txt")).is_none() && !this.tab_bar.confirming_close
+    });
+    assert_eq!(fs::read_to_string(&disk_path)?, "saved\n");
+
+    open_dirty_confirm(visual, &workspace, "cancel-by-c\n", false);
+    visual.simulate_keystrokes("c");
+    settle(visual, &workspace, |this| !this.tab_bar.confirming_close);
+    visual.update(|_, cx| {
+        assert!(
+            workspace
+                .read(cx)
+                .tabs
+                .index(Path::new("dirty.txt"))
+                .is_some()
+        );
+    });
+    assert_eq!(fs::read_to_string(&disk_path)?, "saved\n");
+
+    open_dirty_confirm(visual, &workspace, "saved-by-y\n", false);
+    visual.simulate_keystrokes("y");
+    settle(visual, &workspace, |this| {
+        this.tabs.index(Path::new("dirty.txt")).is_none() && !this.tab_bar.confirming_close
+    });
+    assert_eq!(fs::read_to_string(&disk_path)?, "saved-by-y\n");
+
+    // 5. Locked file: y does nothing, n still discards.
+    open_dirty_confirm(visual, &workspace, "locked-edit\n", true);
+    visual.simulate_keystrokes("y");
+    settle(visual, &workspace, |_| true);
+    visual.update(|_, cx| {
+        let this = workspace.read(cx);
+        assert!(this.tab_bar.confirming_close);
+        assert!(this.tabs.index(Path::new("dirty.txt")).is_some());
+    });
+    assert_eq!(fs::read_to_string(&disk_path)?, "saved-by-y\n");
+    visual.simulate_keystrokes("n");
+    settle(visual, &workspace, |this| {
+        this.tabs.index(Path::new("dirty.txt")).is_none() && !this.tab_bar.confirming_close
+    });
+    assert_eq!(fs::read_to_string(&disk_path)?, "saved-by-y\n");
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[::core::prelude::v1::test]
+fn dialog_input_keeps_hl_and_arrows_and_tab_to_cancel_does_not_submit() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir(&root)?;
+    fs::write(root.join("readme.txt"), "hello\n")?;
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-qb", "main"])
+            .arg(&root)
+            .status()?
+            .success()
+    );
+    let mut cx = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        crate::test_support::text_system(true),
+    );
+    cx.update(gpui_component::init);
+    let store = Arc::new(Store::new(fixture.path().join("state"))?);
+    let config = ConfigFile::load(Some(fixture.path().join("config.toml")));
+    let mut workspace = None;
+    let (_, visual) = cx.add_window_view(|window, cx| {
+        let view =
+            cx.new(|cx| Workspace::with_config(store, config, WorkspaceView::Editor, window, cx));
+        workspace = Some(view.clone());
+        gpui_component::Root::new(view, window, cx)
+    });
+    let workspace = workspace.unwrap();
+    visual.simulate_resize(size(px(900.), px(560.)));
+    visual.update(|window, cx| {
+        window.activate_window();
+        workspace.update(cx, |this, cx| {
+            this.open_repository(
+                Location {
+                    root: root.clone(),
+                    file: None,
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    settle(visual, &workspace, |this| this.repository_watch_active);
+
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+        1,
+        1,
+        image::Rgba([0x33, 0x66, 0x99, 0xff]),
+    ))
+    .write_to(&mut png, image::ImageFormat::Png)?;
+    let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, png.into_inner());
+    visual.update(|window, cx| {
+        cx.write_to_clipboard(ClipboardItem::new_image(&image));
+        workspace.update(cx, |this, cx| {
+            this.tree_action(
+                TreeAction::PasteEntry,
+                Some(Entry {
+                    path: "readme.txt".into(),
+                    directory: false,
+                    symlink: false,
+                    broken_symlink: false,
+                    symlink_target: None,
+                    ignored: false,
+                }),
+                window,
+                cx,
+            );
+        });
+    });
+    settle(visual, &workspace, |_| true);
+    visual.update(|window, cx| assert!(window.has_active_dialog(cx)));
+
+    // Type `h` and `l` and move with Left/Right inside the input without escaping it.
+    visual.simulate_input("hel");
+    visual.simulate_keystrokes("left");
+    visual.simulate_input("o");
+    // Tab to Cancel button and press Enter: must cancel instead of saving.
+    visual.simulate_keystrokes("tab");
+    settle(visual, &workspace, |_| true);
+    assert!(visual.debug_bounds("dialog-button-focus-ring").is_some());
+    visual.simulate_keystrokes("enter");
+    settle(visual, &workspace, |_| true);
+    visual.update(|window, cx| assert!(!window.has_active_dialog(cx)));
+    assert!(!root.join("heol.png").exists());
+    assert!(!root.join("clipboard.png").exists());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[::core::prelude::v1::test]
+fn file_tree_delete_dialog_supports_arrow_and_vim_navigation() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir(&root)?;
+    let target = root.join("keep.txt");
+    fs::write(&target, "keep\n")?;
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-qb", "main"])
+            .arg(&root)
+            .status()?
+            .success()
+    );
+    let mut cx = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        crate::test_support::text_system(true),
+    );
+    cx.update(gpui_component::init);
+    let store = Arc::new(Store::new(fixture.path().join("state"))?);
+    let config = ConfigFile::load(Some(fixture.path().join("config.toml")));
+    let mut workspace = None;
+    let (_, visual) = cx.add_window_view(|window, cx| {
+        let view =
+            cx.new(|cx| Workspace::with_config(store, config, WorkspaceView::Editor, window, cx));
+        workspace = Some(view.clone());
+        gpui_component::Root::new(view, window, cx)
+    });
+    let workspace = workspace.unwrap();
+    visual.simulate_resize(size(px(900.), px(560.)));
+    visual.update(|window, cx| {
+        window.activate_window();
+        workspace.update(cx, |this, cx| {
+            this.open_repository(
+                Location {
+                    root: root.clone(),
+                    file: None,
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    settle(visual, &workspace, |this| this.repository_watch_active);
+
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.tree_action(
+                TreeAction::Delete,
+                Some(Entry {
+                    path: "keep.txt".into(),
+                    directory: false,
+                    symlink: false,
+                    broken_symlink: false,
+                    symlink_target: None,
+                    ignored: false,
+                }),
+                window,
+                cx,
+            );
+        });
+    });
+    settle(visual, &workspace, |this| !this.tree_busy);
+    visual.update(|window, cx| assert!(window.has_active_dialog(cx)));
+    assert!(visual.debug_bounds("dialog-button-focus-ring").is_some());
+
+    // Initial focus is on Delete; `h` moves to Cancel, Enter closes without deleting.
+    visual.simulate_keystrokes("h");
+    settle(visual, &workspace, |_| true);
+    visual.simulate_keystrokes("enter");
+    settle(visual, &workspace, |_| true);
+    visual.update(|window, cx| assert!(!window.has_active_dialog(cx)));
+    assert!(target.exists());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[::core::prelude::v1::test]
 fn file_tree_delete_menu_item_paints_danger_icon() -> Result<()> {
     use gpui::{HeadlessAppContext, MouseDownEvent, MouseUpEvent, PlatformInput};
     use gpui_wgpu::WgpuHeadlessRenderer;

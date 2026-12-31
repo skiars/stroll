@@ -4626,3 +4626,163 @@ fn overlay_only_retained_frame_recreates_when_switching_to_full_window_capture()
     }
     Ok(())
 }
+
+#[gpui::test]
+fn alert_dialog_and_dialog_close_enter_cancels_and_arrows_stay_trapped(
+    cx: &mut gpui::TestAppContext,
+) {
+    use std::{cell::Cell, rc::Rc};
+
+    use gpui::{
+        AppContext as _, Context, FocusHandle, InteractiveElement as _, IntoElement,
+        ParentElement as _, Render, Styled as _, Window, div, px,
+    };
+    use gpui_component::{Root, WindowExt as _, button::Button, h_flex};
+
+    struct Shell {
+        bg: FocusHandle,
+    }
+    impl Render for Shell {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                div()
+                    .id("background-stop")
+                    .track_focus(&self.bg)
+                    .tab_index(0)
+                    .tab_stop(true)
+                    .size(px(16.)),
+            )
+        }
+    }
+
+    cx.update(gpui_component::init);
+    let (bg, btn_a, btn_b) = cx.update(|cx| {
+        (
+            cx.focus_handle().tab_stop(true),
+            cx.focus_handle().tab_stop(true),
+            cx.focus_handle().tab_stop(true),
+        )
+    });
+    let (_, visual) = cx.add_window_view({
+        let bg = bg.clone();
+        move |window, cx| {
+            let view = cx.new(|_| Shell { bg });
+            Root::new(view, window, cx)
+        }
+    });
+    visual.simulate_resize(size(px(800.), px(600.)));
+    let draw = |visual: &mut gpui::VisualTestContext| {
+        visual.run_until_parked();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+    };
+
+    // 1. AlertDialog::confirm(): Right enters Cancel button; Enter invokes on_cancel, not on_ok.
+    let ok_calls = Rc::new(Cell::new(0));
+    let cancel_calls = Rc::new(Cell::new(0));
+    {
+        let ok = ok_calls.clone();
+        let cancel = cancel_calls.clone();
+        visual.update(|window, cx| {
+            cx.set_reduce_motion(true);
+            window.activate_window();
+            window.open_alert_dialog(cx, move |alert, _, _| {
+                let ok = ok.clone();
+                let cancel = cancel.clone();
+                alert
+                    .confirm()
+                    .title("Confirm")
+                    .description("Proceed?")
+                    .on_ok(move |_, _, _| {
+                        ok.set(ok.get() + 1);
+                        true
+                    })
+                    .on_cancel(move |_, _, _| {
+                        cancel.set(cancel.get() + 1);
+                        true
+                    })
+            });
+        });
+    }
+    draw(visual);
+    visual.simulate_keystrokes("right");
+    draw(visual);
+    visual.simulate_keystrokes("enter");
+    draw(visual);
+    assert_eq!(
+        ok_calls.get(),
+        0,
+        "Enter on AlertDialog Cancel must not call on_ok"
+    );
+    assert_eq!(cancel_calls.get(), 1);
+    visual.update(|window, cx| assert!(!window.has_active_dialog(cx)));
+
+    // 2. Dialog with close_button(true): Left/Right stays trapped inside the dialog,
+    //    and Enter on the DialogClose X button invokes on_cancel, not on_ok.
+    let ok_calls = Rc::new(Cell::new(0));
+    let cancel_calls = Rc::new(Cell::new(0));
+    {
+        let ok = ok_calls.clone();
+        let cancel = cancel_calls.clone();
+        let a = btn_a.clone();
+        let b = btn_b.clone();
+        visual.update(|window, cx| {
+            window.open_dialog(cx, move |dialog, _, _| {
+                let ok = ok.clone();
+                let cancel = cancel.clone();
+                let a = a.clone();
+                let b = b.clone();
+                dialog
+                    .centered()
+                    .close_button(true)
+                    .title("Trap")
+                    .on_ok(move |_, _, _| {
+                        ok.set(ok.get() + 1);
+                        true
+                    })
+                    .on_cancel(move |_, _, _| {
+                        cancel.set(cancel.get() + 1);
+                        true
+                    })
+                    .footer(
+                        h_flex()
+                            .gap_2()
+                            .child(Button::new("a").label("A").track_focus(&a))
+                            .child(Button::new("b").label("B").track_focus(&b)),
+                    )
+            });
+        });
+    }
+    draw(visual);
+    visual.update(|window, cx| btn_a.focus(window, cx));
+    draw(visual);
+
+    visual.simulate_keystrokes("right");
+    draw(visual);
+    visual.update(|window, cx| assert_eq!(window.focused(cx).as_ref(), Some(&btn_b)));
+
+    visual.simulate_keystrokes("right");
+    draw(visual);
+    visual.update(|window, cx| {
+        let focused = window.focused(cx);
+        assert_ne!(focused.as_ref(), Some(&bg));
+        assert_ne!(focused.as_ref(), Some(&btn_a));
+        assert_ne!(focused.as_ref(), Some(&btn_b));
+        assert!(focused.is_some());
+    });
+
+    visual.simulate_keystrokes("right");
+    draw(visual);
+    visual.update(|window, cx| assert_eq!(window.focused(cx).as_ref(), Some(&btn_a)));
+
+    visual.simulate_keystrokes("left");
+    draw(visual);
+    visual.simulate_keystrokes("enter");
+    draw(visual);
+    assert_eq!(
+        ok_calls.get(),
+        0,
+        "Enter on DialogClose must not call on_ok"
+    );
+    assert_eq!(cancel_calls.get(), 1);
+    visual.update(|window, cx| assert!(!window.has_active_dialog(cx)));
+}

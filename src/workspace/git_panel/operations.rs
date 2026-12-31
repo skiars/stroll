@@ -838,26 +838,29 @@ impl GitPanel {
                             false,
                             |window, cx| window.close_dialog(cx),
                         ))
-                        .child(crate::workspace::dialog_action_button(
-                            action_button("git-confirm-file-restore")
-                                .debug_selector(|| "git-confirm-file-restore".into())
-                                .danger()
-                                .label_size(GIT_TEXT_SIZE)
-                                .label(if discarding {
-                                    t!("git.discard_changes")
-                                } else {
-                                    t!("git.restore")
-                                }),
-                            false,
-                            move |window, cx| {
-                                window.close_dialog(cx);
-                                _ = panel.update(cx, |this, cx| {
-                                    if this.selection == selection {
-                                        this.edit_worktree_files(edits.clone(), window, cx);
-                                    }
-                                });
-                            },
-                        )),
+                        .child(
+                            crate::workspace::dialog_action_button(
+                                action_button("git-confirm-file-restore")
+                                    .debug_selector(|| "git-confirm-file-restore".into())
+                                    .danger()
+                                    .label_size(GIT_TEXT_SIZE)
+                                    .label(if discarding {
+                                        t!("git.discard_changes")
+                                    } else {
+                                        t!("git.restore")
+                                    }),
+                                false,
+                                move |window, cx| {
+                                    window.close_dialog(cx);
+                                    _ = panel.update(cx, |this, cx| {
+                                        if this.selection == selection {
+                                            this.edit_worktree_files(edits.clone(), window, cx);
+                                        }
+                                    });
+                                },
+                            )
+                            .initial_focus(true),
+                        ),
                 )
         });
     }

@@ -14,7 +14,7 @@ use std::{
 use anyhow::{Context as _, Result, anyhow, ensure};
 use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, WindowExt as _,
+    ActiveTheme as _, WindowExt as _,
     button::ButtonVariants,
     h_flex,
     input::{CodeActionProvider, EditorState, Input, InputEvent, InputState, Rope, RopeExt},
@@ -38,7 +38,8 @@ use crate::{
 };
 
 use super::{
-    FileBuffer, FormatDocument, ServerProject, Workspace, WorkspaceView, action_button, toast,
+    FileBuffer, FormatDocument, ServerProject, Workspace, WorkspaceView, action_button,
+    dialog_action_button, toast,
 };
 
 static NEXT_PROVIDER: AtomicU64 = AtomicU64::new(1);
@@ -1370,34 +1371,44 @@ impl Render for RenameDialog {
                 h_flex()
                     .gap_2()
                     .justify_end()
-                    .child(
+                    .child(dialog_action_button(
                         action_button("cancel-symbol-rename")
                             .secondary()
-                            .label(t!("common.cancel"))
-                            .on_click(cx.listener(|this, _, window, cx| {
+                            .label(t!("common.cancel")),
+                        false,
+                        {
+                            let dialog = cx.entity();
+                            move |window, cx| {
                                 use gpui_component::WindowExt as _;
-                                this.task = Task::ready(());
+                                dialog.update(cx, |this, _| this.task = Task::ready(()));
                                 window.close_dialog(cx);
-                            })),
-                    )
-                    .child(
+                            }
+                        },
+                    ))
+                    .child(dialog_action_button(
                         action_button("preview-symbol-rename")
                             .secondary()
-                            .label(t!("lsp.actions_preview"))
-                            .disabled(!valid)
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.submit(true, window, cx)),
-                            ),
-                    )
-                    .child(
+                            .label(t!("lsp.actions_preview")),
+                        !valid,
+                        {
+                            let dialog = cx.entity();
+                            move |window, cx| {
+                                dialog.update(cx, |this, cx| this.submit(true, window, cx));
+                            }
+                        },
+                    ))
+                    .child(dialog_action_button(
                         action_button("apply-symbol-rename")
                             .primary()
-                            .label(t!("lsp.rename_symbol"))
-                            .disabled(!valid)
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.submit(false, window, cx)),
-                            ),
-                    ),
+                            .label(t!("lsp.rename_symbol")),
+                        !valid,
+                        {
+                            let dialog = cx.entity();
+                            move |window, cx| {
+                                dialog.update(cx, |this, cx| this.submit(false, window, cx));
+                            }
+                        },
+                    )),
             )
     }
 }

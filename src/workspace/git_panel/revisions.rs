@@ -237,22 +237,31 @@ impl Render for RevisionDialog {
                 h_flex()
                     .justify_end()
                     .gap_2()
-                    .child(
+                    .child(crate::workspace::dialog_action_button(
                         action_button("git-cancel-comparison")
                             .secondary()
-                            .label(t!("common.cancel"))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.apply = None;
+                            .label(t!("common.cancel")),
+                        false,
+                        {
+                            let dialog = cx.entity();
+                            move |window, cx| {
+                                dialog.update(cx, |this, _| this.apply = None);
                                 window.close_dialog(cx);
-                            })),
-                    )
-                    .child(
+                            }
+                        },
+                    ))
+                    .child(crate::workspace::dialog_action_button(
                         action_button("git-apply-comparison")
                             .debug_selector(|| "git-apply-comparison".into())
-                            .label(t!("git.compare"))
-                            .disabled(self.apply.is_some())
-                            .on_click(cx.listener(|this, _, window, cx| this.apply(window, cx))),
-                    ),
+                            .label(t!("git.compare")),
+                        self.apply.is_some(),
+                        {
+                            let dialog = cx.entity();
+                            move |window, cx| {
+                                dialog.update(cx, |this, cx| this.apply(window, cx));
+                            }
+                        },
+                    )),
             )
     }
 }

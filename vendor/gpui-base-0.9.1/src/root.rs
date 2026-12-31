@@ -15,7 +15,11 @@ const CONTEXT: &str = "Root";
 /// regardless of how many controls exist behind a modal. GPUI exposes traversal
 /// but not candidate enumeration. This scan is synchronous: only the final
 /// focus path is published at the next draw, not the background candidates.
-fn advance_focus(window: &mut Window, cx: &mut App, advance: fn(&mut Window, &mut App)) {
+pub(crate) fn advance_focus(
+    window: &mut Window,
+    cx: &mut App,
+    advance: fn(&mut Window, &mut App),
+) {
     let Some(container) = crate::active_focus_trap(window, cx) else {
         advance(window, cx);
         return;

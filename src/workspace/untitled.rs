@@ -7,7 +7,7 @@ use std::{
 use gpui::prelude::FluentBuilder as _;
 use gpui_component::{
     ActiveTheme as _, WindowExt as _,
-    dialog::{Confirm, DialogAction, DialogClose, DialogFooter},
+    dialog::Confirm,
     input::{Input, InputEvent, InputState},
 };
 
@@ -329,7 +329,9 @@ impl Workspace {
         let focus = dialog_entity.read(cx).input.clone();
         window.open_dialog(cx, move |dialog, _, _| {
             let submit = dialog_entity.clone();
+            let submit_button = dialog_entity.clone();
             let cancel = dialog_entity.clone();
+            let cancel_button = dialog_entity.clone();
             dialog
                 .centered()
                 .title(t!("menu.save_as"))
@@ -337,17 +339,33 @@ impl Workspace {
                 .overlay_closable(false)
                 .child(dialog_entity.clone())
                 .footer(
-                    DialogFooter::new()
-                        .child(
-                            DialogClose::new().trigger(|button| button.label(t!("common.cancel"))),
-                        )
-                        .child(
-                            DialogAction::new().child(
-                                action_button("save-remote-untitled")
-                                    .primary()
-                                    .label(t!("common.save")),
-                            ),
-                        ),
+                    h_flex()
+                        .justify_end()
+                        .gap_2()
+                        .child(dialog_action_button(
+                            action_button("cancel-remote-untitled")
+                                .secondary()
+                                .label(t!("common.cancel")),
+                            false,
+                            move |window, cx| {
+                                if cancel_button.update(cx, |dialog, cx| dialog.cancel(window, cx))
+                                {
+                                    window.close_dialog(cx);
+                                }
+                            },
+                        ))
+                        .child(dialog_action_button(
+                            action_button("save-remote-untitled")
+                                .primary()
+                                .label(t!("common.save")),
+                            false,
+                            move |window, cx| {
+                                if submit_button.update(cx, |dialog, cx| dialog.submit(window, cx))
+                                {
+                                    window.close_dialog(cx);
+                                }
+                            },
+                        )),
                 )
                 .on_ok(move |_, window, cx| {
                     submit.update(cx, |dialog, cx| {

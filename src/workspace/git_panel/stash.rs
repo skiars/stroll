@@ -93,15 +93,8 @@ impl StashCreateDialog {
                 .py(px(16.))
                 .width(px(440.))
                 .close_button(false)
-                .keyboard(false)
                 .child(dialog.clone())
-                .on_cancel(move |_, window, cx| {
-                    if cancel_dialog.read(cx).pending {
-                        return false;
-                    }
-                    window.close_dialog(cx);
-                    true
-                })
+                .on_cancel(move |_, _, cx| !cancel_dialog.read(cx).pending)
                 .on_ok(|_, _, _| false)
         });
     }
@@ -317,21 +310,22 @@ impl StashDropDialog {
         });
         window.open_dialog(cx, move |surface, _, _| {
             let cancel_dialog = dialog.clone();
+            let confirm_dialog = dialog.clone();
             surface
                 .margin_top(px(80.))
                 .py(px(16.))
                 .width(px(420.))
                 .close_button(false)
-                .keyboard(false)
                 .child(dialog.clone())
-                .on_cancel(move |_, window, cx| {
-                    if cancel_dialog.read(cx).pending {
-                        return false;
-                    }
-                    window.close_dialog(cx);
-                    true
+                .on_cancel(move |_, _, cx| !cancel_dialog.read(cx).pending)
+                .on_ok(move |_, window, cx| {
+                    confirm_dialog.update(cx, |this, cx| {
+                        if !this.pending {
+                            this.confirm(window, cx);
+                        }
+                    });
+                    false
                 })
-                .on_ok(|_, _, _| false)
         });
     }
 
@@ -430,19 +424,22 @@ impl Render for StashDropDialog {
                         self.pending,
                         |window, cx| window.close_dialog(cx),
                     ))
-                    .child(crate::workspace::dialog_action_button(
-                        action_button("git-stash-drop-confirm")
-                            .debug_selector(|| "git-stash-drop-confirm".into())
-                            .danger()
-                            .label(t!("git.stash_drop_title")),
-                        self.pending,
-                        {
-                            let dialog = cx.entity();
-                            move |window, cx| {
-                                dialog.update(cx, |this, cx| this.confirm(window, cx));
-                            }
-                        },
-                    )),
+                    .child(
+                        crate::workspace::dialog_action_button(
+                            action_button("git-stash-drop-confirm")
+                                .debug_selector(|| "git-stash-drop-confirm".into())
+                                .danger()
+                                .label(t!("git.stash_drop_title")),
+                            self.pending,
+                            {
+                                let dialog = cx.entity();
+                                move |window, cx| {
+                                    dialog.update(cx, |this, cx| this.confirm(window, cx));
+                                }
+                            },
+                        )
+                        .initial_focus(true),
+                    ),
             )
     }
 }

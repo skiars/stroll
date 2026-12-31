@@ -252,6 +252,13 @@ impl AlertDialog {
         self.0 = self.0.on_close(handler);
         self
     }
+    pub fn on_key_down(
+        mut self,
+        handler: impl Fn(&gpui::KeyDownEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.0 = self.0.on_key_down(handler);
+        self
+    }
     #[doc(hidden)]
     pub fn layer(mut self, index: usize, topmost: bool) -> Self {
         self.0 = self.0.layer(index, topmost);
