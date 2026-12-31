@@ -59,6 +59,106 @@ pub(super) const MAX_INLINE_ARGS_LINES: usize = 160;
 pub(super) const MAX_INLINE_THINKING_BYTES: usize = 16 * 1024;
 pub(super) const MAX_INLINE_THINKING_LINES: usize = 240;
 const RUNNING_ACTIVITY_THROTTLE: Duration = Duration::from_millis(500);
+const STEP_BOX_RADIUS: f32 = 8.;
+const STEP_BOX_INNER_RADIUS: f32 = STEP_BOX_RADIUS - 1.;
+const STEP_BOX_COLLAPSE_HITBOX_LEFT: f32 = -4.;
+const STEP_BOX_COLLAPSE_HITBOX_WIDTH: f32 = 8.;
+const STEP_BOX_LEFT_ACCENT_OFFSET: f32 = 4.;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StepGroupFrameRole {
+    Header,
+    Child,
+    LastChild,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StepGroupFrame {
+    turn_key: SharedString,
+    group_key: SharedString,
+    selector_id: SharedString,
+    role: StepGroupFrameRole,
+    child_index: Option<usize>,
+    running: bool,
+    has_error: bool,
+}
+
+fn is_step_transcript_row(row: &TranscriptRow) -> bool {
+    matches!(
+        row,
+        TranscriptRow::AssistantThinking { .. }
+            | TranscriptRow::AssistantToolCall { .. }
+            | TranscriptRow::BashExecution { .. }
+            | TranscriptRow::SubagentCard { .. }
+            | TranscriptRow::SessionMessage { .. }
+    )
+}
+
+fn step_group_frame_for_row(rows: &[TranscriptRow], index: usize) -> Option<StepGroupFrame> {
+    let row = rows.get(index)?;
+    if let TranscriptRow::TurnStepsSummary {
+        turn_key,
+        group_key,
+        selector_id,
+        expanded: true,
+        step_count,
+        running,
+        error_count,
+        ..
+    } = row
+        && *step_count > 0
+    {
+        return Some(StepGroupFrame {
+            turn_key: turn_key.clone(),
+            group_key: group_key.clone(),
+            selector_id: selector_id.clone(),
+            role: StepGroupFrameRole::Header,
+            child_index: None,
+            running: *running,
+            has_error: *error_count > 0,
+        });
+    }
+    if !is_step_transcript_row(row) {
+        return None;
+    }
+    for i in (0..index).rev() {
+        let prev = &rows[i];
+        if let TranscriptRow::TurnStepsSummary {
+            turn_key,
+            group_key,
+            selector_id,
+            expanded: true,
+            step_count,
+            running,
+            error_count,
+            ..
+        } = prev
+        {
+            let offset = index - i;
+            if offset <= *step_count {
+                let role = if offset == *step_count {
+                    StepGroupFrameRole::LastChild
+                } else {
+                    StepGroupFrameRole::Child
+                };
+                return Some(StepGroupFrame {
+                    turn_key: turn_key.clone(),
+                    group_key: group_key.clone(),
+                    selector_id: selector_id.clone(),
+                    role,
+                    child_index: Some(offset - 1),
+                    running: *running,
+                    has_error: *error_count > 0,
+                });
+            }
+            return None;
+        }
+        if !is_step_transcript_row(prev) {
+            return None;
+        }
+    }
+    None
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ParsedUserChip {
@@ -405,6 +505,8 @@ struct CachedRowSnapshot {
     expanded_tool: bool,
     expanded_session_message: bool,
     expanded_tool_content: Option<ToolExpandedContent>,
+    step_frame: Option<StepGroupFrame>,
+    step_frame_hovered: bool,
     active_streaming: bool,
     can_fork: bool,
     is_edit_target: bool,
@@ -461,6 +563,8 @@ impl CachedRowSnapshot {
             && self.expanded_tool == other.expanded_tool
             && self.expanded_session_message == other.expanded_session_message
             && self.expanded_tool_content == other.expanded_tool_content
+            && self.step_frame == other.step_frame
+            && self.step_frame_hovered == other.step_frame_hovered
             && self.active_streaming == other.active_streaming
             && self.can_fork == other.can_fork
             && self.is_edit_target == other.is_edit_target
@@ -535,6 +639,7 @@ pub(in crate::workspace) struct AgentTranscriptView {
     can_fork: bool,
     fork_entry_ids: HashMap<usize, SharedString>,
     expanded_groups: HashSet<SharedString>,
+    hovered_step_group: Option<(SharedString, SharedString)>,
     expanded_thinking: HashSet<SharedString>,
     expanded_tools: HashSet<SharedString>,
     expanded_session_messages: HashSet<SharedString>,
@@ -607,6 +712,7 @@ impl AgentTranscriptView {
             can_fork: false,
             fork_entry_ids: HashMap::new(),
             expanded_groups: HashSet::new(),
+            hovered_step_group: None,
             expanded_thinking: HashSet::new(),
             expanded_tools: HashSet::new(),
             expanded_session_messages: HashSet::new(),
@@ -826,6 +932,7 @@ impl AgentTranscriptView {
         self.synced_item_count = items.len();
         self.turns.clear();
         self.expanded_groups.clear();
+        self.hovered_step_group = None;
         self.expanded_thinking.clear();
         self.expanded_tools.clear();
         self.expanded_session_messages.clear();
@@ -1104,6 +1211,7 @@ impl AgentTranscriptView {
             let smsg_keys: Vec<SharedString> = self.expanded_session_messages.drain().collect();
             self.expanded_tool_cache.clear();
             self.expanded_groups.clear();
+            self.prune_hovered_step_group();
             self.promoted_groups.clear();
 
             for key in thinking_keys {
@@ -1133,16 +1241,18 @@ impl AgentTranscriptView {
             return;
         }
 
-        let Some(turn) = self.turns.get(current_turn_idx) else {
+        let Some((turn_prefix, item_range)) = self
+            .turns
+            .get(current_turn_idx)
+            .map(|turn| (format!("{}:", turn.turn_key), turn.item_range.clone()))
+        else {
             return;
         };
-        let turn_prefix = format!("{}:", turn.turn_key);
         self.expanded_groups
             .retain(|key| !key.starts_with(&turn_prefix));
+        self.prune_hovered_step_group();
         self.promoted_groups
             .retain(|key| !key.starts_with(&turn_prefix));
-
-        let item_range = turn.item_range.clone();
         for item_idx in item_range {
             if let Some(TranscriptItem::Assistant { id, blocks, .. }) = items.get(item_idx) {
                 for (block_idx, block) in blocks.iter().enumerate() {
@@ -1524,15 +1634,63 @@ impl AgentTranscriptView {
         cx.notify();
     }
 
+    fn prune_hovered_step_group(&mut self) {
+        if self
+            .hovered_step_group
+            .as_ref()
+            .is_some_and(|(group_key, _)| !self.expanded_groups.contains(group_key))
+        {
+            self.hovered_step_group = None;
+        }
+    }
+
+    fn set_step_group_hover(
+        &mut self,
+        group_key: SharedString,
+        row_key: SharedString,
+        hovered: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let prev_group = self.hovered_step_group.as_ref().map(|(g, _)| g.clone());
+        if hovered {
+            if self.expanded_groups.contains(&group_key) {
+                self.hovered_step_group = Some((group_key, row_key));
+            }
+        } else if self
+            .hovered_step_group
+            .as_ref()
+            .is_some_and(|(g, r)| g == &group_key && r == &row_key)
+        {
+            self.hovered_step_group = None;
+        }
+        let next_group = self.hovered_step_group.as_ref().map(|(g, _)| g.clone());
+        if prev_group != next_group {
+            cx.notify();
+        }
+    }
+
     fn toggle_step_group(
         &mut self,
         turn_key: SharedString,
         group_key: SharedString,
         cx: &mut Context<Self>,
     ) {
-        if !self.expanded_groups.remove(&group_key) {
-            self.expanded_groups.insert(group_key);
+        let collapsing = self.expanded_groups.remove(&group_key);
+        if !collapsing {
+            self.expanded_groups.insert(group_key.clone());
         }
+        self.prune_hovered_step_group();
+        let summary_was_visible = collapsing
+            && self
+                .rows
+                .iter()
+                .position(|row| {
+                    matches!(
+                        row,
+                        TranscriptRow::TurnStepsSummary { group_key: gk, .. } if gk == &group_key
+                    )
+                })
+                .is_some_and(|idx| self.list_state.bounds_for_item(idx).is_some());
         let Some(turn_idx) = self.turns.iter().position(|turn| turn.turn_key == turn_key) else {
             return;
         };
@@ -1558,6 +1716,19 @@ impl AgentTranscriptView {
         ];
         padded_items.extend(turn_items);
         self.rebuild_turn(turn_idx, &padded_items, cx);
+        if collapsing
+            && !summary_was_visible
+            && !self.list_state.is_following_tail()
+            && let Some(summary_idx) = self.rows.iter().position(|row| {
+                matches!(
+                    row,
+                    TranscriptRow::TurnStepsSummary { group_key: gk, .. } if gk == &group_key
+                )
+            })
+        {
+            self.list_state
+                .navigate_to_reveal_item(summary_idx, false, true);
+        }
     }
 
     pub(in crate::workspace) fn set_last_error(
@@ -1647,6 +1818,11 @@ impl AgentTranscriptView {
                 } if sid.as_ref() == selector_id
             )
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn hovered_step_group(&self) -> Option<&SharedString> {
+        self.hovered_step_group.as_ref().map(|(g, _)| g)
     }
 
     #[cfg(test)]
@@ -2432,7 +2608,8 @@ impl AgentTranscriptView {
         let colors = Palette::for_mode(cx.theme().mode);
         let body_size = self.font_size;
         let meta_size = derived_meta_size(body_size);
-        let bottom_pad = compute_row_bottom_pad(index, row_count, &row, self.rows.get(index + 1));
+        let bottom_pad =
+            compute_row_bottom_pad(index, row_count, &row, self.rows.get(index + 1), None);
 
         let Some(key) = row_pool_key(&row) else {
             // Skip pooling for the animated WaitingIndicator.
@@ -2553,7 +2730,19 @@ impl AgentTranscriptView {
         colors: Palette,
         cx: &mut Context<Self>,
     ) -> CachedRowSnapshot {
-        let bottom_pad = compute_row_bottom_pad(index, row_count, &row, self.rows.get(index + 1));
+        let step_frame = step_group_frame_for_row(&self.rows, index);
+        let step_frame_hovered = step_frame.as_ref().is_some_and(|f| {
+            self.hovered_step_group
+                .as_ref()
+                .is_some_and(|(hg, _)| hg == &f.group_key)
+        });
+        let bottom_pad = compute_row_bottom_pad(
+            index,
+            row_count,
+            &row,
+            self.rows.get(index + 1),
+            step_frame.as_ref().map(|f| f.role),
+        );
         let dim_for_edit = self.compute_dim_for_edit(index, &row);
         let success_color = cx.theme().success;
         let (body_size, md_style) = self.markdown_style(colors, cx);
@@ -2728,6 +2917,8 @@ impl AgentTranscriptView {
             expanded_tool,
             expanded_session_message,
             expanded_tool_content,
+            step_frame,
+            step_frame_hovered,
             active_streaming: self.active_streaming,
             can_fork: self.can_fork,
             is_edit_target,
@@ -2747,7 +2938,21 @@ fn compute_row_bottom_pad(
     row_count: usize,
     row: &TranscriptRow,
     next_row: Option<&TranscriptRow>,
+    step_frame_role: Option<StepGroupFrameRole>,
 ) -> Pixels {
+    match step_frame_role {
+        Some(StepGroupFrameRole::Header | StepGroupFrameRole::Child) => {
+            return px(0.);
+        }
+        Some(StepGroupFrameRole::LastChild) => {
+            return if matches!(next_row, Some(TranscriptRow::TurnFooter { .. })) {
+                px(4.)
+            } else {
+                px(12.)
+            };
+        }
+        None => {}
+    }
     if matches!(next_row, Some(TranscriptRow::TurnFooter { .. })) {
         return px(4.);
     }
@@ -3082,18 +3287,195 @@ impl CachedRowSnapshot {
             TranscriptRow::WaitingIndicator => div().into_any_element(),
         };
 
+        let framed_inner = if let Some(frame) = self.step_frame.as_ref() {
+            let colors = self.colors;
+            let border_color = self.step_frame_border_color(frame);
+            let sel = frame.selector_id.clone();
+            match frame.role {
+                StepGroupFrameRole::Header => {
+                    let divider_color = if frame.has_error {
+                        colors.danger.opacity(0.16)
+                    } else if frame.running {
+                        colors.accent.opacity(0.16)
+                    } else {
+                        colors.border.opacity(0.5)
+                    };
+                    v_flex()
+                        .debug_selector(move || format!("agent-step-box-hdr:{sel}"))
+                        .w_full()
+                        .min_w_0()
+                        .rounded_t(px(STEP_BOX_RADIUS))
+                        .border_t_1()
+                        .border_l_1()
+                        .border_r_1()
+                        .border_color(border_color)
+                        .overflow_hidden()
+                        .child(inner)
+                        .child(div().w_full().h(px(1.)).bg(divider_color))
+                        .into_any_element()
+                }
+                StepGroupFrameRole::Child => {
+                    let idx = frame.child_index.unwrap_or(0);
+                    v_flex()
+                        .debug_selector(move || format!("agent-step-box-row:{sel}:{idx}"))
+                        .w_full()
+                        .min_w_0()
+                        .border_l_1()
+                        .border_r_1()
+                        .border_color(border_color)
+                        .bg(colors.soft.opacity(0.22))
+                        .when(idx > 0, |el| {
+                            el.child(div().mx_2().h(px(1.)).bg(colors.border.opacity(0.26)))
+                        })
+                        .child(inner)
+                        .into_any_element()
+                }
+                StepGroupFrameRole::LastChild => {
+                    let idx = frame.child_index.unwrap_or(0);
+                    v_flex()
+                        .debug_selector(move || format!("agent-step-box-row:{sel}:{idx}"))
+                        .w_full()
+                        .min_w_0()
+                        .rounded_b(px(STEP_BOX_RADIUS))
+                        .overflow_hidden()
+                        .border_l_1()
+                        .border_r_1()
+                        .border_b_1()
+                        .border_color(border_color)
+                        .bg(colors.soft.opacity(0.22))
+                        .when(idx > 0, |el| {
+                            el.child(div().mx_2().h(px(1.)).bg(colors.border.opacity(0.26)))
+                        })
+                        .child(inner)
+                        .into_any_element()
+                }
+            }
+        } else {
+            inner
+        };
+
         div()
             .w_full()
             .min_w_0()
-            .px_3()
             .when(self.is_first, |row| row.pt_3())
             .when(
                 !self.is_first && matches!(self.row, TranscriptRow::User { .. }),
                 |row| row.pt(px(8.)),
             )
-            .pb(self.bottom_pad)
             .when(self.dim_for_edit, |row| row.opacity(0.45))
-            .child(inner)
+            .child(
+                div().w_full().min_w_0().px_3().pb(self.bottom_pad).child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .min_w_0()
+                        .child(framed_inner)
+                        .when_some(self.step_frame.as_ref(), |row, frame| {
+                            row.child(self.render_step_box_collapse_hitbox(frame))
+                        }),
+                ),
+            )
+            .into_any_element()
+    }
+
+    fn in_step_group(&self) -> bool {
+        matches!(
+            self.step_frame.as_ref().map(|f| f.role),
+            Some(StepGroupFrameRole::Child | StepGroupFrameRole::LastChild)
+        )
+    }
+
+    fn is_last_in_step_group(&self) -> bool {
+        matches!(
+            self.step_frame.as_ref().map(|f| f.role),
+            Some(StepGroupFrameRole::LastChild)
+        )
+    }
+
+    fn step_frame_border_color(&self, frame: &StepGroupFrame) -> Hsla {
+        let colors = self.colors;
+        if self.step_frame_hovered {
+            colors.accent.opacity(0.65)
+        } else if frame.has_error {
+            colors.danger.opacity(0.32)
+        } else if frame.running {
+            colors.accent.opacity(0.38)
+        } else {
+            colors.border
+        }
+    }
+
+    fn render_step_box_collapse_hitbox(&self, frame: &StepGroupFrame) -> AnyElement {
+        let colors = self.colors;
+        let (element_id, debug_id, row_key) = match frame.role {
+            StepGroupFrameRole::Header => (
+                SharedString::from(format!("agent-step-box-collapse-hdr:{}", frame.group_key)),
+                format!("agent-step-box-collapse-hdr:{}", frame.selector_id),
+                frame.group_key.clone(),
+            ),
+            StepGroupFrameRole::Child | StepGroupFrameRole::LastChild => {
+                let child_idx = frame.child_index.unwrap_or(0);
+                let row_key = row_pool_key(&self.row).unwrap_or_else(|| {
+                    SharedString::from(format!("{}:{child_idx}", frame.group_key))
+                });
+                (
+                    SharedString::from(format!("agent-step-box-collapse:{row_key}")),
+                    format!("agent-step-box-collapse:{}:{child_idx}", frame.selector_id),
+                    row_key,
+                )
+            }
+        };
+        let hover_group_key = frame.group_key.clone();
+        let hover_row_key = row_key;
+        let click_turn_key = frame.turn_key.clone();
+        let click_group_key = frame.group_key.clone();
+        let hover_transcript = self.transcript.clone();
+        let click_transcript = self.transcript.clone();
+        let role = frame.role;
+
+        div()
+            .id(element_id)
+            .debug_selector(move || debug_id.clone())
+            .absolute()
+            .left(px(STEP_BOX_COLLAPSE_HITBOX_LEFT))
+            .w(px(STEP_BOX_COLLAPSE_HITBOX_WIDTH))
+            .map(|el| match role {
+                StepGroupFrameRole::Header => el.top_0().bottom(px(-1.)),
+                StepGroupFrameRole::Child => el.top_0().bottom_0(),
+                StepGroupFrameRole::LastChild => el.top_0().bottom_0(),
+            })
+            .cursor_pointer()
+            .on_hover(move |hovered, _, cx| {
+                _ = hover_transcript.update(cx, |this, cx| {
+                    this.set_step_group_hover(
+                        hover_group_key.clone(),
+                        hover_row_key.clone(),
+                        *hovered,
+                        cx,
+                    );
+                });
+            })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                _ = click_transcript.update(cx, |this, cx| {
+                    this.toggle_step_group(click_turn_key.clone(), click_group_key.clone(), cx);
+                });
+            })
+            .when(self.step_frame_hovered, |hitbox| {
+                hitbox.child(
+                    div()
+                        .absolute()
+                        .left(px(STEP_BOX_LEFT_ACCENT_OFFSET))
+                        .w(px(2.))
+                        .map(|bar| match role {
+                            StepGroupFrameRole::Header => bar.top(px(6.)).bottom_0(),
+                            StepGroupFrameRole::Child => bar.top_0().bottom_0(),
+                            StepGroupFrameRole::LastChild => bar.top_0().bottom(px(6.)),
+                        })
+                        .bg(colors.accent),
+                )
+            })
             .into_any_element()
     }
 
@@ -3191,6 +3573,9 @@ impl CachedRowSnapshot {
         let focus_ws = self.workspace.clone();
         let cancel_ws = self.workspace.clone();
 
+        let in_box = self.in_step_group();
+        let is_last_in_box = self.is_last_in_step_group();
+
         h_flex()
             .id(SharedString::from(selector_id.clone()))
             .debug_selector(move || selector_id.clone())
@@ -3198,19 +3583,42 @@ impl CachedRowSnapshot {
             .min_w_0()
             .min_h(px(26.))
             .px_2()
-            .py_1()
+            .when(in_box, |row| row.py(px(5.)))
+            .when(!in_box, |row| row.py_1())
             .gap_1p5()
             .items_center()
-            .rounded(px(7.))
-            .border_1()
-            .border_color(if active {
-                colors.accent.opacity(0.35)
-            } else {
-                colors.border
+            .when(!in_box, |row| {
+                row.rounded(px(7.))
+                    .border_1()
+                    .border_color(if active {
+                        colors.accent.opacity(0.35)
+                    } else {
+                        colors.border
+                    })
+                    .bg(colors.surface.opacity(0.75))
             })
-            .bg(colors.surface.opacity(0.75))
+            .when(in_box, |row| {
+                row.bg(if active {
+                    colors.accent.opacity(0.08)
+                } else {
+                    gpui::transparent_black()
+                })
+                .when(is_last_in_box, |row| {
+                    row.rounded_b(px(STEP_BOX_INNER_RADIUS))
+                })
+            })
             .cursor_pointer()
-            .hover(|s| s.bg(colors.hover))
+            .hover(|s| {
+                if in_box {
+                    s.bg(if active {
+                        colors.accent.opacity(0.14)
+                    } else {
+                        colors.hover.opacity(0.45)
+                    })
+                } else {
+                    s.bg(colors.hover)
+                }
+            })
             .on_click(move |_, window, cx| {
                 _ = focus_ws.update(cx, |ws, cx| {
                     ws.focus_subagent(click_session.clone(), window, cx);
@@ -3387,6 +3795,9 @@ impl CachedRowSnapshot {
         let has_text = !text.trim().is_empty();
         let has_body = (!expanded && !preview_text.is_empty()) || (expanded && has_text);
 
+        let in_box = self.in_step_group();
+        let is_last_in_box = self.is_last_in_step_group();
+
         v_flex()
             .id(SharedString::from(format!(
                 "agent-session-message:{message_id}:{item_idx}"
@@ -3394,11 +3805,19 @@ impl CachedRowSnapshot {
             .debug_selector(move || selector_id.clone())
             .w_full()
             .min_w_0()
-            .rounded(px(8.))
             .overflow_hidden()
-            .border_1()
-            .border_color(colors.border.opacity(0.65))
-            .bg(colors.soft.opacity(0.38))
+            .when(!in_box, |card| {
+                card.rounded(px(8.))
+                    .border_1()
+                    .border_color(colors.border.opacity(0.65))
+                    .bg(colors.soft.opacity(0.38))
+            })
+            .when(in_box && is_last_in_box, |card| {
+                card.rounded_b(px(STEP_BOX_INNER_RADIUS))
+            })
+            .when(in_box && expanded, |card| {
+                card.bg(colors.soft.opacity(0.28))
+            })
             .child(
                 h_flex()
                     .id(SharedString::from(format!(
@@ -3412,8 +3831,11 @@ impl CachedRowSnapshot {
                     .py_1()
                     .gap_1p5()
                     .items_center()
-                    .when(has_body, |hdr| hdr.rounded_t(px(7.)))
-                    .when(!has_body, |hdr| hdr.rounded(px(7.)))
+                    .when(!in_box && has_body, |hdr| hdr.rounded_t(px(7.)))
+                    .when(!in_box && !has_body, |hdr| hdr.rounded(px(7.)))
+                    .when(in_box && is_last_in_box && !has_body, |hdr| {
+                        hdr.rounded_b(px(STEP_BOX_INNER_RADIUS))
+                    })
                     .cursor_pointer()
                     .hover(|s| s.bg(colors.hover.opacity(0.45)))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -3853,17 +4275,32 @@ impl CachedRowSnapshot {
             .px_2()
             .gap_1p5()
             .items_center()
-            .rounded(px(7.))
+            .when(!expanded, |row| {
+                row.rounded(px(7.))
+                    .border_1()
+                    .border_color(gpui::transparent_black())
+            })
+            .when(expanded, |row| row.rounded_t(px(STEP_BOX_INNER_RADIUS)))
             .overflow_hidden()
-            .bg(if error_count > 0 {
-                colors.danger.opacity(0.08)
+            .bg(if !expanded {
+                if error_count > 0 {
+                    colors.danger.opacity(0.08)
+                } else {
+                    colors.soft.opacity(0.32)
+                }
+            } else if error_count > 0 {
+                colors.danger.opacity(0.09)
+            } else if running {
+                colors.accent.opacity(0.06)
             } else {
-                colors.soft.opacity(0.32)
+                colors.soft.opacity(0.65)
             })
             .cursor_pointer()
             .hover(|s| {
                 s.bg(if error_count > 0 {
-                    colors.danger.opacity(0.13)
+                    colors.danger.opacity(if expanded { 0.14 } else { 0.13 })
+                } else if expanded && running {
+                    colors.accent.opacity(0.11)
                 } else {
                     colors.hover.opacity(0.55)
                 })
@@ -3880,7 +4317,11 @@ impl CachedRowSnapshot {
                 } else {
                     IconName::ChevronRight
                 },
-                colors.muted,
+                if expanded && self.step_frame_hovered {
+                    colors.accent
+                } else {
+                    colors.muted
+                },
                 11.,
             ))
             .when(running, |row| {
@@ -4105,24 +4546,35 @@ impl CachedRowSnapshot {
             icon(IconName::Brain, colors.muted, 12.).into_any_element()
         };
 
+        let in_box = self.in_step_group();
+        let is_last_in_box = self.is_last_in_step_group();
+
         v_flex()
             .id(SharedString::from(format!("agent-thinking:{key}")))
             .debug_selector(move || format!("agent-thinking:{item_idx}:{block_idx}"))
             .w_full()
             .min_w_0()
-            .rounded(px(8.))
+            .when(!in_box, |card| card.rounded(px(8.)))
+            .when(in_box && is_last_in_box, |card| {
+                card.rounded_b(px(STEP_BOX_INNER_RADIUS))
+            })
             .overflow_hidden()
-            .when(expanded, |card| card.bg(colors.soft.opacity(0.35)))
+            .when(expanded, |card| {
+                card.bg(colors.soft.opacity(if in_box { 0.30 } else { 0.35 }))
+            })
             .child(
                 h_flex()
                     .id(SharedString::from(format!("agent-thinking-toggle:{key}")))
                     .w_full()
                     .min_w_0()
                     .px_2()
-                    .py_1()
+                    .when(in_box, |hdr| hdr.py(px(5.)))
+                    .when(!in_box, |hdr| hdr.py_1().rounded(px(7.)))
+                    .when(in_box && is_last_in_box && !expanded, |hdr| {
+                        hdr.rounded_b(px(STEP_BOX_INNER_RADIUS))
+                    })
                     .gap_1p5()
                     .items_center()
-                    .rounded(px(7.))
                     .overflow_hidden()
                     .when(!redacted, |hdr| {
                         hdr.cursor_pointer()
@@ -4336,14 +4788,27 @@ impl CachedRowSnapshot {
             });
 
         let has_expanded_content = expanded_content.is_some();
+        let in_box = self.in_step_group();
+        let is_last_in_box = self.is_last_in_step_group();
 
         v_flex()
             .id(SharedString::from(format!("agent-tool:{call_id}")))
             .debug_selector(move || format!("agent-tool-card:{debug_call_id}"))
             .w_full()
             .min_w_0()
-            .rounded(px(8.))
-            .bg(if is_error {
+            .when(!in_box, |card| card.rounded(px(8.)))
+            .when(in_box && is_last_in_box, |card| {
+                card.rounded_b(px(STEP_BOX_INNER_RADIUS))
+            })
+            .bg(if in_box {
+                if is_error {
+                    colors.danger.opacity(0.08)
+                } else if expanded {
+                    colors.soft.opacity(0.30)
+                } else {
+                    gpui::transparent_black()
+                }
+            } else if is_error {
                 colors.danger.opacity(0.08)
             } else {
                 colors.soft.opacity(0.42)
@@ -4355,12 +4820,16 @@ impl CachedRowSnapshot {
                     .w_full()
                     .min_w_0()
                     .min_h(px(28.))
-                    .py_1()
+                    .when(in_box, |hdr| hdr.py(px(5.)))
+                    .when(!in_box, |hdr| hdr.py_1())
                     .px_2()
                     .gap_1p5()
                     .items_center()
-                    .when(has_expanded_content, |hdr| hdr.rounded_t(px(8.)))
-                    .when(!has_expanded_content, |hdr| hdr.rounded(px(8.)))
+                    .when(!in_box && has_expanded_content, |hdr| hdr.rounded_t(px(8.)))
+                    .when(!in_box && !has_expanded_content, |hdr| hdr.rounded(px(8.)))
+                    .when(in_box && is_last_in_box && !has_expanded_content, |hdr| {
+                        hdr.rounded_b(px(STEP_BOX_INNER_RADIUS))
+                    })
                     .overflow_hidden()
                     .cursor_pointer()
                     .hover(|s| s.bg(colors.hover.opacity(0.5)))
@@ -4558,13 +5027,22 @@ impl CachedRowSnapshot {
         } else {
             command.clone()
         };
+        let in_box = self.in_step_group();
+        let is_last_in_box = self.is_last_in_step_group();
         v_flex()
             .id(SharedString::from(format!("agent-bash:{id}:{item_idx}")))
-            .px_2p5()
-            .py_2()
+            .when(in_box, |card| {
+                card.px_2().py_1p5().when(is_last_in_box, |card| {
+                    card.rounded_b(px(STEP_BOX_INNER_RADIUS))
+                })
+            })
+            .when(!in_box, |card| {
+                card.px_2p5()
+                    .py_2()
+                    .rounded(px(8.))
+                    .bg(colors.soft.opacity(0.45))
+            })
             .gap_1p5()
-            .rounded(px(8.))
-            .bg(colors.soft.opacity(0.45))
             .child(
                 h_flex()
                     .gap_1p5()
@@ -7923,6 +8401,197 @@ mod unit_tests {
             !streaming_rows
                 .iter()
                 .any(|row| matches!(row, super::TranscriptRow::TurnFooter { .. }))
+        );
+    }
+
+    #[test]
+    fn step_group_frame_and_spacing_track_expanded_step_boundaries() {
+        use crate::agent::protocol::{
+            AssistantBlock, SubagentState, ToolCallStatus, TranscriptItem,
+        };
+        use gpui::{SharedString, px};
+        use serde_json::json;
+        use std::collections::{HashMap, HashSet};
+
+        let items = vec![
+            TranscriptItem::User {
+                id: "u1".into(),
+                text: "run".into(),
+                timestamp_ms: None,
+            },
+            TranscriptItem::Assistant {
+                id: "a1".into(),
+                blocks: vec![
+                    AssistantBlock::Thinking {
+                        thinking: "plan".into(),
+                        redacted: false,
+                    },
+                    AssistantBlock::ToolCall {
+                        id: "tc1".into(),
+                        name: "bash".into(),
+                        arguments: json!({"command": "echo hi"}),
+                        arguments_raw: String::new(),
+                        partial_output: None,
+                        output: Some("hi".into()),
+                        is_error: false,
+                        status: ToolCallStatus::Completed,
+                        duration_ms: Some(12),
+                        repo_paths: vec![],
+                    },
+                    AssistantBlock::Subagent {
+                        session_id: "sub-1".into(),
+                        title: "Refinement".into(),
+                        description: Some("check".into()),
+                        state: SubagentState::Running,
+                        can_cancel: true,
+                        latest_activity: Some("building".into()),
+                    },
+                    AssistantBlock::Text {
+                        text: "Done.".into(),
+                    },
+                ],
+                model: None,
+                provider: None,
+                usage: None,
+                stop_reason: Some("end_turn".into()),
+                error_message: None,
+                streaming: false,
+                timestamp_ms: None,
+                duration_ms: Some(500),
+            },
+        ];
+
+        // Collapsed summary emits no frame.
+        let collapsed = super::build_turn_rows(
+            &items,
+            0..2,
+            &SharedString::from("u1:0"),
+            &SharedString::from("u1"),
+            true,
+            false,
+            &HashSet::new(),
+            &HashMap::new(),
+        );
+        assert!(super::step_group_frame_for_row(&collapsed, 1).is_none());
+
+        // Single standalone step emits no frame.
+        let single_items = vec![
+            TranscriptItem::User {
+                id: "u-single".into(),
+                text: "hi".into(),
+                timestamp_ms: None,
+            },
+            TranscriptItem::Assistant {
+                id: "a-single".into(),
+                blocks: vec![AssistantBlock::ToolCall {
+                    id: "tc-only".into(),
+                    name: "bash".into(),
+                    arguments: json!({"command": "ls"}),
+                    arguments_raw: String::new(),
+                    partial_output: None,
+                    output: None,
+                    is_error: false,
+                    status: ToolCallStatus::Completed,
+                    duration_ms: None,
+                    repo_paths: vec![],
+                }],
+                model: None,
+                provider: None,
+                usage: None,
+                stop_reason: None,
+                error_message: None,
+                streaming: false,
+                timestamp_ms: None,
+                duration_ms: None,
+            },
+        ];
+        let single_rows = super::build_turn_rows(
+            &single_items,
+            0..2,
+            &SharedString::from("u-single:0"),
+            &SharedString::from("u-single"),
+            true,
+            false,
+            &HashSet::new(),
+            &HashMap::new(),
+        );
+        assert!(super::step_group_frame_for_row(&single_rows, 1).is_none());
+
+        // Expanded group assigns Header, Child, Child, LastChild with running flag propagated.
+        let mut expanded_groups = HashSet::new();
+        let group_key = match &collapsed[1] {
+            super::TranscriptRow::TurnStepsSummary { group_key, .. } => group_key.clone(),
+            other => panic!("expected TurnStepsSummary, got {other:?}"),
+        };
+        expanded_groups.insert(group_key.clone());
+
+        let expanded = super::build_turn_rows(
+            &items,
+            0..2,
+            &SharedString::from("u1:0"),
+            &SharedString::from("u1"),
+            true,
+            false,
+            &expanded_groups,
+            &HashMap::new(),
+        );
+        assert!(super::step_group_frame_for_row(&expanded, 0).is_none());
+
+        let f_hdr = super::step_group_frame_for_row(&expanded, 1).expect("header frame");
+        assert_eq!(f_hdr.role, super::StepGroupFrameRole::Header);
+        assert_eq!(f_hdr.group_key, group_key);
+        assert_eq!(f_hdr.child_index, None);
+        assert!(f_hdr.running);
+        assert!(!f_hdr.has_error);
+
+        let f_c0 = super::step_group_frame_for_row(&expanded, 2).expect("child 0 frame");
+        assert_eq!(f_c0.role, super::StepGroupFrameRole::Child);
+        assert_eq!(f_c0.child_index, Some(0));
+        assert!(f_c0.running);
+
+        let f_c1 = super::step_group_frame_for_row(&expanded, 3).expect("child 1 frame");
+        assert_eq!(f_c1.role, super::StepGroupFrameRole::Child);
+        assert_eq!(f_c1.child_index, Some(1));
+
+        let f_last = super::step_group_frame_for_row(&expanded, 4).expect("last child frame");
+        assert_eq!(f_last.role, super::StepGroupFrameRole::LastChild);
+        assert_eq!(f_last.child_index, Some(2));
+        assert!(f_last.running);
+        assert!(!f_last.has_error);
+
+        assert!(super::step_group_frame_for_row(&expanded, 5).is_none());
+
+        // Zero vertical gap stitches box slices seamlessly; opens back up after LastChild.
+        let len = expanded.len();
+        assert_eq!(
+            super::compute_row_bottom_pad(1, len, &expanded[1], expanded.get(2), Some(f_hdr.role)),
+            px(0.)
+        );
+        assert_eq!(
+            super::compute_row_bottom_pad(2, len, &expanded[2], expanded.get(3), Some(f_c0.role)),
+            px(0.)
+        );
+        assert_eq!(
+            super::compute_row_bottom_pad(3, len, &expanded[3], expanded.get(4), Some(f_c1.role)),
+            px(0.)
+        );
+        assert_eq!(
+            super::compute_row_bottom_pad(4, len, &expanded[4], expanded.get(5), Some(f_last.role)),
+            px(12.)
+        );
+
+        // LastChild immediately followed by TurnFooter tightens to 4px.
+        let footer = super::TranscriptRow::TurnFooter {
+            turn_key: "u1:0".into(),
+            selector_id: "u1".into(),
+            item_idx: 1,
+            duration_ms: Some(100),
+            copy_item_idx: None,
+            copy_fallback_text: None,
+        };
+        assert_eq!(
+            super::compute_row_bottom_pad(4, 6, &expanded[4], Some(&footer), Some(f_last.role)),
+            px(4.)
         );
     }
 }

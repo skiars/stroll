@@ -12464,6 +12464,215 @@ fn agent_panel_collapses_streaming_process_groups_and_auto_collapses_on_new_text
 }
 
 #[test]
+fn agent_panel_expanded_step_group_renders_unified_box_with_clickable_left_edge() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(root.join("src/lib.rs"), "pub fn answer() -> i32 { 42 }\n")?;
+    init_git_repo(&root)?;
+
+    let log_path = fixture.path().join("mock_pi_log.jsonl");
+    let mock_pi = write_mock_pi_script(fixture.path(), &log_path, &root)?;
+    let config_toml = format!(
+        "[lsp]\nenabled = false\n[agent]\ndefault = \"pi\"\n[agent.profiles.pi]\nprotocol = \"pi_rpc\"\ncommand = {:?}\nargs = [\"--mode\", \"rpc\"]\n",
+        mock_pi.to_string_lossy()
+    );
+
+    let (app, workspace, handle) = setup_workspace(&root, &config_toml, None)?;
+    let mut visual = VisualTestContext::from_window(handle, &app);
+    let visual = &mut visual;
+
+    visual.update(|window, cx| window.dispatch_action(Box::new(ToggleAgentPanel), cx));
+    wait(visual, "agent panel idle", |visual| {
+        visual.update(|_, cx| {
+            workspace.read(cx).agent_panel.active_handle.is_some()
+                && matches!(
+                    workspace.read(cx).agent_panel.run_state,
+                    AgentRunState::Idle
+                )
+        })
+    })?;
+
+    visual.update(|window, cx| {
+        workspace.update(cx, |this, cx| {
+            this.apply_agent_event(
+                AgentEvent::MessageStarted {
+                    item: TranscriptItem::User {
+                        id: "u1".into(),
+                        text: "Inspect build".into(),
+                        timestamp_ms: None,
+                    },
+                },
+                window,
+                cx,
+            );
+            this.apply_agent_event(
+                AgentEvent::MessageStarted {
+                    item: TranscriptItem::Assistant {
+                        id: "a1".into(),
+                        blocks: vec![
+                            AssistantBlock::Thinking {
+                                thinking: "Check build status".into(),
+                                redacted: false,
+                            },
+                            AssistantBlock::ToolCall {
+                                id: "tc-gutter-1".into(),
+                                name: "bash".into(),
+                                arguments: serde_json::json!({ "command": "echo check" }),
+                                arguments_raw: String::new(),
+                                status: ToolCallStatus::Completed,
+                                partial_output: None,
+                                output: Some("check\n".into()),
+                                is_error: false,
+                                duration_ms: Some(12),
+                                repo_paths: vec![],
+                            },
+                            AssistantBlock::Subagent {
+                                session_id: "sub-gutter".into(),
+                                title: "Refinement".into(),
+                                description: Some("Verify lemma".into()),
+                                state: crate::agent::protocol::SubagentState::Running,
+                                can_cancel: true,
+                                latest_activity: Some("lake build".into()),
+                            },
+                            AssistantBlock::Text {
+                                text: "Finished review.".into(),
+                            },
+                        ],
+                        model: None,
+                        provider: None,
+                        usage: None,
+                        stop_reason: Some("end_turn".into()),
+                        error_message: None,
+                        streaming: false,
+                        timestamp_ms: None,
+                        duration_ms: Some(400),
+                    },
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    frame(visual);
+
+    // Collapsed initially: no outer box frame or collapse hitbox rendered.
+    let collapsed_summary = visual
+        .debug_bounds("agent-turn-steps:u1")
+        .expect("collapsed summary bounds");
+    assert!(visual.debug_bounds("agent-step-box-hdr:u1").is_none());
+    assert!(visual.debug_bounds("agent-step-box-row:u1:0").is_none());
+    assert!(
+        visual
+            .debug_bounds("agent-step-box-collapse-hdr:u1")
+            .is_none()
+    );
+
+    // Expand the step group.
+    visual.simulate_click(collapsed_summary.center(), Modifiers::none());
+    frame(visual);
+
+    let summary_bounds = visual
+        .debug_bounds("agent-turn-steps:u1")
+        .expect("expanded summary bounds");
+    let hdr_box = visual
+        .debug_bounds("agent-step-box-hdr:u1")
+        .expect("header box bounds");
+    let row0_box = visual
+        .debug_bounds("agent-step-box-row:u1:0")
+        .expect("row 0 box bounds");
+    let row1_box = visual
+        .debug_bounds("agent-step-box-row:u1:1")
+        .expect("row 1 box bounds");
+    let row2_box = visual
+        .debug_bounds("agent-step-box-row:u1:2")
+        .expect("row 2 box bounds");
+    let c0_bounds = visual
+        .debug_bounds("agent-thinking:1:0")
+        .expect("thinking child bounds");
+    let c1_bounds = visual
+        .debug_bounds("agent-tool-card:tc-gutter-1")
+        .expect("tool child bounds");
+    let c2_bounds = visual
+        .debug_bounds("agent-subagent-card:sub-gutter")
+        .expect("subagent child bounds");
+    let c1_collapse = visual
+        .debug_bounds("agent-step-box-collapse:u1:1")
+        .expect("child 1 collapse hitbox");
+    let c2_collapse = visual
+        .debug_bounds("agent-step-box-collapse:u1:2")
+        .expect("child 2 collapse hitbox");
+
+    // 1. Zero horizontal indent: inner rows span full width inside the 1px outer border.
+    for (label, bounds) in [
+        ("thinking", c0_bounds),
+        ("tool", c1_bounds),
+        ("subagent", c2_bounds),
+    ] {
+        let delta_left = (bounds.left() - summary_bounds.left()).abs();
+        let delta_right = (bounds.right() - summary_bounds.right()).abs();
+        assert!(
+            delta_left <= px(1.) && delta_right <= px(1.),
+            "{label} ({bounds:?}) should align flush with summary ({summary_bounds:?})"
+        );
+    }
+
+    // 2. Box slices stitch seamlessly with zero vertical gaps.
+    assert!(
+        (hdr_box.bottom() - row0_box.top()).abs() < px(1.),
+        "header box bottom ({hdr_box:?}) should meet row 0 top ({row0_box:?})"
+    );
+    assert!(
+        (row0_box.bottom() - row1_box.top()).abs() < px(1.),
+        "row 0 bottom ({row0_box:?}) should meet row 1 top ({row1_box:?})"
+    );
+    assert!(
+        (row1_box.bottom() - row2_box.top()).abs() < px(1.),
+        "row 1 bottom ({row1_box:?}) should meet row 2 top ({row2_box:?})"
+    );
+
+    // 3. Hovering left-edge collapse hitbox highlights the whole group; moving away clears it.
+    visual.simulate_mouse_move(c1_collapse.center(), None, Modifiers::none());
+    frame(visual);
+    visual.update(|_, cx| {
+        let tv = workspace.read(cx).agent_panel.transcript_view.read(cx);
+        assert!(
+            tv.hovered_step_group().is_some(),
+            "hovering left edge should set hovered group"
+        );
+    });
+
+    visual.simulate_mouse_move(
+        point(px(2.), c1_collapse.center().y),
+        None,
+        Modifiers::none(),
+    );
+    frame(visual);
+    visual.update(|_, cx| {
+        let tv = workspace.read(cx).agent_panel.transcript_view.read(cx);
+        assert!(
+            tv.hovered_step_group().is_none(),
+            "moving away from left edge should clear hovered group"
+        );
+    });
+
+    // 4. Clicking left-edge collapse hitbox collapses the entire group and clears hover.
+    visual.simulate_mouse_move(c2_collapse.center(), None, Modifiers::none());
+    frame(visual);
+    visual.simulate_click(c2_collapse.center(), Modifiers::none());
+    frame(visual);
+    visual.update(|_, cx| {
+        let tv = workspace.read(cx).agent_panel.transcript_view.read(cx);
+        assert!(!tv.is_group_expanded("u1"));
+        assert!(tv.hovered_step_group().is_none());
+    });
+    assert!(visual.debug_bounds("agent-tool-card:tc-gutter-1").is_none());
+    assert!(visual.debug_bounds("agent-step-box-hdr:u1").is_none());
+
+    Ok(())
+}
+
+#[test]
 fn agent_panel_collapsed_rows_do_not_overflow_or_clip_at_min_width() -> Result<()> {
     let fixture = tempfile::tempdir()?;
     let root = fixture.path().join("repo");
